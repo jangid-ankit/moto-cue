@@ -63,6 +63,17 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
       DeterministicIntentRouter.tryDeterministicAnswer(query: "What’s my RPM?", snap: connectedSnap)?.text,
       "RPM is 4250.")
     XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "Hi, can you tell me what is my bikes RPM?", snap: connectedSnap)?.text,
+      "RPM is 4250.")
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "Can you tell me my current R. P. N? please?", snap: connectedSnap)?.text,
+      "RPM is 4250.")
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "Uh can you tell me about the the current speed of my bike", snap: connectedSnap)?.text,
+      "Speed is 68 km/h.")
+    XCTAssertNil(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my current engine oil temperature and RPM?", snap: connectedSnap))
+    XCTAssertEqual(
       DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my current engine oil temperature?", snap: connectedSnap)?.text,
       "Engine oil temperature is 96°C.")
     XCTAssertNil(
@@ -189,5 +200,38 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertEqual(recovered[0].endedAtMs, 1_700_000_005_000)
     XCTAssertEqual(recovered[0].rowCount, 2)
     XCTAssertEqual(recovered[0].filePath, csvURL.path)
+  }
+
+  func testThinkStreamFilterSuppressesReasoningAcrossSplitTokens() {
+    var filter = ThinkStreamFilter()
+    var streamed = ""
+    for tok in ["<", "think", ">", "Internal reasoning...", "</", "think", ">", "Your bike ", "is fine."] {
+      let res = filter.push(tok)
+      streamed += res.delta
+      XCTAssertFalse(res.shouldStop)
+    }
+    streamed += filter.finish()
+    XCTAssertEqual(streamed, "Your bike is fine.")
+    XCTAssertEqual(filter.visibleText, "Your bike is fine.")
+
+    // Unclosed think block emits concise fallback instead of empty or reasoning
+    var unclosed = ThinkStreamFilter()
+    var streamedUnclosed = ""
+    for tok in ["<think>", "Still reasoning without closing"] {
+      streamedUnclosed += unclosed.push(tok).delta
+    }
+    XCTAssertEqual(streamedUnclosed, "")
+    streamedUnclosed += unclosed.finish()
+    XCTAssertFalse(streamedUnclosed.isEmpty)
+    XCTAssertFalse(streamedUnclosed.contains("<think>"))
+
+    // Normal '<' comparison passes cleanly
+    var mathFilter = ThinkStreamFilter()
+    var mathOut = ""
+    for tok in ["Less ", "<", " 5 km"] {
+      mathOut += mathFilter.push(tok).delta
+    }
+    mathOut += mathFilter.finish()
+    XCTAssertEqual(mathOut, "Less < 5 km")
   }
 }

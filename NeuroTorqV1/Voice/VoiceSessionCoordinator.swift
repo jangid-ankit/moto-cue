@@ -217,6 +217,53 @@ final class VoiceSessionCoordinator {
     }
   }
 
+  /// Re-arms audio input for the 8-second follow-up window after TTS without
+  /// tearing down an active CallKit HFP session.
+  func prepareForFollowUpAsync() async throws {
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      DispatchQueue.main.async {
+        self.prepareForFollowUp { result in
+          continuation.resume(with: result)
+        }
+      }
+    }
+  }
+
+  func prepareForFollowUp(completion: @escaping (Result<Void, Error>) -> Void) {
+    dispatchPrecondition(condition: .onQueue(.main))
+    guard state != .idle, let pipeline = activePipeline else {
+      completion(.failure(Self.makeError(code: "SESSION_IDLE", message: "No active turn for follow-up.")))
+      return
+    }
+
+    if pipeline == .directDocked && useA2DPForDockedTTS {
+      do {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .defaultToSpeaker])
+        try session.setActive(true)
+        let hasExternalOutput = session.currentRoute.outputs.contains { port in
+          port.portType == .bluetoothA2DP
+            || port.portType == .bluetoothHFP
+            || port.portType == .bluetoothLE
+            || port.portType == .headphones
+            || port.portType == .carAudio
+            || port.portType == .airPlay
+        }
+        if !hasExternalOutput {
+          try? session.overrideOutputAudioPort(.speaker)
+        }
+      } catch {
+        emitState(reason: "followup_direct_failed")
+        completion(.failure(Self.makeError(code: "FOLLOWUP_SESSION_FAILED", message: error.localizedDescription)))
+        return
+      }
+    }
+
+    state = .listening
+    emitState(reason: "followup_listening")
+    completion(.success(()))
+  }
+
   func endTurn(reason: String = "done") {
     dispatchPrecondition(condition: .onQueue(.main))
     if state == .idle && !callKit.isActiveOrActivating {

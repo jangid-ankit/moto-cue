@@ -174,3 +174,101 @@ enum ThermalHelper {
     }
   }
 }
+
+/// Strips spontaneous `<think>...</think>` blocks and `<|im_end|>` tokens during streaming
+/// without adding latency to normal replies, even if tags split across multiple tokens.
+struct ThinkStreamFilter {
+  private static let monitoredTags = ["<think>", "</think>", "<|im_end|>"]
+  private static let unclosedThinkFallback = "I don't have that information in my current bike data."
+
+  private(set) var visibleText = ""
+  private(set) var inThinkBlock = false
+  private var buffer = ""
+
+  mutating func push(_ piece: String) -> (delta: String, shouldStop: Bool) {
+    guard !piece.isEmpty else { return ("", false) }
+    buffer += piece
+    var emitted = ""
+    var shouldStop = false
+
+    while !buffer.isEmpty {
+      if inThinkBlock {
+        if let closeRange = buffer.range(of: "</think>") {
+          inThinkBlock = false
+          buffer.removeSubrange(..<closeRange.upperBound)
+          continue
+        }
+        // Keep only a potential trailing `</think>` prefix so buffer doesn't grow unbounded.
+        buffer = Self.trailingTagPrefix(in: buffer, tags: ["</think>"])
+        break
+      }
+
+      if let endRange = buffer.range(of: "<|im_end|>") {
+        let before = String(buffer[..<endRange.lowerBound])
+        emitted += before
+        visibleText += before
+        buffer.removeAll()
+        shouldStop = true
+        break
+      }
+
+      if let openRange = buffer.range(of: "<think>") {
+        let before = String(buffer[..<openRange.lowerBound])
+        emitted += before
+        visibleText += before
+        buffer.removeSubrange(..<openRange.upperBound)
+        inThinkBlock = true
+        continue
+      }
+
+      if let strayClose = buffer.range(of: "</think>") {
+        let before = String(buffer[..<strayClose.lowerBound])
+        emitted += before
+        visibleText += before
+        buffer.removeAll()
+        shouldStop = true
+        break
+      }
+
+      let safeEnd = Self.safeFlushEnd(in: buffer, tags: Self.monitoredTags)
+      let safePrefix = String(buffer[..<safeEnd])
+      if !safePrefix.isEmpty {
+        emitted += safePrefix
+        visibleText += safePrefix
+        buffer.removeSubrange(..<safeEnd)
+      }
+      break
+    }
+
+    return (emitted, shouldStop)
+  }
+
+  mutating func finish() -> String {
+    var finalDelta = ""
+    if !inThinkBlock && !buffer.isEmpty {
+      finalDelta = buffer
+      visibleText += buffer
+    }
+    buffer.removeAll()
+    if visibleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && inThinkBlock {
+      visibleText = Self.unclosedThinkFallback
+      finalDelta = Self.unclosedThinkFallback
+    }
+    return finalDelta
+  }
+
+  private static func safeFlushEnd(in text: String, tags: [String]) -> String.Index {
+    guard let ltIndex = text.lastIndex(of: "<") else { return text.endIndex }
+    let tail = String(text[ltIndex...])
+    if tags.contains(where: { $0.hasPrefix(tail) }) {
+      return ltIndex
+    }
+    return text.endIndex
+  }
+
+  private static func trailingTagPrefix(in text: String, tags: [String]) -> String {
+    guard let ltIndex = text.lastIndex(of: "<") else { return "" }
+    let tail = String(text[ltIndex...])
+    return tags.contains(where: { $0.hasPrefix(tail) }) ? tail : ""
+  }
+}

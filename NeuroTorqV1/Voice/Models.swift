@@ -180,6 +180,7 @@ enum RideVoicePhase: String, Equatable, Sendable {
   case listeningTurn
   case thinking
   case speaking
+  case listeningFollowUp
   case waitingBikeReconnect
 
   var displayLabel: String {
@@ -192,6 +193,7 @@ enum RideVoicePhase: String, Equatable, Sendable {
     case .listeningTurn: return "Listening (ENT)"
     case .thinking: return "Thinking…"
     case .speaking: return "Speaking…"
+    case .listeningFollowUp: return "Follow-Up (8s)"
     case .waitingBikeReconnect: return "Waiting Bike Reconnect"
     }
   }

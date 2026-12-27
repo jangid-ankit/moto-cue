@@ -87,6 +87,11 @@ final class RideVoiceCoordinator: ObservableObject {
       Task { await syncComputeForCurrentLifecycle(reason: "Auto-Switch toggled") }
     }
   }
+  @Published var followUpWindowEnabled: Bool = true {
+    didSet {
+      UserDefaults.standard.set(followUpWindowEnabled, forKey: Self.keyFollowUpWindow)
+    }
+  }
 
   @Published private(set) var ridePhase: RideVoicePhase = .off
   @Published private(set) var statusBanner: String = "Ready"
@@ -114,7 +119,9 @@ final class RideVoiceCoordinator: ObservableObject {
   private static let keyOnDemandPolicy = "ntq.voice.onDemandPolicy"
   private static let keyUseA2DP = "ntq.voice.useA2DPForDockedTTS"
   private static let keyAutoSwitchCompute = "ntq.voice.autoSwitchComputeOnBG"
+  private static let keyFollowUpWindow = "ntq.voice.followUpWindowEnabled"
   private static let noSpeechTimeoutSeconds: Double = 8.0
+  private static let followUpAcousticTailNs: UInt64 = 250_000_000
   private static let maxSpeechTimeoutSeconds: Double = 25.0
 
   init(
@@ -146,6 +153,9 @@ final class RideVoiceCoordinator: ObservableObject {
     }
     if d.object(forKey: Self.keyAutoSwitchCompute) != nil {
       autoSwitchComputeOnBackground = d.bool(forKey: Self.keyAutoSwitchCompute)
+    }
+    if d.object(forKey: Self.keyFollowUpWindow) != nil {
+      followUpWindowEnabled = d.bool(forKey: Self.keyFollowUpWindow)
     }
 
     sessionCoordinator.configure(mode: onDemandAudioPolicy, useA2DPForDockedTTS: useA2DPForDockedTTS)
@@ -317,7 +327,7 @@ final class RideVoiceCoordinator: ObservableObject {
       switch ridePhase {
       case .entReady:
         startOnDemandEntTurn()
-      case .activatingAudio, .listeningTurn, .thinking, .speaking:
+      case .activatingAudio, .listeningTurn, .listeningFollowUp, .thinking, .speaking:
         cancelActiveTurn(reason: "ent_cancel")
         ridePhase = .entReady
         statusBanner = "Cancelled · ENT Ready"
@@ -387,8 +397,70 @@ final class RideVoiceCoordinator: ObservableObject {
       return
     }
 
-    ridePhase = .listeningTurn
-    statusBanner = "Speak now (8s window)…"
+    var isFollowUp = false
+    var endReason = "done"
+
+    while !Task.isCancelled && isRideVoiceArmed && ridePhase != .waitingBikeReconnect {
+      if isFollowUp {
+        // Brief acoustic tail before reopening mic so speaker/HFP echo doesn't self-trigger.
+        try? await Task.sleep(nanoseconds: Self.followUpAcousticTailNs)
+        guard !Task.isCancelled, isRideVoiceArmed, ridePhase != .waitingBikeReconnect else { break }
+        do {
+          try await sessionCoordinator.prepareForFollowUpAsync()
+        } catch {
+          endReason = "followup_audio_failed"
+          break
+        }
+      }
+
+      guard let line = await listenForSingleUtterance(isFollowUp: isFollowUp),
+            !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            !Task.isCancelled, isRideVoiceArmed
+      else {
+        endReason = isFollowUp ? "followup_timeout" : "no_speech"
+        break
+      }
+
+      ridePhase = .thinking
+      sessionCoordinator.setPhase(.thinking)
+      statusBanner = "Answering: \(line.text)"
+
+      await llm.handlePipelineTranscript(
+        line.text,
+        sttLatencyMs: Double(line.latencyMs),
+        tts: tts,
+        telemetry: telemetry,
+        configureAudioSessionForTTS: false,
+        onBeforeTTSSpeak: { [weak self] in
+          await MainActor.run {
+            self?.ridePhase = .speaking
+            self?.statusBanner = "Speaking…"
+          }
+          await self?.sessionCoordinator.prepareForTTSAsync()
+        }
+      )
+
+      guard followUpWindowEnabled,
+            !Task.isCancelled,
+            isRideVoiceArmed,
+            ridePhase != .waitingBikeReconnect
+      else {
+        endReason = "done"
+        break
+      }
+      isFollowUp = true
+    }
+
+    sessionCoordinator.endTurn(reason: endReason)
+    if isRideVoiceArmed && ridePhase != .waitingBikeReconnect {
+      ridePhase = .entReady
+      statusBanner = endReason == "no_speech" ? "No question heard · ENT Ready" : "ENT Ready"
+    }
+  }
+
+  private func listenForSingleUtterance(isFollowUp: Bool) async -> CompletedLineRecord? {
+    ridePhase = isFollowUp ? .listeningFollowUp : .listeningTurn
+    statusBanner = isFollowUp ? "Follow-up open (8s, tap ENT to close)…" : "Speak now (8s window)…"
 
     let line: CompletedLineRecord? = await withCheckedContinuation { continuation in
       self.activeLineContinuation = continuation
@@ -433,42 +505,7 @@ final class RideVoiceCoordinator: ObservableObject {
     stt.onLineStarted = nil
     stt.onLineCompleted = nil
     stt.stopRecording()
-
-    guard let line, !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          !Task.isCancelled, isRideVoiceArmed
-    else {
-      sessionCoordinator.endTurn(reason: "no_speech")
-      if isRideVoiceArmed {
-        ridePhase = .entReady
-        statusBanner = "No question heard · ENT Ready"
-      }
-      return
-    }
-
-    ridePhase = .thinking
-    sessionCoordinator.setPhase(.thinking)
-    statusBanner = "Answering: \(line.text)"
-
-    await llm.handlePipelineTranscript(
-      line.text,
-      sttLatencyMs: Double(line.latencyMs),
-      tts: tts,
-      telemetry: telemetry,
-      configureAudioSessionForTTS: false,
-      onBeforeTTSSpeak: { [weak self] in
-        await MainActor.run {
-          self?.ridePhase = .speaking
-          self?.statusBanner = "Speaking…"
-        }
-        await self?.sessionCoordinator.prepareForTTSAsync()
-      }
-    )
-
-    sessionCoordinator.endTurn(reason: "done")
-    if isRideVoiceArmed && ridePhase != .waitingBikeReconnect {
-      ridePhase = .entReady
-      statusBanner = "ENT Ready"
-    }
+    return line
   }
 
   private func finishWaitingForSpeech(with record: CompletedLineRecord?) {

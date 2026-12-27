@@ -40,9 +40,13 @@ enum DeterministicIntentRouter {
       of: "[?.!,;:]+",
       with: " ",
       options: .regularExpression)
-    return stripped
+    let collapsed = stripped
       .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
       .trimmingCharacters(in: .whitespacesAndNewlines)
+    // Repair common STT misspellings of RPM (e.g. "R. P. N" / "r p m" / "rpms").
+    return collapsed
+      .replacingOccurrences(of: "\\br\\s+p\\s+[mn]\\b", with: "rpm", options: .regularExpression)
+      .replacingOccurrences(of: "\\brpms\\b", with: "rpm", options: .regularExpression)
   }
 
   static func isBikeTelemetryQuery(_ query: String) -> Bool {
@@ -202,7 +206,26 @@ enum DeterministicIntentRouter {
       return DeterministicAnswer(intent: "ride_summary", text: "\(livePart)\(oilPart)\(fuelPart)\(milPart)")
     }
 
-    if matches("^((can you )?(tell me |show me )?(what'?s|what is) (my |the )?(current )?)?(rpm|revs?)$", in: q) {
+    let metricTopicCount = [
+      matches("\\b(rpm|revs?)\\b", in: q),
+      matches("\\b(speed|how fast)\\b", in: q),
+      matches("\\b(throttle|tps)\\b", in: q),
+      matches("\\b(oil temp|oil temperature|engine temp|engine temperature|how hot)\\b", in: q),
+      matches("\\b(iat|intake air|intake temp|intake temperature)\\b", in: q),
+      matches("\\b(map|manifold pressure|intake pressure)\\b", in: q),
+      matches("\\b(range|fuel left|fuel remaining|tank|how much fuel)\\b", in: q),
+      matches("\\b(mileage|kmpl|km/l|fuel economy|efficiency)\\b", in: q),
+      matches("\\b(faults?|codes?|dtcs?|errors?|mil|check engine|diagnostic|diagnostics)\\b", in: q),
+    ].filter { $0 }.count
+
+    guard metricTopicCount <= 1 else {
+      return nil
+    }
+
+    if matches("\\b(rpm|revs?)\\b", in: q),
+       words <= 14,
+       !matches("\\b(max|maximum|peak|highest|limit|redline|idle)\\b", in: q)
+    {
       let text: String
       if snap.connected, let rpm = l?.rpm {
         text = "RPM is \(Int(rpm.rounded()))."
@@ -212,7 +235,10 @@ enum DeterministicIntentRouter {
       return DeterministicAnswer(intent: "rpm", text: text)
     }
 
-    if matches("^((can you )?(tell me |show me )?(what'?s|what is) (my |the )?(current )?)?(speed|how fast( am i going)?)$", in: q) {
+    if matches("\\b(speed|how fast)\\b", in: q),
+       words <= 14,
+       !matches("\\b(max|maximum|top|peak|highest|limit|avg|average)\\b", in: q)
+    {
       let text: String
       if snap.connected, let spd = l?.speedKmh {
         text = "Speed is \(Int(spd.rounded())) km/h."

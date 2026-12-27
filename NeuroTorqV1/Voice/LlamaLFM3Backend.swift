@@ -299,7 +299,7 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
       llama_sampler_chain_add(sampler, llama_sampler_init_dist(UInt32.random(in: 0..<UInt32.max)))
     }
 
-    var responseText = ""
+    var thinkFilter = ThinkStreamFilter()
     var outputTokens = 0
     var pos = startPos + Int32(userToks.count)
     var ttftMs: Double?
@@ -317,22 +317,18 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
 
       let piece = tokenToString(vocab: vocab, token: token)
       if !piece.isEmpty {
-        if piece.contains("</think>") || piece.contains("<|im_end|>") {
+        let stepResult = thinkFilter.push(piece)
+        if !stepResult.delta.isEmpty {
+          let elapsed = Date().timeIntervalSince(turnStart) * 1000.0
+          if ttftMs == nil { ttftMs = elapsed }
+          if firstSentenceMs == nil && SentenceBoundary.isReadyToSpeak(thinkFilter.visibleText) {
+            firstSentenceMs = elapsed
+          }
+          onDelta(stepResult.delta)
+        }
+        if stepResult.shouldStop {
           break
         }
-        let elapsed = Date().timeIntervalSince(turnStart) * 1000.0
-        if ttftMs == nil {
-          ttftMs = elapsed
-        }
-        responseText += piece
-        if responseText.contains("</think>") {
-          responseText = responseText.replacingOccurrences(of: "</think>", with: "")
-          break
-        }
-        if firstSentenceMs == nil && SentenceBoundary.isReadyToSpeak(responseText) {
-          firstSentenceMs = elapsed
-        }
-        onDelta(piece)
       }
       outputTokens += 1
 
@@ -344,6 +340,13 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
         peakMemMB = max(peakMemMB, MemorySampler.currentFootprintMB())
       }
     }
+
+    let trailing = thinkFilter.finish()
+    if !trailing.isEmpty {
+      if ttftMs == nil { ttftMs = Date().timeIntervalSince(turnStart) * 1000.0 }
+      onDelta(trailing)
+    }
+    let responseText = thinkFilter.visibleText
 
     let totalMs = Date().timeIntervalSince(turnStart) * 1000.0
     peakMemMB = max(peakMemMB, MemorySampler.currentFootprintMB())

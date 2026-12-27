@@ -301,6 +301,10 @@ struct RidePipelineView: View {
             .pickerStyle(.segmented)
           }
           if showAudioSettings {
+            Toggle("8s follow-up window after reply", isOn: $rideVoice.followUpWindowEnabled)
+              .font(.caption2)
+              .toggleStyle(.switch)
+              .controlSize(.mini)
             Toggle("Switch Direct mode to A2DP for TTS playback", isOn: $rideVoice.useA2DPForDockedTTS)
               .font(.caption2)
               .toggleStyle(.switch)
