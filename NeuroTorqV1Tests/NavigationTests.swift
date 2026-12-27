@@ -468,6 +468,10 @@ final class NavigationTests: XCTestCase {
       XCTAssertEqual(mask, GooglePlacesClient.enterpriseFieldMask)
       XCTAssertFalse(mask.contains(" "))
       XCTAssertFalse(mask.contains("*"))
+      let bodyData = try XCTUnwrap(request.httpBody)
+      let bodyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+      let routingParams = try XCTUnwrap(bodyJSON["routingParameters"] as? [String: Any])
+      XCTAssertEqual(routingParams["travelMode"] as? String, "DRIVE")
       let resp = HTTPURLResponse(url: GooglePlacesClient.endpoint, statusCode: 200, httpVersion: nil, headerFields: nil)!
       return (fixtureData, resp)
     }
@@ -517,5 +521,36 @@ final class NavigationTests: XCTestCase {
     let analytical = try XCTUnwrap(DeterministicIntentRouter.parsePOISearchIntent("Which cafe should I stop at on my route?"))
     XCTAssertEqual(analytical.category, .cafe)
     XCTAssertTrue(analytical.isAnalytical)
+
+    // Phase 2 live 39-turn run regressions: restroom POI + distance-vs-ETA + next-turn routing
+    let restroom = try XCTUnwrap(DeterministicIntentRouter.parsePOISearchIntent("Can you tell me if there is any bathroom on my way?"))
+    XCTAssertEqual(restroom.category, .restroom)
+    XCTAssertFalse(restroom.isAnalytical)
+
+    let navSnap = NavigationSnapshot(
+      active: true, dest: "Lonavala", etaMin: 202, remKm: 117.3,
+      nextStep: "Turn left onto Rd Number 2", nextDistM: 180,
+      jamAheadKm: 0, onFlyover: false, altSaveMin: 0
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "How many kilometers remaining to reach the destination", navSnapshot: navSnap)?.answer.intent,
+      "nav_distance_left"
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "Kilometers, how many kilometers am I away from the destination?", navSnapshot: navSnap)?.answer.intent,
+      "nav_distance_left"
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "Uh what am i supposed to do next left or right", navSnapshot: navSnap)?.answer.intent,
+      "nav_next_turn"
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "Okay can you tell me uh what to take next am i on the right track", navSnapshot: navSnap)?.answer.intent,
+      "nav_next_turn"
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "Am I supposed to take a left or a right next?", navSnapshot: navSnap)?.answer.intent,
+      "nav_next_turn"
+    )
   }
 }

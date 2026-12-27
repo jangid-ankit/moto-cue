@@ -6,6 +6,7 @@ struct ContentView: View {
   @AppStorage("ui.developerLabEnabled") private var developerLabEnabled: Bool = false
   @State private var selectedTab: Int = 0
   @State private var showDeveloperLabSheet = false
+  @State private var showLiveConsole = false
 
   var body: some View {
     TabView(selection: $selectedTab) {
@@ -17,6 +18,7 @@ struct ContentView: View {
         honda: app.honda,
         telemetry: app.telemetry,
         rideVoice: app.rideVoice,
+        onOpenLiveConsole: { showLiveConsole = true },
         onOpenDeveloperLab: { showDeveloperLabSheet = true }
       )
       .tabItem {
@@ -26,7 +28,8 @@ struct ContentView: View {
 
       NavigationLabView(
         navigation: app.navigation,
-        tts: app.tts
+        tts: app.tts,
+        onOpenLiveConsole: { showLiveConsole = true }
       )
       .tabItem {
         Label("Nav", systemImage: "location.north.line")
@@ -72,6 +75,17 @@ struct ContentView: View {
         llm: app.llm,
         tts: app.tts,
         telemetry: app.telemetry
+      )
+    }
+    .fullScreenCover(isPresented: $showLiveConsole) {
+      LiveConsoleView(
+        honda: app.honda,
+        telemetry: app.telemetry,
+        navigation: app.navigation,
+        rideVoice: app.rideVoice,
+        llm: app.llm,
+        tts: app.tts,
+        stt: app.stt
       )
     }
   }

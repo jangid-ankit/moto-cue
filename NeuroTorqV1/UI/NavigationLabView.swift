@@ -4,6 +4,7 @@ import SwiftUI
 struct NavigationLabView: View {
   @ObservedObject var navigation: NavigationStore
   @ObservedObject var tts: TTSSession
+  var onOpenLiveConsole: (() -> Void)? = nil
 
   @State private var destinationInput: String = ""
   @State private var showKeySheet = false
@@ -35,7 +36,15 @@ struct NavigationLabView: View {
       .navigationTitle("Navigation")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+          if let onOpenLiveConsole {
+            Button {
+              onOpenLiveConsole()
+            } label: {
+              Image(systemName: "speedometer")
+            }
+            .accessibilityLabel("Open landscape live console")
+          }
           Button {
             draftAPIKey = ""
             showKeySheet = true

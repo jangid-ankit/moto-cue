@@ -1,6 +1,72 @@
 import Foundation
 import UIKit
 
+struct TripStatsDisplay: Equatable, Sendable {
+  let distanceKm: Double
+  let fuelUsedL: Double
+  let avgKmpl: Double?
+  let avgSpeedKmh: Int?
+  let avgRpm: Int?
+
+  static let zero = TripStatsDisplay(
+    distanceKm: 0,
+    fuelUsedL: 0,
+    avgKmpl: nil,
+    avgSpeedKmh: nil,
+    avgRpm: nil
+  )
+}
+
+/// Lightweight additive trip counters separate from CSV ride logging.
+struct TripStatsAccumulator: Equatable, Sendable {
+  private(set) var distanceKm: Double = 0
+  private(set) var fuelUsedL: Double = 0
+  private(set) var durationMs: Int64 = 0
+  private(set) var rpmSum: Double = 0
+  private(set) var rpmCount: Int = 0
+
+  mutating func record(
+    deltaMs: Int64,
+    distanceKm distDelta: Double,
+    fuelUsedL fuelDelta: Double,
+    rpm: Double?
+  ) {
+    guard deltaMs > 0, deltaMs <= OBDFuelEstimator.maxIntegrationDtMs else { return }
+    distanceKm += max(0, distDelta)
+    fuelUsedL += max(0, fuelDelta)
+    durationMs += deltaMs
+    if let rpm {
+      rpmSum += rpm
+      rpmCount += 1
+    }
+  }
+
+  mutating func reset() {
+    self = TripStatsAccumulator()
+  }
+
+  var display: TripStatsDisplay {
+    let avgKmpl: Double? = (fuelUsedL > 0.005 && distanceKm > 0.01)
+      ? ((distanceKm / fuelUsedL) * 10.0).rounded() / 10.0
+      : nil
+    let avgSpeedKmh: Int?
+    if durationMs >= 2_000 {
+      let durationHours = Double(durationMs) / 3_600_000.0
+      avgSpeedKmh = Int((distanceKm / durationHours).rounded())
+    } else {
+      avgSpeedKmh = nil
+    }
+    let avgRpm: Int? = rpmCount > 0 ? Int((rpmSum / Double(rpmCount)).rounded()) : nil
+    return TripStatsDisplay(
+      distanceKm: distanceKm,
+      fuelUsedL: fuelUsedL,
+      avgKmpl: avgKmpl,
+      avgSpeedKmh: avgSpeedKmh,
+      avgRpm: avgRpm
+    )
+  }
+}
+
 @MainActor
 final class TelemetryStore: ObservableObject {
   @Published private(set) var bleState: String = "unknown"
@@ -78,6 +144,7 @@ final class TelemetryStore: ObservableObject {
   private var lastFuelRateLh: Double?
   private var activeRideRpmSum = 0.0
   private var activeRideRpmCount = 0
+  private var tripStats = TripStatsAccumulator()
   private var mockTimer: Timer?
   private var mockTick = 0
   private var appStateString = "active"
@@ -119,6 +186,15 @@ final class TelemetryStore: ObservableObject {
     return nowMs >= at && (nowMs - at) <= 3_000 && rpm.lastError == nil && (rpm.numericValue ?? 0) > 0
   }
 
+  var tripDisplay: TripStatsDisplay {
+    tripStats.display
+  }
+
+  func resetTripStats() {
+    tripStats.reset()
+    uiTick &+= 1
+  }
+
   var liveSnapshot: LiveContextSnapshot {
     let ride = activeRide
     let rideAvgKmpl = ride?.avgKmpl
@@ -131,6 +207,10 @@ final class TelemetryStore: ObservableObject {
       reserveL: fuelTank.reserveL)
     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
     let durationSec = ride.map { max(0, Double(nowMs - $0.startedAtMs) / 1000.0) } ?? 0
+    let rideAvgSpeedKmh: Double? = (ride != nil && durationSec >= 2.0)
+      ? (ride!.distanceEstKm / (durationSec / 3_600.0)).rounded()
+      : nil
+    let rideMaxSpeedKmh: Double? = ride.flatMap { $0.maxSpeedKmh > 0 ? $0.maxSpeedKmh : nil }
 
     return LiveContextSnapshot(
       connected: connectedDeviceId != nil,
@@ -145,6 +225,8 @@ final class TelemetryStore: ObservableObject {
       rideDurationSec: durationSec,
       rideAvgKmpl: rideAvgKmpl,
       rideAvgRpm: rideAvgRpm,
+      rideMaxSpeedKmh: rideMaxSpeedKmh,
+      rideAvgSpeedKmh: rideAvgSpeedKmh,
       milOn: healthCheck?.milOn,
       dtcCount: healthCheck?.dtcCount,
       milDistanceKm: healthCheck?.milDistanceKm,
@@ -484,10 +566,17 @@ final class TelemetryStore: ObservableObject {
 
     let dtMs = lastSampleAtMs > 0 ? (nowMs - lastSampleAtMs) : 0
     if dtMs > 0 {
+      let distKm = OBDFuelEstimator.integrateDistanceKm(prevSpeedKmh: lastSpeedKmh, nextSpeedKmh: speedKmh, deltaMs: dtMs)
       let usedL = OBDFuelEstimator.integrateFuelUsedL(prevRateLh: lastFuelRateLh, nextRateLh: est.fuelRateLh, deltaMs: dtMs)
       if usedL > 0 {
         fuelTank.remainingL = max(0, fuelTank.remainingL - usedL)
       }
+      tripStats.record(
+        deltaMs: dtMs,
+        distanceKm: distKm,
+        fuelUsedL: usedL,
+        rpm: rpm
+      )
       if activeRide != nil, let rpm {
         activeRideRpmSum += rpm
         activeRideRpmCount += 1

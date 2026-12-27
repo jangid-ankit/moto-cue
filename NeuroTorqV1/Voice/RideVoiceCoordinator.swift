@@ -615,7 +615,11 @@ final class RideVoiceCoordinator: ObservableObject {
   private func syncDynamicKeyterms(navigationActive: Bool) {
     let base = stt.parsedKeyterms
     if navigationActive {
-      stt.applyDynamicKeyterms(base + STTSession.navigationKeyterms)
+      let routeTerms = (navigation?.destinationLabel ?? "")
+        .components(separatedBy: CharacterSet.letters.inverted)
+        .filter { $0.count >= 4 }
+        .prefix(4)
+      stt.applyDynamicKeyterms(base + STTSession.navigationKeyterms + routeTerms)
     } else {
       stt.applyDynamicKeyterms(base)
     }

@@ -191,6 +191,12 @@ enum BikePromptFormatter {
       if let avgKmpl = snap.rideAvgKmpl {
         rideText += String(format: ", avg %.1f km/L", avgKmpl)
       }
+      if let avgSpd = snap.rideAvgSpeedKmh {
+        rideText += ", avg speed \(Int(avgSpd.rounded())) km/h"
+      }
+      if let maxSpd = snap.rideMaxSpeedKmh {
+        rideText += ", max speed \(Int(maxSpd.rounded())) km/h"
+      }
       if let avgRpm = snap.rideAvgRpm {
         rideText += ", avg \(Int(avgRpm.rounded())) RPM"
       }

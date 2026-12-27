@@ -157,10 +157,52 @@ struct LiveContextSnapshot: Equatable, Sendable {
   let rideDurationSec: Double
   let rideAvgKmpl: Double?
   let rideAvgRpm: Double?
+  let rideMaxSpeedKmh: Double?
+  let rideAvgSpeedKmh: Double?
   let milOn: Bool?
   let dtcCount: Int?
   let milDistanceKm: Double?
   let sweepHz: Double
+
+  init(
+    connected: Bool,
+    riding: Bool,
+    fuelModel: OBDFuelModelMode,
+    latest: TelemetrySample?,
+    remainingFuelL: Double,
+    tankCapacityL: Double,
+    estRangeKm: Int?,
+    rideDistanceKm: Double,
+    rideFuelUsedL: Double,
+    rideDurationSec: Double,
+    rideAvgKmpl: Double?,
+    rideAvgRpm: Double?,
+    rideMaxSpeedKmh: Double? = nil,
+    rideAvgSpeedKmh: Double? = nil,
+    milOn: Bool?,
+    dtcCount: Int?,
+    milDistanceKm: Double?,
+    sweepHz: Double
+  ) {
+    self.connected = connected
+    self.riding = riding
+    self.fuelModel = fuelModel
+    self.latest = latest
+    self.remainingFuelL = remainingFuelL
+    self.tankCapacityL = tankCapacityL
+    self.estRangeKm = estRangeKm
+    self.rideDistanceKm = rideDistanceKm
+    self.rideFuelUsedL = rideFuelUsedL
+    self.rideDurationSec = rideDurationSec
+    self.rideAvgKmpl = rideAvgKmpl
+    self.rideAvgRpm = rideAvgRpm
+    self.rideMaxSpeedKmh = rideMaxSpeedKmh
+    self.rideAvgSpeedKmh = rideAvgSpeedKmh
+    self.milOn = milOn
+    self.dtcCount = dtcCount
+    self.milDistanceKm = milDistanceKm
+    self.sweepHz = sweepHz
+  }
 
   static func estimateConservativeRangeKm(
     remainingL: Double,

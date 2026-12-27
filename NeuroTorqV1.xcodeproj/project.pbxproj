@@ -64,6 +64,7 @@
 		AA000000000000000000003C /* RoutePOIModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000003E /* RoutePOIModels.swift */; };
 		AA000000000000000000003D /* GooglePlacesClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000003F /* GooglePlacesClient.swift */; };
 		AA000000000000000000003E /* places_along_route.json in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000040 /* places_along_route.json */; };
+		AA000000000000000000003F /* LiveConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000041 /* LiveConsoleView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -151,6 +152,7 @@
 		BB000000000000000000003E /* RoutePOIModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutePOIModels.swift; sourceTree = "<group>"; };
 		BB000000000000000000003F /* GooglePlacesClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GooglePlacesClient.swift; sourceTree = "<group>"; };
 		BB0000000000000000000040 /* places_along_route.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = places_along_route.json; sourceTree = "<group>"; };
+		BB0000000000000000000041 /* LiveConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveConsoleView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -286,6 +288,7 @@
 				BB0000000000000000000021 /* BluetoothTelemetryView.swift */,
 				BB0000000000000000000022 /* ComponentLabView.swift */,
 				BB0000000000000000000039 /* NavigationLabView.swift */,
+				BB0000000000000000000041 /* LiveConsoleView.swift */,
 			);
 			path = UI;
 			sourceTree = "<group>";
@@ -516,6 +519,7 @@
 				AA0000000000000000000037 /* NavigationEngine.swift in Sources */,
 				AA0000000000000000000038 /* NavigationStore.swift in Sources */,
 				AA0000000000000000000039 /* NavigationLabView.swift in Sources */,
+				AA000000000000000000003F /* LiveConsoleView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

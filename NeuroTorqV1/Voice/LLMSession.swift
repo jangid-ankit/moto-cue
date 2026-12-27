@@ -298,6 +298,11 @@ final class LLMSession: ObservableObject {
   ) async {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
+    if DeterministicIntentRouter.isFillerOnlyUtterance(trimmed) {
+      print("PIPELINE: ignored filler fragment: \(trimmed)")
+      if isAppActive { status = "Ignored filler: \"\(trimmed)\"" }
+      return
+    }
     guard !isGenerating else {
       print("PIPELINE: skipped overlapping transcript while generating: \(trimmed)")
       return
@@ -333,8 +338,12 @@ final class LLMSession: ObservableObject {
             text: RoutePOIClassifier.formatSpokenAnswer(poiSet, brandFilter: poiIntent.brandFilter)
           )
         }
-      } else if let err = navigation.poiError, !poiIntent.isAnalytical {
-        poiDeterministic = DeterministicAnswer(intent: "poi_error", text: err)
+      } else if navigation.poiError != nil, !poiIntent.isAnalytical {
+        // Keep raw HTTP errors in navigation.poiError for the Nav tab; speak a brief fallback.
+        poiDeterministic = DeterministicAnswer(
+          intent: "poi_error",
+          text: "Couldn't search along the route right now."
+        )
       }
     }
 

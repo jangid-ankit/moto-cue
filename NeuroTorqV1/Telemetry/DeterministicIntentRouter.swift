@@ -28,8 +28,24 @@ enum DeterministicIntentRouter {
   )
 
   private static let navigationQueryRegex = try! NSRegularExpression(
-    pattern: "\\b(eta|etf|route|reroute|recalculate|navigation|nav|turn|next turn|distance left|time left|how far|how long|arrive|arrival|reach|destination|traffic|jam|flyover|toll|tolls|highway|highways|detour|alternate|make it|petrol|diesel|fuel station|gas station|pump|mechanic|service center|puncture|hospital|clinic|pharmacy|mall|shopping|cafe|coffee|restaurant|food|dhaba|nearest|along (?:my |the )?route|on (?:my |the )?way)\\b"
+    pattern: "\\b(eta|etf|route|reroute|recalculate|navigation|nav|turn|next turn|left or (?:a )?right|right or (?:a )?left|what to take next|supposed to do next|distance left|time left|how far|how long|kilometers? remaining|km remaining|kilometers? away|km away|arrive|arrival|reach|destination|traffic|jam|flyover|toll|tolls|highway|highways|detour|alternate|make it|petrol|diesel|fuel station|gas station|pump|mechanic|service center|puncture|hospital|clinic|pharmacy|mall|shopping|cafe|coffee|restaurant|food|dhaba|bathroom|washroom|restroom|toilet|loo|nearest|along (?:my |the )?route|on (?:my |the )?way)\\b"
   )
+
+  private static let fillerTokens: Set<String> = [
+    "okay", "ok", "alright", "uh", "um", "er", "erm", "ah", "eh", "oh",
+    "hmm", "hm", "and", "so", "then", "well", "can", "you", "the", "a", "an", "to",
+  ]
+
+  /// Returns `true` for standalone hesitation fragments / accidental gate opens such as
+  /// "Okay.", "Okay, and", "Okay, and uh...", or "Okay and can you uh".
+  static func isFillerOnlyUtterance(_ query: String) -> Bool {
+    let q = normalizeQuery(query)
+    guard !q.isEmpty else { return true }
+    let tokens = q.split(separator: " ").map(String.init)
+    guard tokens.count <= 5 else { return false }
+    guard !isBikeTelemetryQuery(q), !isNavigationQuery(q) else { return false }
+    return tokens.allSatisfy { fillerTokens.contains($0) }
+  }
 
   private static let windowRegex = try! NSRegularExpression(
     pattern: "\\b(?:last|past)\\s+(\\d+|one|two|three|four|five)\\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes)\\b"
@@ -166,7 +182,23 @@ enum DeterministicIntentRouter {
       )
     }
 
-    if words <= 14, matches("\\b(eta|time left|arrival time|when will i arrive|when do i arrive|when will i reach|when do i reach|reach (?:my |the )?destination|how long left|how long)\\b", in: q) {
+    if words <= 14,
+       !matches("\\b(time|minutes?|hours?|eta)\\b", in: q),
+       matches("\\b(distance left|how far|km left|kilometers? left|kilometres? left|remaining distance|how many km|how many kilometers?|how many kilometres?|km remaining|kilometers? remaining|kilometres? remaining|km away|kilometers? away|kilometres? away|away from (?:my |the )?destination)\\b", in: q)
+    {
+      return NavigationIntentResult(
+        answer: DeterministicAnswer(
+          intent: "nav_distance_left",
+          text: String(format: "%.1f kilometers remaining.", navSnapshot.remKm)
+        ),
+        command: nil
+      )
+    }
+
+    if words <= 14,
+       !matches("\\b(kilometers?|kilometres?|km|distance|how far)\\b", in: q),
+       matches("\\b(eta|time left|arrival time|when will i arrive|when do i arrive|when will i reach|when do i reach|reach (?:my |the )?destination|how long left|how long)\\b", in: q)
+    {
       let arrivalPart: String
       if let etaDate {
         let fmt = DateFormatter()
@@ -186,7 +218,10 @@ enum DeterministicIntentRouter {
       )
     }
 
-    if words <= 14, matches("\\b(next turn|next step|where next|upcoming turn)\\b", in: q) {
+    if words <= 16,
+       !matches("\\b(petrol|fuel|cafe|coffee|mall|restaurant|dhaba|hospital|mechanic|bathroom|washroom|restroom|toilet)\\b", in: q),
+       matches("\\b(next turn|next step|where next|upcoming turn|left or (?:a )?right|right or (?:a )?left|which way next|which turn next|what to take next|what am i supposed to do next)\\b", in: q)
+    {
       let flyHint = navSnapshot.onFlyover ? " You are on the flyover." : ""
       let distText: String
       if navSnapshot.nextDistM >= 1000 {
@@ -199,16 +234,6 @@ enum DeterministicIntentRouter {
         answer: DeterministicAnswer(
           intent: "nav_next_turn",
           text: "In \(distText), \(cleanStep).\(flyHint)"
-        ),
-        command: nil
-      )
-    }
-
-    if words <= 14, matches("\\b(distance left|how far|km left|kilometers left|remaining distance)\\b", in: q) {
-      return NavigationIntentResult(
-        answer: DeterministicAnswer(
-          intent: "nav_distance_left",
-          text: String(format: "%.1f kilometers remaining.", navSnapshot.remKm)
         ),
         command: nil
       )
@@ -311,6 +336,36 @@ enum DeterministicIntentRouter {
 
     if parseRequestedWindowSeconds(q) == nil,
        matches("\\b(avg|average)\\b", in: q),
+       matches("\\b(speed)\\b", in: q),
+       words <= 12,
+       !matches("\\b(why|compare|trend|explain|last ride|past)\\b", in: q)
+    {
+      let text: String
+      if let avg = snap.rideAvgSpeedKmh {
+        text = "Your average speed for this ride is \(Int(avg.rounded())) km/h."
+      } else {
+        text = "Not enough live ride data yet to calculate average speed."
+      }
+      return DeterministicAnswer(intent: "ride_avg_speed", text: text)
+    }
+
+    if parseRequestedWindowSeconds(q) == nil,
+       matches("\\b(max|maximum|top|peak|highest)\\b", in: q),
+       matches("\\b(speed)\\b", in: q),
+       words <= 12,
+       !matches("\\b(why|compare|trend|explain|last ride|past)\\b", in: q)
+    {
+      let text: String
+      if let maxSpd = snap.rideMaxSpeedKmh {
+        text = "Your max speed for this ride is \(Int(maxSpd.rounded())) km/h."
+      } else {
+        text = "No max speed recorded yet for this ride."
+      }
+      return DeterministicAnswer(intent: "ride_max_speed", text: text)
+    }
+
+    if parseRequestedWindowSeconds(q) == nil,
+       matches("\\b(avg|average)\\b", in: q),
        matches("\\b(mileage|kmpl|km/l|fuel economy|efficiency)\\b", in: q),
        words <= 10,
        !matches("\\b(why|compare|trend|explain|last ride|past)\\b", in: q)
@@ -322,6 +377,20 @@ enum DeterministicIntentRouter {
         text = "Not enough live ride data yet to calculate average fuel economy."
       }
       return DeterministicAnswer(intent: "ride_avg_kmpl", text: text)
+    }
+
+    if parseRequestedWindowSeconds(q) == nil,
+       words <= 14,
+       !matches("\\b(why|compare|trend|explain|last ride|past|left|remaining|away|destination)\\b", in: q),
+       matches("\\b(how many (?:km|kilometers?|kilometres?) have i (?:covered|ridden|traveled|travelled|done|gone)|(?:ride|trip) distance|distance (?:covered|ridden) (?:so far|in this ride|this ride))\\b", in: q)
+    {
+      let text: String
+      if snap.riding {
+        text = String(format: "You've covered %.2f km in this ride.", snap.rideDistanceKm)
+      } else {
+        text = "No active ride recording right now."
+      }
+      return DeterministicAnswer(intent: "ride_distance", text: text)
     }
 
     if matches(analyticalOrHistoricalRegex, in: q) {
@@ -518,6 +587,8 @@ enum DeterministicIntentRouter {
       category = .food
     } else if matches("\\b(mall|malls|shopping mall|shopping malls|shopping center)\\b", in: q) {
       category = .mall
+    } else if matches("\\b(bathroom|bathrooms|washroom|washrooms|restroom|restrooms|toilet|toilets|loo)\\b", in: q) {
+      category = .restroom
     } else {
       return nil
     }

@@ -12,6 +12,7 @@ struct LeanRideView: View {
   let honda: HondaBTUStore
   let telemetry: TelemetryStore
   let rideVoice: RideVoiceCoordinator
+  let onOpenLiveConsole: () -> Void
   let onOpenDeveloperLab: () -> Void
 
   @State private var showSettingsSheet = false
@@ -59,6 +60,13 @@ struct LeanRideView: View {
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItemGroup(placement: .topBarTrailing) {
+          Button {
+            onOpenLiveConsole()
+          } label: {
+            Image(systemName: "speedometer")
+          }
+          .accessibilityLabel("Open landscape live console")
+
           Button {
             showSettingsSheet = true
           } label: {

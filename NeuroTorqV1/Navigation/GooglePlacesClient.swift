@@ -41,9 +41,10 @@ struct PlacesSearchTextRequest: Codable, Equatable, Sendable {
       poly.isEmpty ? nil : SearchAlongRouteParameters(polyline: PlacesEncodedPolyline(encodedPolyline: poly))
     }
     let routingParams = origin.map { o in
+      // Places API (New) rejects `searchAlongRouteParameters` with non-DRIVE travelMode (HTTP 400).
       PlacesRoutingParameters(
         origin: PlacesLatLng(latitude: o.latitude, longitude: o.longitude),
-        travelMode: "TWO_WHEELER",
+        travelMode: "DRIVE",
         routingPreference: "TRAFFIC_AWARE"
       )
     }

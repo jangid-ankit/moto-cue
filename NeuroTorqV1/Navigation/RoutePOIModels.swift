@@ -7,6 +7,7 @@ enum POICategory: Hashable, Equatable, Sendable, Identifiable {
   case cafe
   case food
   case mall
+  case restroom
   case custom(String)
 
   var id: String {
@@ -17,6 +18,7 @@ enum POICategory: Hashable, Equatable, Sendable, Identifiable {
     case .cafe: return "cafe"
     case .food: return "food"
     case .mall: return "mall"
+    case .restroom: return "restroom"
     case .custom(let q): return "custom:\(q.lowercased())"
     }
   }
@@ -29,6 +31,7 @@ enum POICategory: Hashable, Equatable, Sendable, Identifiable {
     case .cafe: return "Cafe"
     case .food: return "Food"
     case .mall: return "Mall"
+    case .restroom: return "Restroom"
     case .custom(let q): return q
     }
   }
@@ -41,6 +44,7 @@ enum POICategory: Hashable, Equatable, Sendable, Identifiable {
     case .cafe: return "cafe coffee shop"
     case .food: return "restaurant dhaba"
     case .mall: return "shopping mall"
+    case .restroom: return "public restroom toilet washroom"
     case .custom(let q): return q
     }
   }
@@ -54,6 +58,7 @@ enum POICategory: Hashable, Equatable, Sendable, Identifiable {
     case .cafe: return "cafe"
     case .food: return "restaurant"
     case .mall: return "shopping_mall"
+    case .restroom: return nil // fuel stations, malls, and restaurants often host restrooms
     case .custom: return nil
     }
   }
@@ -66,11 +71,12 @@ enum POICategory: Hashable, Equatable, Sendable, Identifiable {
     case .cafe: return "cafe"
     case .food: return "restaurant"
     case .mall: return "shopping mall"
+    case .restroom: return "restroom"
     case .custom(let q): return q
     }
   }
 
-  static let quickPresets: [POICategory] = [.fuel, .mechanic, .hospital, .cafe, .food, .mall]
+  static let quickPresets: [POICategory] = [.fuel, .mechanic, .hospital, .cafe, .food, .mall, .restroom]
 }
 
 struct POISearchIntent: Equatable, Sendable {

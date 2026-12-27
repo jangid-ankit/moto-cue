@@ -234,4 +234,103 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     mathOut += mathFilter.finish()
     XCTAssertEqual(mathOut, "Less < 5 km")
   }
+
+  func testTripStatsAccumulatorAndReset() {
+    var acc = TripStatsAccumulator()
+    XCTAssertEqual(acc.display, .zero)
+
+    // 10s sample gap (allowed boundary) + 1s sample
+    acc.record(deltaMs: 1_000, distanceKm: 0.02, fuelUsedL: 0.001, rpm: 3000)
+    XCTAssertNil(acc.display.avgSpeedKmh) // < 2s duration
+    acc.record(deltaMs: 2_000, distanceKm: 0.04, fuelUsedL: 0.006, rpm: 4000)
+    // Gap > 10s must be ignored
+    acc.record(deltaMs: 15_000, distanceKm: 5.0, fuelUsedL: 0.5, rpm: 6000)
+
+    let snap = acc.display
+    XCTAssertEqual(snap.distanceKm, 0.06, accuracy: 0.0001)
+    XCTAssertEqual(snap.fuelUsedL, 0.007, accuracy: 0.0001)
+    XCTAssertEqual(snap.avgKmpl, 8.6)
+    XCTAssertEqual(snap.avgSpeedKmh, 72)
+    XCTAssertEqual(snap.avgRpm, 3500)
+
+    acc.reset()
+    XCTAssertEqual(acc.display, .zero)
+  }
+
+  func testConsoleClusterMathAndManeuverIcons() {
+    XCTAssertEqual(ConsoleClusterMath.litRpmBars(for: nil), 0)
+    XCTAssertEqual(ConsoleClusterMath.litRpmBars(for: 0), 0)
+    XCTAssertEqual(ConsoleClusterMath.litRpmBars(for: 3250), 12)
+    XCTAssertEqual(ConsoleClusterMath.litRpmBars(for: 7500), 24)
+
+    XCTAssertEqual(ConsoleClusterMath.oilStatus(for: nil), "Oil")
+    XCTAssertEqual(ConsoleClusterMath.oilStatus(for: 55), "Oil, cold")
+    XCTAssertEqual(ConsoleClusterMath.oilStatus(for: 92), "Oil, ok")
+    XCTAssertEqual(ConsoleClusterMath.oilStatus(for: 118), "Oil, hot")
+    XCTAssertTrue(ConsoleClusterMath.isOilHot(116))
+    XCTAssertFalse(ConsoleClusterMath.isOilHot(115))
+
+    XCTAssertEqual(ConsoleClusterMath.fuelRiskLevel(estRangeKm: 80, remainingDistanceM: 100_000, isNavigating: false), .none)
+    XCTAssertEqual(ConsoleClusterMath.fuelRiskLevel(estRangeKm: 80, remainingDistanceM: 100_000, isNavigating: true), .critical)
+    XCTAssertEqual(ConsoleClusterMath.fuelRiskLevel(estRangeKm: 110, remainingDistanceM: 100_000, isNavigating: true), .warning)
+    XCTAssertEqual(ConsoleClusterMath.fuelRiskLevel(estRangeKm: 150, remainingDistanceM: 100_000, isNavigating: true), .ok)
+
+    let ecuSpeed = ConsoleClusterMath.resolveSpeed(
+      ecuConnected: true, ecuSpeedKmh: 62.4, isNavigating: true, navSpeedKmh: 58.0, navSpeedSource: .gps)
+    XCTAssertEqual(ecuSpeed, ConsoleSpeedReading(valueText: "62", sourceTag: "ECU"))
+    let simSpeed = ConsoleClusterMath.resolveSpeed(
+      ecuConnected: false, ecuSpeedKmh: nil, isNavigating: true, navSpeedKmh: 49.6, navSpeedSource: .simulated)
+    XCTAssertEqual(simSpeed, ConsoleSpeedReading(valueText: "50", sourceTag: "SIM"))
+    let emptySpeed = ConsoleClusterMath.resolveSpeed(
+      ecuConnected: false, ecuSpeedKmh: nil, isNavigating: false, navSpeedKmh: 0, navSpeedSource: .none)
+    XCTAssertEqual(emptySpeed, ConsoleSpeedReading(valueText: "--", sourceTag: nil))
+
+    XCTAssertEqual(ConsoleClusterMath.formatDurationMinutes(208), "3h 28m")
+    XCTAssertEqual(ConsoleClusterMath.formatDurationMinutes(28), "28m")
+    XCTAssertEqual(ConsoleClusterMath.formatDistanceMeters(349.6), "350 m")
+    XCTAssertEqual(ConsoleClusterMath.formatDistanceMeters(1250), "1.2 km")
+
+    XCTAssertEqual(ConsoleNavManeuverIcon.symbolName(for: "Turn left"), "arrow.turn.up.left")
+    XCTAssertEqual(ConsoleNavManeuverIcon.symbolName(for: "Turn right"), "arrow.turn.up.right")
+    XCTAssertEqual(ConsoleNavManeuverIcon.symbolName(for: "Make a U-turn right"), "arrow.uturn.right")
+    XCTAssertEqual(ConsoleNavManeuverIcon.symbolName(for: "Take roundabout left"), "arrow.triangle.2.circlepath")
+    XCTAssertEqual(ConsoleNavManeuverIcon.symbolName(for: "Merge"), "arrow.triangle.merge")
+    XCTAssertEqual(ConsoleNavManeuverIcon.symbolName(for: "Continue straight"), "arrow.up")
+  }
+
+  func testPhase2LiveLogRideIntentsAndFillerSuppression() {
+    let sample = TelemetrySample(
+      timestampMs: 1_700_000_000_000,
+      rpm: 1533, speedKmh: 27, mapKpa: 45, throttlePct: 18,
+      stftB1Pct: 0, iatC: 28, oilTempC: 75, fuelRateLh: 1.5, kmpl: 18.0, ridingState: .constant)
+
+    let ridingSnap = LiveContextSnapshot(
+      connected: true, riding: true, fuelModel: .ols, latest: sample,
+      remainingFuelL: 12.0, tankCapacityL: 15.0, estRangeKm: 280,
+      rideDistanceKm: 1.0, rideFuelUsedL: 0.15, rideDurationSec: 360,
+      rideAvgKmpl: 6.5, rideAvgRpm: 1533, rideMaxSpeedKmh: 45, rideAvgSpeedKmh: 16,
+      milOn: false, dtcCount: 0, milDistanceKm: 0, sweepHz: 6.0)
+
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "Okay, how many kilometers have I covered in this ride?", snap: ridingSnap)?.text,
+      "You've covered 1.00 km in this ride.")
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "My current what is my average speed in this range", snap: ridingSnap)?.text,
+      "Your average speed for this ride is 16 km/h.")
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What was my max speed in this ride", snap: ridingSnap)?.text,
+      "Your max speed for this ride is 45 km/h.")
+
+    let promptText = BikePromptFormatter.formatLiveSnapshotForPrompt(ridingSnap)
+    XCTAssertTrue(promptText.contains("avg speed 16 km/h"))
+    XCTAssertTrue(promptText.contains("max speed 45 km/h"))
+
+    // Standalone filler / accidental gate opens must be ignored
+    for filler in ["Okay.", "Okay", "Okay, and", "Okay, and uh...", "Okay and can you uh", "Uh"] {
+      XCTAssertTrue(DeterministicIntentRouter.isFillerOnlyUtterance(filler), "Expected filler: \(filler)")
+    }
+    for real in ["Yes", "No", "Hi", "What is my RPM?", "Okay, what is my current speed?", "ETA"] {
+      XCTAssertFalse(DeterministicIntentRouter.isFillerOnlyUtterance(real), "Should not ignore: \(real)")
+    }
+  }
 }
