@@ -1,0 +1,528 @@
+import Foundation
+import UIKit
+
+@MainActor
+final class TelemetryStore: ObservableObject {
+  @Published private(set) var bleState: String = "unknown"
+  @Published private(set) var phase: String = "idle"
+  @Published private(set) var isScanning = false
+  @Published private(set) var isPolling = false
+  @Published private(set) var isRecording = false
+  @Published private(set) var isMockMode = false
+  @Published private(set) var reconnecting = false
+  @Published private(set) var reconnectAttempt = 0
+  @Published private(set) var devices: [OBD2DiscoveredDevice] = []
+  @Published private(set) var connectedDeviceId: String?
+  @Published private(set) var connectedDeviceName: String?
+  @Published private(set) var connectingDeviceId: String?
+  @Published private(set) var selectedEndpoints: OBD2UartEndpoints?
+  @Published private(set) var writeWithoutResponse = false
+  @Published private(set) var initReport: ELMInitReport?
+  @Published private(set) var healthCheck: ELMHealthCheck?
+  @Published private(set) var supportedPids: [Int] = []
+  @Published private(set) var pidModes: [Int: String] = [:]
+  @Published private(set) var metrics: [Int: PidMetricSnapshot] = [:]
+  @Published private(set) var statusMessage = "Ready to scan"
+  @Published private(set) var errorMessage: String?
+
+  @Published private(set) var sweepHz: Double = 0
+  @Published private(set) var cmdRateHz: Double = 0
+  @Published private(set) var avgLatencyMs: Int?
+  @Published private(set) var minLatencyMs: Int?
+  @Published private(set) var maxLatencyMs: Int?
+  @Published private(set) var totalCommands = 0
+  @Published private(set) var totalErrors = 0
+
+  @Published var fuelModelMode: OBDFuelModelMode = .ols {
+    didSet {
+      UserDefaults.standard.set(fuelModelMode.rawValue, forKey: Self.fuelModelKey)
+      manager.setFuelModel(fuelModelMode.rawValue)
+    }
+  }
+  @Published private(set) var fuelTank: FuelTankState = .makeDefault()
+  @Published private(set) var lastAdapter: SavedAdapterInfo?
+  @Published private(set) var rides: [RideSummary] = []
+  @Published private(set) var activeRide: RideSummary?
+  @Published var keepScreenAwake = false {
+    didSet {
+      UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+      manager.setAppContext(appState: appStateString, screenAwake: keepScreenAwake)
+    }
+  }
+
+  /// Throttled UI refresh tick (~5 Hz) while live telemetry views are visible.
+  @Published private(set) var uiTick = 0
+  var isTelemetryScreenVisible = false
+
+  let ringBuffer = TelemetryRingBuffer()
+  private let manager: OBD2Manager
+  private let storage = RideStorage()
+
+  private static let fuelModelKey = "neurotorq.fuelModelMode"
+  private static let uiThrottleMs: Int64 = 200
+
+  private var lastUiEmitMs: Int64 = 0
+  private var lastSampleAtMs: Int64 = 0
+  private var lastSpeedKmh: Double?
+  private var lastFuelRateLh: Double?
+  private var activeRideRpmSum = 0.0
+  private var activeRideRpmCount = 0
+  private var mockTimer: Timer?
+  private var mockTick = 0
+  private var appStateString = "active"
+  private var observers: [NSObjectProtocol] = []
+
+  init(manager: OBD2Manager = .shared) {
+    self.manager = manager
+    if let rawFuel = UserDefaults.standard.string(forKey: Self.fuelModelKey),
+       let parsed = OBDFuelModelMode(rawValue: rawFuel)
+    {
+      self.fuelModelMode = parsed
+    }
+
+    appStateString = UIApplication.shared.applicationState == .active ? "active" : "background"
+    manager.setFuelModel(fuelModelMode.rawValue)
+    manager.setAppContext(appState: appStateString, screenAwake: keepScreenAwake)
+
+    bindManagerCallbacks()
+    installLifecycleObservers()
+
+    Task {
+      await loadPersistedState()
+    }
+  }
+
+  deinit {
+    mockTimer?.invalidate()
+    for obs in observers {
+      NotificationCenter.default.removeObserver(obs)
+    }
+  }
+
+  // MARK: - Running Engine Acoustic Check (parity with useVoiceMode.ts)
+
+  /// PID 0C is polled ~6.7 Hz; require freshness <= 3s, no error, and > 0 RPM.
+  func hasRunningEngine(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Bool {
+    guard connectedDeviceId != nil, isPolling, !isMockMode else { return false }
+    guard let rpm = metrics[0x0C], let at = rpm.lastTimestampMs else { return false }
+    return nowMs >= at && (nowMs - at) <= 3_000 && rpm.lastError == nil && (rpm.numericValue ?? 0) > 0
+  }
+
+  var liveSnapshot: LiveContextSnapshot {
+    let ride = activeRide
+    let rideAvgKmpl = ride?.avgKmpl
+    let rideAvgRpm = (ride != nil && activeRideRpmCount > 0)
+      ? (activeRideRpmSum / Double(activeRideRpmCount)).rounded()
+      : nil
+    let estRangeKm = LiveContextSnapshot.estimateConservativeRangeKm(
+      remainingL: fuelTank.remainingL,
+      avgKmpl: rideAvgKmpl ?? 35.0,
+      reserveL: fuelTank.reserveL)
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    let durationSec = ride.map { max(0, Double(nowMs - $0.startedAtMs) / 1000.0) } ?? 0
+
+    return LiveContextSnapshot(
+      connected: connectedDeviceId != nil,
+      riding: isRecording,
+      fuelModel: fuelModelMode,
+      latest: ringBuffer.getLatest(),
+      remainingFuelL: fuelTank.remainingL,
+      tankCapacityL: fuelTank.capacityL,
+      estRangeKm: estRangeKm,
+      rideDistanceKm: ride?.distanceEstKm ?? 0,
+      rideFuelUsedL: ride?.estFuelUsedL ?? 0,
+      rideDurationSec: durationSec,
+      rideAvgKmpl: rideAvgKmpl,
+      rideAvgRpm: rideAvgRpm,
+      milOn: healthCheck?.milOn,
+      dtcCount: healthCheck?.dtcCount,
+      milDistanceKm: healthCheck?.milDistanceKm,
+      sweepHz: sweepHz)
+  }
+
+  // MARK: - BLE & Ride Actions
+
+  func startScan() {
+    manager.startScan(durationSeconds: 8.0)
+  }
+
+  func stopScan() {
+    manager.stopScan()
+  }
+
+  func connectDevice(_ device: OBD2DiscoveredDevice, savedEndpoints: OBD2UartEndpoints? = nil) {
+    if isMockMode { stopMockSession() }
+    manager.connect(deviceId: device.id, name: device.name, endpoints: savedEndpoints)
+  }
+
+  func reconnectLastAdapter() {
+    guard let lastAdapter else { return }
+    if isMockMode { stopMockSession() }
+    manager.connect(deviceId: lastAdapter.deviceId, name: lastAdapter.name, endpoints: lastAdapter.endpoints)
+  }
+
+  func cancelConnect() {
+    manager.disconnect()
+  }
+
+  func disconnect() {
+    if isMockMode {
+      stopMockSession()
+      return
+    }
+    manager.disconnect()
+  }
+
+  func setPidMode(pid: Int, mode: String) {
+    pidModes[pid] = mode
+    if !isMockMode {
+      manager.setPidMode(pid: pid, mode: mode)
+    }
+  }
+
+  func startRideRecording() {
+    guard !isRecording, !isMockMode else { return }
+    lastSampleAtMs = 0
+    lastSpeedKmh = nil
+    lastFuelRateLh = nil
+    activeRideRpmSum = 0
+    activeRideRpmCount = 0
+    manager.startRide(
+      fuelModel: fuelModelMode.rawValue,
+      milOn: healthCheck?.milOn,
+      dtcCount: healthCheck?.dtcCount,
+      milDistanceKm: healthCheck?.milDistanceKm)
+  }
+
+  func stopRideRecording() {
+    guard isRecording else { return }
+    manager.stopRide()
+    lastSampleAtMs = 0
+    lastSpeedKmh = nil
+    lastFuelRateLh = nil
+  }
+
+  func refillTank() {
+    fuelTank.remainingL = fuelTank.capacityL
+    fuelTank.lastRefillAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+    let state = PersistedAppState(fuelTank: fuelTank, lastAdapter: lastAdapter)
+    Task { await storage.saveAppState(state) }
+  }
+
+  func deleteRide(_ ride: RideSummary) {
+    Task {
+      let updated = await storage.deleteRide(ride)
+      rides = updated
+    }
+  }
+
+  func shareURL(for ride: RideSummary) async -> URL? {
+    await storage.resolveRideFileURL(for: ride)
+  }
+
+  func sendRawCommand(_ command: String) async -> ELMRawCommandResult {
+    await withCheckedContinuation { continuation in
+      manager.sendRawCommand(command) { result in
+        continuation.resume(returning: result)
+      }
+    }
+  }
+
+  // MARK: - Mock OBD2 Session (for desk testing without hardware)
+
+  func startMockSession() {
+    disconnect()
+    let sorted = ELM327Schedule.sortSupportedPids([0x0C, 0x0D, 0x0B, 0x11, 0x06, 0x03, 0x5C, 0x0F])
+    isMockMode = true
+    connectedDeviceId = "MOCK-ELM327"
+    connectedDeviceName = "Mock CB350RS OBD2"
+    supportedPids = sorted
+    pidModes = ELM327Schedule.defaultPidModes(supportedPids: sorted)
+    initMetrics(for: sorted)
+    isPolling = true
+    statusMessage = "Mock OBD2 connected (~5 Hz)"
+    errorMessage = nil
+    mockTick = 0
+
+    mockTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.stepMockTick()
+      }
+    }
+  }
+
+  func stopMockSession() {
+    mockTimer?.invalidate()
+    mockTimer = nil
+    isMockMode = false
+    clearLiveState("Disconnected")
+  }
+
+  private func stepMockTick() {
+    mockTick += 1
+    let now = Int64(Date().timeIntervalSince1970 * 1000)
+    let t = Double(mockTick)
+    let rpm = (3200.0 + sin(t / 10.0) * 1200.0).rounded()
+    let speed = (55.0 + sin(t / 12.0) * 20.0).rounded()
+    let map = (52.0 + sin(t / 10.0) * 15.0).rounded()
+    let tps = (25.0 + sin(t / 10.0) * 15.0).rounded()
+    let oil = min(105.0, (72.0 + t * 0.05).rounded())
+
+    let fakeSamples: [ELMDecodedPidValue] = [
+      ELMDecodedPidValue(pidNumber: 0x0C, command: "010C", name: "Engine RPM", unit: "rpm", numericValue: rpm, formatted: "\(Int(rpm))", rawHex: "", known: true),
+      ELMDecodedPidValue(pidNumber: 0x0D, command: "010D", name: "Vehicle Speed", unit: "km/h", numericValue: speed, formatted: "\(Int(speed)) km/h", rawHex: "", known: true),
+      ELMDecodedPidValue(pidNumber: 0x0B, command: "010B", name: "Intake MAP", unit: "kPa", numericValue: map, formatted: "\(Int(map)) kPa", rawHex: "", known: true),
+      ELMDecodedPidValue(pidNumber: 0x11, command: "0111", name: "Throttle Position", unit: "%", numericValue: tps, formatted: "\(Int(tps))%", rawHex: "", known: true),
+      ELMDecodedPidValue(pidNumber: 0x06, command: "0106", name: "Short-Term Fuel Trim B1", unit: "%", numericValue: 0, formatted: "0%", rawHex: "", known: true),
+      ELMDecodedPidValue(pidNumber: 0x5C, command: "015C", name: "Engine Oil Temp", unit: "°C", numericValue: oil, formatted: "\(Int(oil)) °C", rawHex: "", known: true),
+    ]
+    for item in fakeSamples {
+      updateMetric(item, timestampMs: now)
+    }
+    sweepHz = 5.0
+    cmdRateHz = 5.0
+    ingestLiveSample(nowMs: now)
+    maybeBumpUiTick(nowMs: now)
+  }
+
+  // MARK: - Private
+
+  private func loadPersistedState() async {
+    let appState = await storage.loadAppState()
+    let recoveredRides = await storage.loadAndRecoverRides()
+    fuelTank = appState.fuelTank
+    lastAdapter = appState.lastAdapter
+    rides = recoveredRides
+    manager.refresh()
+  }
+
+  private func bindManagerCallbacks() {
+    manager.onStateChange = { [weak self] state in
+      Task { @MainActor [weak self] in
+        self?.handleNativeState(state)
+      }
+    }
+    manager.onSamples = { [weak self] batch in
+      Task { @MainActor [weak self] in
+        self?.handleNativeSamples(batch)
+      }
+    }
+    manager.onRideUpdate = { [weak self] dict in
+      guard let summary = RideSummary(dictionary: dict) else { return }
+      Task { @MainActor [weak self] in
+        self?.handleNativeRideUpdate(summary)
+      }
+    }
+  }
+
+  private func installLifecycleObservers() {
+    let center = NotificationCenter.default
+    observers = [
+      center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          self.appStateString = "active"
+          self.manager.setAppContext(appState: "active", screenAwake: self.keepScreenAwake)
+        }
+      },
+      center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          self.appStateString = "background"
+          self.manager.setAppContext(appState: "background", screenAwake: self.keepScreenAwake)
+        }
+      },
+    ]
+  }
+
+  private func handleNativeState(_ state: OBD2StateSnapshot) {
+    guard !isMockMode else { return }
+    let prevConnected = connectedDeviceId
+    let becameConnected = prevConnected == nil && state.connectedDeviceId != nil
+    let becameDisconnected = prevConnected != nil && state.connectedDeviceId == nil
+
+    if becameDisconnected {
+      clearLiveState(state.statusMessage)
+    }
+
+    bleState = state.bleState
+    phase = state.phase
+    isScanning = state.isScanning
+    isPolling = state.isPolling
+    reconnecting = state.reconnecting
+    reconnectAttempt = state.reconnectAttempt
+    devices = state.devices
+    connectedDeviceId = state.connectedDeviceId
+    connectedDeviceName = state.connectedDeviceName
+    connectingDeviceId = state.connectingDeviceId
+    selectedEndpoints = state.endpoints
+    writeWithoutResponse = state.writeWithoutResponse
+    initReport = state.initReport
+    if let hc = state.healthCheck { healthCheck = hc }
+    supportedPids = state.supportedPids
+    pidModes = state.pidModes
+    statusMessage = state.statusMessage
+    errorMessage = state.errorMessage
+    sweepHz = state.sweepHz
+    cmdRateHz = state.cmdRateHz
+    avgLatencyMs = state.avgLatencyMs
+    minLatencyMs = state.minLatencyMs
+    maxLatencyMs = state.maxLatencyMs
+    totalCommands = state.totalCommands
+    totalErrors = state.totalErrors
+
+    if becameConnected {
+      initMetrics(for: state.supportedPids)
+      if let ep = state.endpoints, let devId = state.connectedDeviceId {
+        let saved = SavedAdapterInfo(deviceId: devId, name: state.connectedDeviceName, endpoints: ep)
+        lastAdapter = saved
+        let persisted = PersistedAppState(fuelTank: fuelTank, lastAdapter: saved)
+        Task { await storage.saveAppState(persisted) }
+      }
+    }
+  }
+
+  private func handleNativeSamples(_ batch: OBD2SampleBatch) {
+    guard !isMockMode, connectedDeviceId != nil else { return }
+    sweepHz = batch.sweepHz
+    cmdRateHz = batch.cmdRateHz
+    avgLatencyMs = batch.avgLatencyMs
+    minLatencyMs = batch.minLatencyMs
+    maxLatencyMs = batch.maxLatencyMs
+    totalCommands = batch.totalCommands
+    totalErrors = batch.totalErrors
+    writeWithoutResponse = batch.writeWithoutResponse
+
+    for item in batch.decoded {
+      updateMetric(item, timestampMs: batch.timestampMs)
+    }
+    ingestLiveSample(nowMs: batch.timestampMs)
+    maybeBumpUiTick(nowMs: batch.timestampMs)
+  }
+
+  private func handleNativeRideUpdate(_ summary: RideSummary) {
+    let isEnded = summary.endedAtMs != nil
+    if let idx = rides.firstIndex(where: { $0.id == summary.id }) {
+      rides[idx] = summary
+    } else {
+      rides.insert(summary, at: 0)
+    }
+    if isEnded {
+      if activeRide?.id == summary.id {
+        activeRide = nil
+        isRecording = false
+      }
+      let persisted = PersistedAppState(fuelTank: fuelTank, lastAdapter: lastAdapter)
+      Task { await storage.saveAppState(persisted) }
+    } else {
+      activeRide = summary
+      isRecording = true
+    }
+    Task { await storage.upsertRideSummary(summary) }
+  }
+
+  private func initMetrics(for pids: [Int]) {
+    var map: [Int: PidMetricSnapshot] = [:]
+    for pid in pids {
+      let entry = ELMPidCatalog.entries[pid]
+      map[pid] = PidMetricSnapshot(
+        pidNumber: pid,
+        name: entry?.name ?? String(format: "PID 0x%02X", pid),
+        unit: entry?.unit ?? "",
+        numericValue: nil,
+        formatted: "—",
+        lastTimestampMs: nil,
+        lastError: nil)
+    }
+    metrics = map
+  }
+
+  private func updateMetric(_ decoded: ELMDecodedPidValue, timestampMs: Int64) {
+    var snap = metrics[decoded.pidNumber] ?? PidMetricSnapshot(
+      pidNumber: decoded.pidNumber,
+      name: decoded.name,
+      unit: decoded.unit,
+      numericValue: nil,
+      formatted: "—",
+      lastTimestampMs: nil,
+      lastError: nil)
+    snap.numericValue = decoded.numericValue
+    snap.formatted = decoded.formatted
+    snap.lastTimestampMs = timestampMs
+    snap.lastError = nil
+    metrics[decoded.pidNumber] = snap
+  }
+
+  private func ingestLiveSample(nowMs: Int64) {
+    let rpm = metrics[0x0C]?.numericValue
+    let speedKmh = metrics[0x0D]?.numericValue
+    let mapKpa = metrics[0x0B]?.numericValue
+    let throttlePct = metrics[0x11]?.numericValue
+    let stftB1Pct = metrics[0x06]?.numericValue
+    let iatC = metrics[0x0F]?.numericValue
+    let oilTempC = metrics[0x5C]?.numericValue
+
+    let ridingState = OBDFuelEstimator.classifyRidingState(prevSpeedKmh: lastSpeedKmh, nextSpeedKmh: speedKmh)
+    let est = OBDFuelEstimator.estimate(
+      rpm: rpm,
+      mapKpa: mapKpa,
+      speedKmh: speedKmh,
+      iatC: iatC,
+      stftPct: stftB1Pct,
+      mode: fuelModelMode)
+
+    let dtMs = lastSampleAtMs > 0 ? (nowMs - lastSampleAtMs) : 0
+    if dtMs > 0 {
+      let usedL = OBDFuelEstimator.integrateFuelUsedL(prevRateLh: lastFuelRateLh, nextRateLh: est.fuelRateLh, deltaMs: dtMs)
+      if usedL > 0 {
+        fuelTank.remainingL = max(0, fuelTank.remainingL - usedL)
+      }
+      if activeRide != nil, let rpm {
+        activeRideRpmSum += rpm
+        activeRideRpmCount += 1
+      }
+    }
+
+    lastSampleAtMs = nowMs
+    lastSpeedKmh = speedKmh
+    lastFuelRateLh = est.fuelRateLh
+
+    ringBuffer.push(TelemetrySample(
+      timestampMs: nowMs,
+      rpm: rpm,
+      speedKmh: speedKmh,
+      mapKpa: mapKpa,
+      throttlePct: throttlePct,
+      stftB1Pct: stftB1Pct,
+      iatC: iatC,
+      oilTempC: oilTempC,
+      fuelRateLh: est.fuelRateLh,
+      kmpl: est.kmpl,
+      ridingState: ridingState))
+  }
+
+  private func clearLiveState(_ reason: String) {
+    connectedDeviceId = nil
+    connectedDeviceName = nil
+    connectingDeviceId = nil
+    isPolling = false
+    selectedEndpoints = nil
+    initReport = nil
+    healthCheck = nil
+    supportedPids = []
+    pidModes = [:]
+    metrics = [:]
+    sweepHz = 0
+    cmdRateHz = 0
+    statusMessage = reason
+    lastSampleAtMs = 0
+    lastSpeedKmh = nil
+    lastFuelRateLh = nil
+  }
+
+  private func maybeBumpUiTick(nowMs: Int64) {
+    guard isTelemetryScreenVisible, (nowMs - lastUiEmitMs) >= Self.uiThrottleMs else { return }
+    lastUiEmitMs = nowMs
+    uiTick &+= 1
+  }
+}

@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# Large binary framework (APFS-cloned from llama.cpp b13721)
+Frameworks/llama.xcframework/
+
+# SwiftPM / Xcode build & user state
+.build/
+**/xcuserdata/
+DerivedData/
+*.moved-aside
+*.ipa
+*.dSYM.zip
+*.dSYM

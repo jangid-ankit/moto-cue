@@ -1,0 +1,529 @@
+@preconcurrency import AVFoundation
+import Foundation
+
+/// Shared single-engine audio hub for both low-latency TTS playback (24 kHz output tap)
+/// and live microphone capture (16 kHz converted input tap).
+///
+/// Supports both:
+/// - Always-On Gated mode (`configureAudioSession = true`, continuous duplex `.playAndRecord`)
+/// - ENT On-Demand mode (`configureAudioSession = false`, VoiceSessionCoordinator owns CallKit/Direct AVAudioSession)
+final class StreamingAudioPlayer: @unchecked Sendable {
+  static let shared = StreamingAudioPlayer()
+
+  private let lock = NSRecursiveLock()
+  private let audioWorkQueue = DispatchQueue(label: "com.ankit.neurotorq.audiohub")
+  private var engine: AVAudioEngine?
+  private var playerNode: AVAudioPlayerNode?
+  private var currentFormat: AVAudioFormat?
+  private var currentRate: Double = 24000
+  private var pendingBuffers: Int = 0
+  private var finishContinuation: CheckedContinuation<Bool, Never>?
+  private var isMicCapturing: Bool = false
+  private var hasInputTap: Bool = false
+  private var micCallback: (@Sendable ([Float], Int32) -> Void)?
+  private var configObserver: NSObjectProtocol?
+
+  static func configurePlayAndRecordSession() {
+    let session = AVAudioSession.sharedInstance()
+    let desiredCategory: AVAudioSession.Category = .playAndRecord
+    let desiredMode: AVAudioSession.Mode = .default
+    let desiredOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+    do {
+      let needsCategory =
+        session.category != desiredCategory
+        || session.mode != desiredMode
+        || !session.categoryOptions.isSuperset(of: desiredOptions)
+      if needsCategory {
+        try session.setCategory(desiredCategory, mode: desiredMode, options: desiredOptions)
+      }
+      try session.setActive(true)
+      let hasExternalOutput = session.currentRoute.outputs.contains { port in
+        port.portType == .bluetoothA2DP
+          || port.portType == .bluetoothHFP
+          || port.portType == .bluetoothLE
+          || port.portType == .headphones
+          || port.portType == .carAudio
+          || port.portType == .airPlay
+      }
+      if !hasExternalOutput {
+        try session.overrideOutputAudioPort(.speaker)
+      }
+    } catch {
+      print("StreamingAudioPlayer: AVAudioSession error: \(error.localizedDescription)")
+    }
+  }
+
+  static func deactivateAudioSession() {
+    try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+  }
+
+  static func currentOutputRouteLabel() -> String {
+    let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+    guard let first = outputs.first else { return "none" }
+    return first.portName
+  }
+
+  func prepare(sampleRate: Double = 24000, configureAudioSession: Bool = true) {
+    lock.lock()
+    defer { lock.unlock() }
+    if configureAudioSession && (engine == nil || !(engine?.isRunning ?? false)) {
+      Self.configurePlayAndRecordSession()
+    }
+    ensureEngineLocked(sampleRate: sampleRate)
+  }
+
+  private(set) var lastPlaybackDebug: String = ""
+  private var uttMaxPeak: Float = 0
+  private var uttScheduled: Int = 0
+  private var uttCompleted: Int = 0
+
+  private struct TeardownParts {
+    let observer: NSObjectProtocol?
+    let playerNode: AVAudioPlayerNode?
+    let engine: AVAudioEngine?
+    let hadInputTap: Bool
+  }
+
+  func startMicCapture(
+    targetSampleRate: Double = 16000,
+    bufferSize: AVAudioFrameCount = 1024,
+    configureAudioSession: Bool = true,
+    onSamples: @escaping @Sendable ([Float], Int32) -> Void
+  ) throws {
+    if configureAudioSession {
+      Self.configurePlayAndRecordSession()
+    }
+
+    lock.lock()
+    let oldParts = detachEngineLocked()
+    lock.unlock()
+    Self.finishTeardown(oldParts)
+
+    lock.lock()
+    let staleParts = detachEngineLocked()
+    if staleParts.engine != nil || staleParts.observer != nil {
+      lock.unlock()
+      Self.finishTeardown(staleParts)
+      lock.lock()
+    }
+
+    let newEngine = AVAudioEngine()
+    let newNode = AVAudioPlayerNode()
+    newNode.volume = 1.0
+    guard let playFormat = AVAudioFormat(
+      commonFormat: .pcmFormatFloat32,
+      sampleRate: currentRate,
+      channels: 1,
+      interleaved: false
+    ) else {
+      lock.unlock()
+      throw NSError(
+        domain: "StreamingAudioPlayer",
+        code: -1,
+        userInfo: [NSLocalizedDescriptionKey: "Failed to create 24 kHz playback format."]
+      )
+    }
+    newEngine.attach(newNode)
+    newEngine.connect(newNode, to: newEngine.mainMixerNode, format: playFormat)
+    newEngine.mainMixerNode.outputVolume = 1.0
+
+    let inputNode = newEngine.inputNode
+    let inputFormat = inputNode.outputFormat(forBus: 0)
+    guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+      lock.unlock()
+      throw NSError(
+        domain: "StreamingAudioPlayer",
+        code: -2,
+        userInfo: [NSLocalizedDescriptionKey: "Invalid mic input format (\(inputFormat.sampleRate) Hz, \(inputFormat.channelCount) ch)."]
+      )
+    }
+
+    guard let targetFormat = AVAudioFormat(
+      commonFormat: .pcmFormatFloat32,
+      sampleRate: targetSampleRate,
+      channels: 1,
+      interleaved: false
+    ) else {
+      lock.unlock()
+      throw NSError(
+        domain: "StreamingAudioPlayer",
+        code: -3,
+        userInfo: [NSLocalizedDescriptionKey: "Failed to create 16 kHz target format."]
+      )
+    }
+
+    let needsConversion =
+      inputFormat.sampleRate != targetFormat.sampleRate
+      || inputFormat.channelCount != targetFormat.channelCount
+      || inputFormat.commonFormat != targetFormat.commonFormat
+    let converter = needsConversion ? AVAudioConverter(from: inputFormat, to: targetFormat) : nil
+
+    micCallback = onSamples
+    isMicCapturing = true
+    hasInputTap = true
+
+    inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: inputFormat) { [weak self] buffer, _ in
+      guard let self else { return }
+      let samples: [Float]
+      let rate: Int32
+
+      if let converter {
+        let ratio = targetFormat.sampleRate / inputFormat.sampleRate
+        let capacity = AVAudioFrameCount(max(1.0, ceil(Double(buffer.frameLength) * ratio)))
+        guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+          return
+        }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: converted, error: &error) { _, outStatus in
+          if supplied {
+            outStatus.pointee = .noDataNow
+            return nil
+          }
+          supplied = true
+          outStatus.pointee = .haveData
+          return buffer
+        }
+        if status == .error || error != nil {
+          return
+        }
+        guard let ch = converted.floatChannelData?[0], converted.frameLength > 0 else { return }
+        samples = Array(UnsafeBufferPointer(start: ch, count: Int(converted.frameLength)))
+        rate = Int32(targetFormat.sampleRate)
+      } else {
+        guard let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
+        samples = Array(UnsafeBufferPointer(start: ch, count: Int(buffer.frameLength)))
+        rate = Int32(inputFormat.sampleRate)
+      }
+
+      if !samples.isEmpty {
+        self.dispatchMicSamples(samples, sampleRate: rate)
+      }
+    }
+
+    attachConfigObserverLocked(to: newEngine)
+
+    do {
+      newEngine.prepare()
+      try newEngine.start()
+      newNode.play()
+    } catch {
+      let failedObserver = configObserver
+      configObserver = nil
+      isMicCapturing = false
+      micCallback = nil
+      hasInputTap = false
+      lock.unlock()
+      Self.finishTeardown(
+        TeardownParts(
+          observer: failedObserver,
+          playerNode: newNode,
+          engine: newEngine,
+          hadInputTap: true
+        )
+      )
+      throw error
+    }
+
+    self.engine = newEngine
+    self.playerNode = newNode
+    self.currentFormat = playFormat
+    let running = newEngine.isRunning
+    lock.unlock()
+    print(String(
+      format: "AUDIO_HUB: fresh duplex engine started (in=%.0f Hz/%uch -> %.0f Hz, play=%.0f Hz, run=%d)",
+      inputFormat.sampleRate, inputFormat.channelCount, targetSampleRate, currentRate, running ? 1 : 0
+    ))
+  }
+
+  func stopMicCapture() {
+    lock.lock()
+    isMicCapturing = false
+    micCallback = nil
+    let parts = detachEngineLocked()
+    let cont = finishContinuation
+    finishContinuation = nil
+    pendingBuffers = 0
+    lock.unlock()
+    Self.finishTeardown(parts)
+    cont?.resume(returning: false)
+    print("AUDIO_HUB: mic capture stopped & engine reset")
+  }
+
+  var pendingBufferCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return pendingBuffers
+  }
+
+  func startNewUtteranceStats() {
+    lock.lock()
+    uttMaxPeak = 0
+    uttScheduled = 0
+    uttCompleted = 0
+    lock.unlock()
+  }
+
+  func enqueue(_ samples: [Float], sampleRate: Double) {
+    guard !samples.isEmpty else { return }
+
+    lock.lock()
+    ensureEngineLocked(sampleRate: sampleRate)
+    guard let format = currentFormat, let node = playerNode, let engine else {
+      lock.unlock()
+      print("AUDIO_HUB: enqueue dropped — engine/node missing")
+      return
+    }
+    guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)) else {
+      lock.unlock()
+      return
+    }
+    buffer.frameLength = AVAudioFrameCount(samples.count)
+    if let channel = buffer.floatChannelData?[0] {
+      samples.withUnsafeBufferPointer { src in
+        guard let base = src.baseAddress else { return }
+        channel.update(from: base, count: samples.count)
+      }
+    }
+    let wasIdle = pendingBuffers == 0
+    if wasIdle && uttScheduled == uttCompleted {
+      uttMaxPeak = 0
+      uttScheduled = 0
+      uttCompleted = 0
+    }
+    var chunkPeak: Float = 0
+    var i = 0
+    while i < samples.count {
+      let v = abs(samples[i])
+      if v > chunkPeak { chunkPeak = v }
+      i += 4
+    }
+    if chunkPeak > uttMaxPeak { uttMaxPeak = chunkPeak }
+    uttScheduled += 1
+    pendingBuffers += 1
+    if !engine.isRunning {
+      engine.prepare()
+      try? engine.start()
+    }
+    node.volume = 1.0
+    engine.mainMixerNode.outputVolume = 1.0
+    if !node.isPlaying {
+      node.play()
+    }
+    node.scheduleBuffer(buffer) { [weak self] in
+      self?.bufferCompleted()
+    }
+    let running = engine.isRunning
+    let playing = node.isPlaying
+    let queued = pendingBuffers
+    let route = Self.currentOutputRouteLabel()
+    let vol = AVAudioSession.sharedInstance().outputVolume
+    let msg = String(
+      format: "%@ vol=%.0f%% pk=%.2f bufs=%d/%d mic=%d run=%d play=%d",
+      route, vol * 100, uttMaxPeak, uttCompleted, uttScheduled,
+      isMicCapturing ? 1 : 0, running ? 1 : 0, playing ? 1 : 0
+    )
+    lastPlaybackDebug = msg
+    if wasIdle {
+      print("AUDIO_HUB: first buf \(msg) (\(samples.count) smp @ \(Int(sampleRate)) Hz, q=\(queued))")
+    }
+    lock.unlock()
+  }
+
+  @discardableResult
+  func waitUntilDrained(timeoutSeconds: Double = 15.0) async -> Bool {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+      lock.lock()
+      if pendingBuffers <= 0 {
+        lock.unlock()
+        continuation.resume(returning: true)
+        return
+      }
+      finishContinuation?.resume(returning: false)
+      finishContinuation = continuation
+      lock.unlock()
+
+      DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+        guard let self else { return }
+        self.lock.lock()
+        let timedOut = self.pendingBuffers > 0 && self.finishContinuation != nil
+        let cont = timedOut ? self.finishContinuation : nil
+        let stuck = self.pendingBuffers
+        if timedOut {
+          self.finishContinuation = nil
+          self.pendingBuffers = 0
+        }
+        self.lock.unlock()
+        if let cont {
+          print("AUDIO_HUB: waitUntilDrained timed out after \(timeoutSeconds)s with \(stuck) buffer(s) pending")
+          cont.resume(returning: false)
+        }
+      }
+    }
+  }
+
+  func stop() {
+    lock.lock()
+    let cont = finishContinuation
+    finishContinuation = nil
+    pendingBuffers = 0
+    let node = playerNode
+    lock.unlock()
+
+    node?.stop()
+    cont?.resume(returning: false)
+  }
+
+  func resetEngine() {
+    lock.lock()
+    isMicCapturing = false
+    micCallback = nil
+    let parts = detachEngineLocked()
+    let cont = finishContinuation
+    finishContinuation = nil
+    pendingBuffers = 0
+    lock.unlock()
+    Self.finishTeardown(parts)
+    cont?.resume(returning: false)
+  }
+
+  private func dispatchMicSamples(_ samples: [Float], sampleRate: Int32) {
+    lock.lock()
+    let cb = isMicCapturing ? micCallback : nil
+    lock.unlock()
+    cb?(samples, sampleRate)
+  }
+
+  private func bufferCompleted() {
+    lock.lock()
+    pendingBuffers = max(0, pendingBuffers - 1)
+    uttCompleted += 1
+    let done = pendingBuffers == 0
+    let cont = done ? finishContinuation : nil
+    if done {
+      finishContinuation = nil
+      let route = Self.currentOutputRouteLabel()
+      let vol = AVAudioSession.sharedInstance().outputVolume
+      lastPlaybackDebug = String(
+        format: "%@ vol=%.0f%% pk=%.2f bufs=%d/%d mic=%d done",
+        route, vol * 100, uttMaxPeak, uttCompleted, uttScheduled,
+        isMicCapturing ? 1 : 0
+      )
+    }
+    lock.unlock()
+    cont?.resume(returning: true)
+  }
+
+  private func ensureEngineLocked(sampleRate: Double) {
+    guard let format = AVAudioFormat(
+      commonFormat: .pcmFormatFloat32,
+      sampleRate: sampleRate,
+      channels: 1,
+      interleaved: false
+    ) else {
+      return
+    }
+
+    if let engine, let playerNode {
+      if currentRate != sampleRate {
+        playerNode.stop()
+        engine.disconnectNodeOutput(playerNode)
+        engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+        currentFormat = format
+        currentRate = sampleRate
+      }
+      if !engine.isRunning {
+        engine.prepare()
+        try? engine.start()
+      }
+      if !playerNode.isPlaying {
+        playerNode.play()
+      }
+      return
+    }
+
+    let newEngine = AVAudioEngine()
+    let newNode = AVAudioPlayerNode()
+    newNode.volume = 1.0
+    newEngine.attach(newNode)
+    newEngine.connect(newNode, to: newEngine.mainMixerNode, format: format)
+    newEngine.mainMixerNode.outputVolume = 1.0
+    attachConfigObserverLocked(to: newEngine)
+
+    do {
+      newEngine.prepare()
+      try newEngine.start()
+      newNode.play()
+    } catch {
+      print("StreamingAudioPlayer: failed to start engine: \(error.localizedDescription)")
+    }
+    self.engine = newEngine
+    self.playerNode = newNode
+    self.currentFormat = format
+    self.currentRate = sampleRate
+  }
+
+  private func attachConfigObserverLocked(to targetEngine: AVAudioEngine) {
+    if let old = configObserver {
+      NotificationCenter.default.removeObserver(old)
+      configObserver = nil
+    }
+    configObserver = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange,
+      object: targetEngine,
+      queue: nil
+    ) { [weak self] _ in
+      self?.audioWorkQueue.async {
+        self?.handleConfigurationChange()
+      }
+    }
+  }
+
+  private func detachEngineLocked() -> TeardownParts {
+    let parts = TeardownParts(
+      observer: configObserver,
+      playerNode: playerNode,
+      engine: engine,
+      hadInputTap: hasInputTap
+    )
+    configObserver = nil
+    hasInputTap = false
+    playerNode = nil
+    engine = nil
+    currentFormat = nil
+    return parts
+  }
+
+  private static func finishTeardown(_ parts: TeardownParts) {
+    if let observer = parts.observer {
+      NotificationCenter.default.removeObserver(observer)
+    }
+    parts.playerNode?.stop()
+    if let engine = parts.engine {
+      if parts.hadInputTap {
+        engine.inputNode.removeTap(onBus: 0)
+      }
+      engine.stop()
+    }
+  }
+
+  private func handleConfigurationChange() {
+    lock.lock()
+    guard let engine else {
+      lock.unlock()
+      return
+    }
+    let capturing = isMicCapturing
+    if !engine.isRunning {
+      do {
+        engine.prepare()
+        try engine.start()
+        playerNode?.play()
+        print("AUDIO_HUB: restarted engine after configuration change (mic=\(capturing))")
+      } catch {
+        print("AUDIO_HUB: failed to restart after configuration change: \(error.localizedDescription)")
+      }
+    }
+    lock.unlock()
+  }
+}

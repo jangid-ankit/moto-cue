@@ -1,0 +1,175 @@
+import Foundation
+
+struct FuelTankState: Codable, Equatable, Sendable {
+  var capacityL: Double
+  var remainingL: Double
+  var reserveL: Double
+  var lastRefillAtMs: Int64
+
+  static func makeDefault(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> FuelTankState {
+    FuelTankState(capacityL: 15.0, remainingL: 15.0, reserveL: 2.0, lastRefillAtMs: nowMs)
+  }
+}
+
+struct SavedAdapterInfo: Codable, Equatable, Sendable {
+  let deviceId: String
+  let name: String?
+  let endpoints: OBD2UartEndpoints
+}
+
+struct PersistedAppState: Codable, Equatable, Sendable {
+  var fuelTank: FuelTankState
+  var lastAdapter: SavedAdapterInfo?
+}
+
+struct RideSummary: Codable, Identifiable, Equatable, Sendable {
+  let id: String
+  let fileName: String
+  var filePath: String
+  let startedAtMs: Int64
+  var endedAtMs: Int64?
+  var rowCount: Int
+  var errorCount: Int
+  var estFuelUsedL: Double
+  var distanceEstKm: Double
+  var maxRpm: Double
+  var maxSpeedKmh: Double
+  var maxOilTempC: Double?
+  var milOn: Bool?
+  var dtcCount: Int?
+  var milDistanceKm: Double?
+
+  var avgKmpl: Double? {
+    guard estFuelUsedL > 0.005 else { return nil }
+    return (distanceEstKm / estFuelUsedL * 10).rounded() / 10
+  }
+
+  init(
+    id: String,
+    fileName: String,
+    filePath: String,
+    startedAtMs: Int64,
+    endedAtMs: Int64? = nil,
+    rowCount: Int = 0,
+    errorCount: Int = 0,
+    estFuelUsedL: Double = 0,
+    distanceEstKm: Double = 0,
+    maxRpm: Double = 0,
+    maxSpeedKmh: Double = 0,
+    maxOilTempC: Double? = nil,
+    milOn: Bool? = nil,
+    dtcCount: Int? = nil,
+    milDistanceKm: Double? = nil
+  ) {
+    self.id = id
+    self.fileName = fileName
+    self.filePath = filePath
+    self.startedAtMs = startedAtMs
+    self.endedAtMs = endedAtMs
+    self.rowCount = rowCount
+    self.errorCount = errorCount
+    self.estFuelUsedL = estFuelUsedL
+    self.distanceEstKm = distanceEstKm
+    self.maxRpm = maxRpm
+    self.maxSpeedKmh = maxSpeedKmh
+    self.maxOilTempC = maxOilTempC
+    self.milOn = milOn
+    self.dtcCount = dtcCount
+    self.milDistanceKm = milDistanceKm
+  }
+
+  init?(dictionary dict: [String: Any]) {
+    guard let id = dict["id"] as? String,
+          let fileName = dict["fileName"] as? String,
+          let filePath = dict["filePath"] as? String,
+          let startedAtMs = (dict["startedAtMs"] as? NSNumber)?.int64Value
+    else { return nil }
+    self.id = id
+    self.fileName = fileName
+    self.filePath = filePath
+    self.startedAtMs = startedAtMs
+    self.endedAtMs = (dict["endedAtMs"] as? NSNumber)?.int64Value
+    self.rowCount = (dict["rowCount"] as? NSNumber)?.intValue ?? 0
+    self.errorCount = (dict["errorCount"] as? NSNumber)?.intValue ?? 0
+    self.estFuelUsedL = (dict["estFuelUsedL"] as? NSNumber)?.doubleValue ?? 0
+    self.distanceEstKm = (dict["distanceEstKm"] as? NSNumber)?.doubleValue ?? 0
+    self.maxRpm = (dict["maxRpm"] as? NSNumber)?.doubleValue ?? 0
+    self.maxSpeedKmh = (dict["maxSpeedKmh"] as? NSNumber)?.doubleValue ?? 0
+    self.maxOilTempC = (dict["maxOilTempC"] as? NSNumber)?.doubleValue
+    self.milOn = (dict["milOn"] as? NSNumber)?.boolValue
+    self.dtcCount = (dict["dtcCount"] as? NSNumber)?.intValue
+    self.milDistanceKm = (dict["milDistanceKm"] as? NSNumber)?.doubleValue
+  }
+}
+
+struct PidMetricSnapshot: Identifiable, Equatable, Sendable {
+  var id: Int { pidNumber }
+  let pidNumber: Int
+  let name: String
+  let unit: String
+  var numericValue: Double?
+  var formatted: String
+  var lastTimestampMs: Int64?
+  var lastError: String?
+}
+
+struct TelemetrySample: Equatable, Sendable {
+  let timestampMs: Int64
+  let rpm: Double?
+  let speedKmh: Double?
+  let mapKpa: Double?
+  let throttlePct: Double?
+  let stftB1Pct: Double?
+  let iatC: Double?
+  let oilTempC: Double?
+  let fuelRateLh: Double?
+  let kmpl: Double?
+  let ridingState: OBDRidingState
+}
+
+struct WindowStats: Equatable, Sendable {
+  let windowSeconds: Int
+  let sampleCount: Int
+  let avgRpm: Int?
+  let maxRpm: Int?
+  let avgSpeedKmh: Double?
+  let maxSpeedKmh: Int?
+  let avgMapKpa: Double?
+  let avgFuelLh: Double?
+  let avgKmpl: Double?
+  let avgStftPct: Double?
+  let maxOilTempC: Double?
+  let latestOilTempC: Double?
+  let latestIatC: Double?
+  let stateBreakdownPct: [OBDRidingState: Int]
+}
+
+struct LiveContextSnapshot: Equatable, Sendable {
+  let connected: Bool
+  let riding: Bool
+  let fuelModel: OBDFuelModelMode
+  let latest: TelemetrySample?
+  let remainingFuelL: Double
+  let tankCapacityL: Double
+  let estRangeKm: Int?
+  let rideDistanceKm: Double
+  let rideFuelUsedL: Double
+  let rideDurationSec: Double
+  let rideAvgKmpl: Double?
+  let rideAvgRpm: Double?
+  let milOn: Bool?
+  let dtcCount: Int?
+  let milDistanceKm: Double?
+  let sweepHz: Double
+
+  static func estimateConservativeRangeKm(
+    remainingL: Double,
+    avgKmpl: Double?,
+    reserveL: Double,
+    safetyFactor: Double = 0.85
+  ) -> Int? {
+    guard let avgKmpl, avgKmpl > 0 else { return nil }
+    let usableL = max(0, remainingL - reserveL)
+    return Int((usableL * avgKmpl * safetyFactor).rounded())
+  }
+}

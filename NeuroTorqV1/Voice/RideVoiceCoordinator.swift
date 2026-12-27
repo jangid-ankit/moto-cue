@@ -1,0 +1,683 @@
+import Foundation
+import UIKit
+
+/// Pure state & compute transition rules so Ride Voice mode behavior can be unit-tested offline.
+enum RideVoicePolicy {
+  /// Computes the safe runtime `nGpuLayers` given the user's saved preference,
+  /// whether Ride Voice is armed, the Auto-Switch setting, and app foreground state.
+  static func effectiveGpuLayers(
+    savedGpuLayers: Int32,
+    isRideArmed: Bool,
+    autoSwitchOnBackground: Bool,
+    isAppActive: Bool
+  ) -> Int32 {
+    guard savedGpuLayers > 0 else { return 0 }
+    if autoSwitchOnBackground {
+      return isAppActive ? savedGpuLayers : 0
+    }
+    if isRideArmed {
+      // Without Auto-Switch, Ride Voice runs CPU-only so locking the phone never crashes Metal.
+      return 0
+    }
+    return isAppActive ? savedGpuLayers : 0
+  }
+
+  /// Determines the next RideVoicePhase when Honda BTU transitions while Ride Voice is armed.
+  static func nextPhaseOnHondaTransition(
+    currentPhase: RideVoicePhase,
+    engineMode: VoiceEngineMode,
+    hondaSnapshot: HondaBTUSnapshot,
+    bikeWasConnectedInSession: Bool
+  ) -> RideVoicePhase {
+    guard currentPhase.isArmed else { return .off }
+
+    // If Honda was never part of this desk/EarPods ride session, ignore idle Honda state.
+    if !bikeWasConnectedInSession && hondaSnapshot.state == "Off" {
+      return currentPhase
+    }
+
+    if hondaSnapshot.state == "Off" {
+      return .off
+    }
+
+    // Fatal auth/setup error states contain " · " except transient reconnect / connected notices.
+    let isFatalError = hondaSnapshot.state.contains(" · ")
+      && !hondaSnapshot.state.hasPrefix("Disconnected")
+      && !hondaSnapshot.state.hasPrefix("Connected")
+    if isFatalError {
+      return .off
+    }
+
+    if hondaSnapshot.isReady {
+      if currentPhase == .waitingBikeReconnect {
+        return engineMode == .alwaysOnGated ? .listeningGated : .entReady
+      }
+      return currentPhase
+    }
+
+    // Transient disconnect, brownout reconnect, or mode flip back to bike mode (0x0A).
+    return .waitingBikeReconnect
+  }
+}
+
+/// Unified orchestrator tying Honda BTU ENT control, OBD2 telemetry, Audio Mode switching
+/// (Always-On Gated vs ENT On-Demand / CallKit HFP), and Auto-Switch Metal <-> CPU together.
+@MainActor
+final class RideVoiceCoordinator: ObservableObject {
+  @Published var audioEngineMode: VoiceEngineMode = .alwaysOnGated {
+    didSet {
+      UserDefaults.standard.set(audioEngineMode.rawValue, forKey: Self.keyAudioEngineMode)
+    }
+  }
+  @Published var onDemandAudioPolicy: VoiceAudioMode = .automatic {
+    didSet {
+      UserDefaults.standard.set(onDemandAudioPolicy.rawValue, forKey: Self.keyOnDemandPolicy)
+      sessionCoordinator.configure(mode: onDemandAudioPolicy, useA2DPForDockedTTS: useA2DPForDockedTTS)
+    }
+  }
+  @Published var useA2DPForDockedTTS: Bool = true {
+    didSet {
+      UserDefaults.standard.set(useA2DPForDockedTTS, forKey: Self.keyUseA2DP)
+      sessionCoordinator.configure(mode: onDemandAudioPolicy, useA2DPForDockedTTS: useA2DPForDockedTTS)
+    }
+  }
+  @Published var autoSwitchComputeOnBackground: Bool = true {
+    didSet {
+      UserDefaults.standard.set(autoSwitchComputeOnBackground, forKey: Self.keyAutoSwitchCompute)
+      Task { await syncComputeForCurrentLifecycle(reason: "Auto-Switch toggled") }
+    }
+  }
+
+  @Published private(set) var ridePhase: RideVoicePhase = .off
+  @Published private(set) var statusBanner: String = "Ready"
+  @Published private(set) var activePipeline: ResolvedAudioPipeline?
+  @Published private(set) var coordinatorState: VoiceSessionState = .idle
+
+  var isRideVoiceArmed: Bool { ridePhase.isArmed }
+
+  let stt: STTSession
+  let llm: LLMSession
+  let tts: TTSSession
+  let honda: HondaBTUStore
+  let telemetry: TelemetryStore
+
+  private let sessionCoordinator = VoiceSessionCoordinator.shared
+  private var bikeWasConnectedInSession = false
+  private var onDemandTurnTask: Task<Void, Never>?
+  private var noSpeechTimer: Task<Void, Never>?
+  private var maxSpeechTimer: Task<Void, Never>?
+  private var activeLineContinuation: CheckedContinuation<CompletedLineRecord?, Never>?
+  private var observers: [NSObjectProtocol] = []
+  private var engineWatchTimer: Timer?
+
+  private static let keyAudioEngineMode = "ntq.voice.audioEngineMode"
+  private static let keyOnDemandPolicy = "ntq.voice.onDemandPolicy"
+  private static let keyUseA2DP = "ntq.voice.useA2DPForDockedTTS"
+  private static let keyAutoSwitchCompute = "ntq.voice.autoSwitchComputeOnBG"
+  private static let noSpeechTimeoutSeconds: Double = 8.0
+  private static let maxSpeechTimeoutSeconds: Double = 25.0
+
+  init(
+    stt: STTSession,
+    llm: LLMSession,
+    tts: TTSSession,
+    honda: HondaBTUStore,
+    telemetry: TelemetryStore
+  ) {
+    self.stt = stt
+    self.llm = llm
+    self.tts = tts
+    self.honda = honda
+    self.telemetry = telemetry
+
+    let d = UserDefaults.standard
+    if let rawMode = d.string(forKey: Self.keyAudioEngineMode),
+       let parsed = VoiceEngineMode(rawValue: rawMode)
+    {
+      audioEngineMode = parsed
+    }
+    if let rawPolicy = d.string(forKey: Self.keyOnDemandPolicy),
+       let parsed = VoiceAudioMode(rawValue: rawPolicy)
+    {
+      onDemandAudioPolicy = parsed
+    }
+    if d.object(forKey: Self.keyUseA2DP) != nil {
+      useA2DPForDockedTTS = d.bool(forKey: Self.keyUseA2DP)
+    }
+    if d.object(forKey: Self.keyAutoSwitchCompute) != nil {
+      autoSwitchComputeOnBackground = d.bool(forKey: Self.keyAutoSwitchCompute)
+    }
+
+    sessionCoordinator.configure(mode: onDemandAudioPolicy, useA2DPForDockedTTS: useA2DPForDockedTTS)
+    wireCallbacks()
+    installLifecycleObservers()
+  }
+
+  deinit {
+    engineWatchTimer?.invalidate()
+    for obs in observers { NotificationCenter.default.removeObserver(obs) }
+  }
+
+  // MARK: - User Actions
+
+  func setAudioEngineMode(_ next: VoiceEngineMode) {
+    guard audioEngineMode != next else { return }
+    let wasArmed = isRideVoiceArmed
+    let wasRecording = stt.isRecording
+    if wasArmed {
+      Task {
+        await stopRideVoice(reason: "Switching audio mode")
+        audioEngineMode = next
+        await startRideVoice()
+      }
+    } else if wasRecording {
+      stt.stopRecording()
+      audioEngineMode = next
+    } else {
+      audioEngineMode = next
+    }
+  }
+
+  func toggleRideVoice() {
+    if isRideVoiceArmed {
+      Task { await stopRideVoice(reason: "Stopped by rider") }
+    } else {
+      Task { await startRideVoice() }
+    }
+  }
+
+  func startRideVoice() async {
+    guard !isRideVoiceArmed else { return }
+    ridePhase = .arming
+    statusBanner = "Preparing Ride Voice stack…"
+
+    // Ensure STT, LLM, and TTS are loaded if not already resident.
+    if !stt.isReadyForMic || !llm.isReady || !tts.isReady {
+      await loadMissingStack()
+    }
+
+    guard stt.isReadyForMic && llm.isReady else {
+      ridePhase = .off
+      statusBanner = "Load STT and LLM first."
+      return
+    }
+
+    let isAppActive = UIApplication.shared.applicationState == .active
+    let targetLayers = RideVoicePolicy.effectiveGpuLayers(
+      savedGpuLayers: llm.nGpuLayers,
+      isRideArmed: true,
+      autoSwitchOnBackground: autoSwitchComputeOnBackground,
+      isAppActive: isAppActive)
+    if llm.activeRuntimeGpuLayers != targetLayers {
+      await llm.switchRuntimeGpuLayers(targetLayers, reason: targetLayers == 0 ? "Ride Voice CPU-safe" : "Foreground Metal")
+    }
+
+    bikeWasConnectedInSession = honda.snapshot.enabled || honda.snapshot.isConnected || honda.snapshot.isReady
+    honda.setRideArmed(true)
+    if honda.snapshot.canRequestMode && !honda.snapshot.isReady {
+      honda.requestPhoneMode()
+    }
+
+    startEngineNoiseMonitor()
+
+    switch audioEngineMode {
+    case .alwaysOnGated:
+      wireAlwaysOnSTT()
+      stt.setRunningEngineBoost(telemetry.hasRunningEngine())
+      let started = await stt.startRecording(configureAudioSession: true)
+      if started {
+        ridePhase = .listeningGated
+        statusBanner = "Ride Voice active (Always-On Gated)"
+      } else {
+        await stopRideVoice(reason: "Mic start failed")
+      }
+
+    case .entOnDemand:
+      stt.stopRecording()
+      StreamingAudioPlayer.deactivateAudioSession()
+      if bikeWasConnectedInSession && !honda.snapshot.isReady {
+        ridePhase = .waitingBikeReconnect
+        statusBanner = "Waiting for Honda Ready…"
+      } else {
+        ridePhase = .entReady
+        statusBanner = "ENT Ready (mic off, tap ENT to ask)"
+      }
+    }
+  }
+
+  func stopRideVoice(reason: String = "Stopped") async {
+    stopEngineNoiseMonitor()
+    cancelActiveTurn(reason: "ride_stopped")
+    honda.setRideArmed(false)
+    bikeWasConnectedInSession = false
+
+    stt.onLineStarted = nil
+    stt.onLineCompleted = nil
+    stt.stopRecording()
+    if audioEngineMode == .alwaysOnGated {
+      StreamingAudioPlayer.deactivateAudioSession()
+    }
+    ridePhase = .off
+    statusBanner = reason
+
+    // Restore user's foreground Metal preference if returning to unlocked idle.
+    let isAppActive = UIApplication.shared.applicationState == .active
+    let targetLayers = RideVoicePolicy.effectiveGpuLayers(
+      savedGpuLayers: llm.nGpuLayers,
+      isRideArmed: false,
+      autoSwitchOnBackground: autoSwitchComputeOnBackground,
+      isAppActive: isAppActive)
+    if llm.isReady && llm.activeRuntimeGpuLayers != targetLayers {
+      await llm.switchRuntimeGpuLayers(targetLayers, reason: "Ride Voice ended")
+    }
+  }
+
+  /// Foreground non-Ride Voice toggle (used by the Pipeline quick mic button).
+  func toggleForegroundVoiceAgent() async {
+    if isRideVoiceArmed {
+      await stopRideVoice(reason: "Stopped")
+      return
+    }
+    if audioEngineMode == .entOnDemand {
+      await startRideVoice()
+      return
+    }
+    wireAlwaysOnSTT()
+    stt.setRunningEngineBoost(telemetry.hasRunningEngine())
+    if stt.isRecording {
+      stopEngineNoiseMonitor()
+      stt.stopRecording()
+      statusBanner = "Paused"
+    } else {
+      startEngineNoiseMonitor()
+      _ = await stt.startRecording(configureAudioSession: true)
+      statusBanner = "Listening (Always-On Gated)"
+    }
+  }
+
+  /// Handles both real Honda ENT short taps and on-screen simulated ENT taps.
+  func triggerEntTap() {
+    switch audioEngineMode {
+    case .alwaysOnGated:
+      if llm.isGenerating || tts.isSpeaking {
+        cancelActiveTurn(reason: "ent_barge_in")
+        statusBanner = "Turn interrupted via ENT"
+      } else if isRideVoiceArmed && stt.isRecording {
+        stt.setMuted(!stt.isMicMuted)
+        statusBanner = stt.isMicMuted ? "Mic muted (tap ENT to resume)" : "Listening (Gated)"
+      } else {
+        Task { await startRideVoice() }
+      }
+
+    case .entOnDemand:
+      guard isRideVoiceArmed else {
+        Task { await startRideVoice() }
+        return
+      }
+      switch ridePhase {
+      case .entReady:
+        startOnDemandEntTurn()
+      case .activatingAudio, .listeningTurn, .thinking, .speaking:
+        cancelActiveTurn(reason: "ent_cancel")
+        ridePhase = .entReady
+        statusBanner = "Cancelled · ENT Ready"
+      case .waitingBikeReconnect:
+        statusBanner = "Waiting for Honda Ready…"
+      case .arming, .off, .listeningGated:
+        break
+      }
+    }
+  }
+
+  // MARK: - Private: Always-On Gated Wiring
+
+  private func wireAlwaysOnSTT() {
+    stt.onLineStarted = nil
+    stt.onLineCompleted = { [weak self] record in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        self.stt.setRunningEngineBoost(self.telemetry.hasRunningEngine())
+        if self.isRideVoiceArmed { self.ridePhase = .thinking }
+        await self.llm.handlePipelineTranscript(
+          record.text,
+          sttLatencyMs: Double(record.latencyMs),
+          tts: self.tts,
+          telemetry: self.telemetry,
+          configureAudioSessionForTTS: true,
+          muteMic: { muted in self.stt.setMuted(muted) }
+        )
+        if self.isRideVoiceArmed && self.audioEngineMode == .alwaysOnGated && self.ridePhase != .waitingBikeReconnect {
+          self.ridePhase = .listeningGated
+        }
+      }
+    }
+  }
+
+  // MARK: - Private: ENT On-Demand Single-Turn Flow
+
+  private func startOnDemandEntTurn() {
+    guard onDemandTurnTask == nil else { return }
+    onDemandTurnTask = Task { [weak self] in
+      guard let self else { return }
+      defer { self.onDemandTurnTask = nil }
+      await self.runOnDemandEntTurn()
+    }
+  }
+
+  private func runOnDemandEntTurn() async {
+    ridePhase = .activatingAudio
+    statusBanner = "Activating audio session…"
+    stt.setRunningEngineBoost(telemetry.hasRunningEngine())
+
+    do {
+      let pipeline = try await sessionCoordinator.beginTurnAsync(
+        mode: onDemandAudioPolicy,
+        useA2DPForDockedTTS: useA2DPForDockedTTS)
+      activePipeline = pipeline
+    } catch {
+      if isRideVoiceArmed {
+        ridePhase = .entReady
+        statusBanner = "Audio activation failed: \(error.localizedDescription)"
+      }
+      return
+    }
+
+    guard !Task.isCancelled, isRideVoiceArmed else {
+      sessionCoordinator.endTurn(reason: "cancelled_during_activation")
+      return
+    }
+
+    ridePhase = .listeningTurn
+    statusBanner = "Speak now (8s window)…"
+
+    let line: CompletedLineRecord? = await withCheckedContinuation { continuation in
+      self.activeLineContinuation = continuation
+
+      self.stt.onLineStarted = { [weak self] _ in
+        Task { @MainActor [weak self] in
+          self?.noSpeechTimer?.cancel()
+          self?.noSpeechTimer = nil
+        }
+      }
+      self.stt.onLineCompleted = { [weak self] record in
+        Task { @MainActor [weak self] in
+          self?.finishWaitingForSpeech(with: record)
+        }
+      }
+
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        // Bypass RMS gate in ENT On-Demand so rider speech inside the 8s window starts immediately.
+        let ok = await self.stt.startRecording(configureAudioSession: false, bypassGate: true)
+        guard ok else {
+          self.finishWaitingForSpeech(with: nil)
+          return
+        }
+        self.noSpeechTimer = Task { [weak self] in
+          try? await Task.sleep(nanoseconds: UInt64(Self.noSpeechTimeoutSeconds * 1_000_000_000))
+          guard !Task.isCancelled else { return }
+          await MainActor.run {
+            self?.finishWaitingForSpeech(with: nil)
+          }
+        }
+        self.maxSpeechTimer = Task { [weak self] in
+          try? await Task.sleep(nanoseconds: UInt64(Self.maxSpeechTimeoutSeconds * 1_000_000_000))
+          guard !Task.isCancelled else { return }
+          await MainActor.run {
+            self?.finishWaitingForSpeech(with: nil)
+          }
+        }
+      }
+    }
+
+    stt.onLineStarted = nil
+    stt.onLineCompleted = nil
+    stt.stopRecording()
+
+    guard let line, !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          !Task.isCancelled, isRideVoiceArmed
+    else {
+      sessionCoordinator.endTurn(reason: "no_speech")
+      if isRideVoiceArmed {
+        ridePhase = .entReady
+        statusBanner = "No question heard · ENT Ready"
+      }
+      return
+    }
+
+    ridePhase = .thinking
+    sessionCoordinator.setPhase(.thinking)
+    statusBanner = "Answering: \(line.text)"
+
+    await llm.handlePipelineTranscript(
+      line.text,
+      sttLatencyMs: Double(line.latencyMs),
+      tts: tts,
+      telemetry: telemetry,
+      configureAudioSessionForTTS: false,
+      onBeforeTTSSpeak: { [weak self] in
+        await MainActor.run {
+          self?.ridePhase = .speaking
+          self?.statusBanner = "Speaking…"
+        }
+        await self?.sessionCoordinator.prepareForTTSAsync()
+      }
+    )
+
+    sessionCoordinator.endTurn(reason: "done")
+    if isRideVoiceArmed && ridePhase != .waitingBikeReconnect {
+      ridePhase = .entReady
+      statusBanner = "ENT Ready"
+    }
+  }
+
+  private func finishWaitingForSpeech(with record: CompletedLineRecord?) {
+    noSpeechTimer?.cancel()
+    noSpeechTimer = nil
+    maxSpeechTimer?.cancel()
+    maxSpeechTimer = nil
+    let cont = activeLineContinuation
+    activeLineContinuation = nil
+    cont?.resume(returning: record)
+  }
+
+  private func cancelActiveTurn(reason: String) {
+    onDemandTurnTask?.cancel()
+    onDemandTurnTask = nil
+    finishWaitingForSpeech(with: nil)
+    llm.cancelGeneration()
+    Task { await tts.stopSpeaking() }
+    if audioEngineMode == .entOnDemand {
+      stt.stopRecording()
+      sessionCoordinator.endTurn(reason: reason)
+    } else {
+      stt.setMuted(false)
+    }
+  }
+
+  // MARK: - Private: Honda & Lifecycle Sync
+
+  private func wireCallbacks() {
+    honda.onShortEntTap = { [weak self] in
+      self?.triggerEntTap()
+    }
+
+    honda.onStateTransition = { [weak self] snap in
+      guard let self else { return }
+      if snap.isConnected || snap.isReady {
+        self.bikeWasConnectedInSession = true
+      }
+      guard self.isRideVoiceArmed else { return }
+      let next = RideVoicePolicy.nextPhaseOnHondaTransition(
+        currentPhase: self.ridePhase,
+        engineMode: self.audioEngineMode,
+        hondaSnapshot: snap,
+        bikeWasConnectedInSession: self.bikeWasConnectedInSession)
+      if next == .off {
+        Task { await self.stopRideVoice(reason: snap.state) }
+      } else if next == .waitingBikeReconnect && self.ridePhase != .waitingBikeReconnect {
+        self.cancelActiveTurn(reason: "bike_disconnected")
+        if self.audioEngineMode == .alwaysOnGated {
+          // Keep duplex AVAudioEngine alive & muted during brief ignition brownouts so
+          // background audio permission survives while screen is locked.
+          self.stt.setMuted(true)
+        }
+        self.ridePhase = .waitingBikeReconnect
+        self.statusBanner = "Bike disconnected · waiting to re-arm"
+      } else if next != self.ridePhase && self.ridePhase == .waitingBikeReconnect {
+        Task { await self.rearmAfterBikeReconnect(target: next) }
+      }
+    }
+
+    sessionCoordinator.onStateChange = { [weak self] state, pipeline, _ in
+      Task { @MainActor [weak self] in
+        self?.coordinatorState = state
+        self?.activePipeline = pipeline
+      }
+    }
+    sessionCoordinator.onInterruption = { [weak self] reason in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        if self.isRideVoiceArmed {
+          self.cancelActiveTurn(reason: reason)
+          if self.audioEngineMode == .entOnDemand {
+            self.ridePhase = .entReady
+            self.statusBanner = "Interrupted · ENT Ready"
+          }
+        }
+      }
+    }
+  }
+
+  private func rearmAfterBikeReconnect(target: RideVoicePhase) async {
+    guard isRideVoiceArmed else { return }
+    switch audioEngineMode {
+    case .entOnDemand:
+      ridePhase = .entReady
+      statusBanner = "Bike reconnected · ENT Ready"
+    case .alwaysOnGated:
+      if stt.isRecording {
+        wireAlwaysOnSTT()
+        stt.setMuted(false)
+        ridePhase = .listeningGated
+        statusBanner = "Bike reconnected · Listening"
+      } else if UIApplication.shared.applicationState == .active {
+        wireAlwaysOnSTT()
+        let ok = await stt.startRecording(configureAudioSession: true)
+        if ok {
+          ridePhase = .listeningGated
+          statusBanner = "Bike reconnected · Listening"
+        } else {
+          ridePhase = .waitingBikeReconnect
+          statusBanner = "Unlock iPhone or switch to On-Demand CallKit"
+        }
+      } else {
+        ridePhase = .entReady
+        statusBanner = "Bike reconnected (locked) · ENT tap uses CallKit"
+      }
+    }
+  }
+
+  private func installLifecycleObservers() {
+    let center = NotificationCenter.default
+    observers = [
+      center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          await self?.handleWillResignActive()
+        }
+      },
+      center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          await self?.handleDidBecomeActive()
+        }
+      },
+    ]
+  }
+
+  private func handleWillResignActive() async {
+    guard llm.isReady, llm.loadedBackend?.requiresDownload == true else { return }
+    guard isRideVoiceArmed || stt.isRecording || autoSwitchComputeOnBackground else { return }
+    let targetLayers = RideVoicePolicy.effectiveGpuLayers(
+      savedGpuLayers: llm.nGpuLayers,
+      isRideArmed: isRideVoiceArmed,
+      autoSwitchOnBackground: autoSwitchComputeOnBackground,
+      isAppActive: false)
+    guard llm.activeRuntimeGpuLayers != targetLayers else { return }
+
+    var bgTask: UIBackgroundTaskIdentifier = .invalid
+    bgTask = UIApplication.shared.beginBackgroundTask(withName: "NeuroTorq.MetalToCPU") {
+      if bgTask != .invalid {
+        UIApplication.shared.endBackgroundTask(bgTask)
+        bgTask = .invalid
+      }
+    }
+    defer {
+      if bgTask != .invalid {
+        UIApplication.shared.endBackgroundTask(bgTask)
+      }
+    }
+
+    await llm.switchRuntimeGpuLayers(targetLayers, reason: "Locked / Background")
+  }
+
+  private func handleDidBecomeActive() async {
+    await syncComputeForCurrentLifecycle(reason: "Foreground unlocked")
+  }
+
+  private func syncComputeForCurrentLifecycle(reason: String) async {
+    guard llm.isReady, llm.loadedBackend?.requiresDownload == true else { return }
+    let isAppActive = UIApplication.shared.applicationState == .active
+    let targetLayers = RideVoicePolicy.effectiveGpuLayers(
+      savedGpuLayers: llm.nGpuLayers,
+      isRideArmed: isRideVoiceArmed,
+      autoSwitchOnBackground: autoSwitchComputeOnBackground,
+      isAppActive: isAppActive)
+    guard llm.activeRuntimeGpuLayers != targetLayers else { return }
+    await llm.switchRuntimeGpuLayers(targetLayers, reason: reason)
+  }
+
+  private func loadMissingStack() async {
+    let needSTT = !stt.isReadyForMic
+    let needLLM = !llm.isReady
+    let needTTS = !tts.isReady
+    let isAppActive = UIApplication.shared.applicationState == .active
+    let layers = RideVoicePolicy.effectiveGpuLayers(
+      savedGpuLayers: llm.nGpuLayers,
+      isRideArmed: true,
+      autoSwitchOnBackground: autoSwitchComputeOnBackground,
+      isAppActive: isAppActive)
+
+    async let sttTask: Void = loadSTTIfNeeded(needSTT)
+    async let llmTask: Void = loadLLMIfNeeded(needLLM, layers: layers)
+    async let ttsTask: Void = loadTTSIfNeeded(needTTS)
+    _ = await (sttTask, llmTask, ttsTask)
+  }
+
+  private func loadSTTIfNeeded(_ needed: Bool) async {
+    if needed { await stt.loadSelectedModel() }
+  }
+
+  private func loadLLMIfNeeded(_ needed: Bool, layers: Int32) async {
+    if needed { await llm.loadSelectedBackend(runtimeGpuLayersOverride: layers) }
+  }
+
+  private func loadTTSIfNeeded(_ needed: Bool) async {
+    if needed { await tts.loadSelectedBackend() }
+  }
+
+  private func startEngineNoiseMonitor() {
+    engineWatchTimer?.invalidate()
+    engineWatchTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        self.stt.setRunningEngineBoost(self.telemetry.hasRunningEngine())
+      }
+    }
+  }
+
+  private func stopEngineNoiseMonitor() {
+    engineWatchTimer?.invalidate()
+    engineWatchTimer = nil
+    stt.setRunningEngineBoost(false)
+  }
+}
