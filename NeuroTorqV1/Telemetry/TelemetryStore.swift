@@ -53,6 +53,17 @@ final class TelemetryStore: ObservableObject {
   /// Throttled UI refresh tick (~5 Hz) while live telemetry views are visible.
   @Published private(set) var uiTick = 0
   var isTelemetryScreenVisible = false
+  private var telemetryVisibilityCount = 0
+
+  func beginTelemetryDisplay() {
+    telemetryVisibilityCount += 1
+    isTelemetryScreenVisible = true
+  }
+
+  func endTelemetryDisplay() {
+    telemetryVisibilityCount = max(0, telemetryVisibilityCount - 1)
+    isTelemetryScreenVisible = telemetryVisibilityCount > 0
+  }
 
   let ringBuffer = TelemetryRingBuffer()
   private let manager: OBD2Manager

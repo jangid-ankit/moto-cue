@@ -1,24 +1,23 @@
 import SwiftUI
 
 struct ContentView: View {
-  @ObservedObject var stt: STTSession
-  @ObservedObject var llm: LLMSession
-  @ObservedObject var tts: TTSSession
-  @ObservedObject var honda: HondaBTUStore
-  @ObservedObject var telemetry: TelemetryStore
-  @ObservedObject var rideVoice: RideVoiceCoordinator
+  let app: AppContainer
 
+  @AppStorage("ui.developerLabEnabled") private var developerLabEnabled: Bool = false
   @State private var selectedTab: Int = 0
+  @State private var showDeveloperLabSheet = false
 
   var body: some View {
     TabView(selection: $selectedTab) {
-      RidePipelineView(
-        stt: stt,
-        llm: llm,
-        tts: tts,
-        honda: honda,
-        telemetry: telemetry,
-        rideVoice: rideVoice
+      LeanRideView(
+        app: app,
+        stt: app.stt,
+        llm: app.llm,
+        tts: app.tts,
+        honda: app.honda,
+        telemetry: app.telemetry,
+        rideVoice: app.rideVoice,
+        onOpenDeveloperLab: { showDeveloperLabSheet = true }
       )
       .tabItem {
         Label("Ride", systemImage: "waveform.path.ecg")
@@ -26,31 +25,83 @@ struct ContentView: View {
       .tag(0)
 
       BluetoothTelemetryView(
-        honda: honda,
-        telemetry: telemetry,
-        rideVoice: rideVoice
+        honda: app.honda,
+        telemetry: app.telemetry
       )
       .tabItem {
-        Label("Bike & OBD2", systemImage: "antenna.radiowaves.left.and.right")
+        Label("Bike & Rides", systemImage: "antenna.radiowaves.left.and.right")
       }
       .tag(1)
 
-      ComponentLabView(
-        stt: stt,
-        llm: llm,
-        tts: tts,
-        telemetry: telemetry
-      )
-      .tabItem {
-        Label("Lab", systemImage: "slider.horizontal.3")
-      }
-      .tag(2)
-
-      STTBenchmarkView(session: stt)
+      if developerLabEnabled {
+        ComponentLabView(
+          stt: app.stt,
+          llm: app.llm,
+          tts: app.tts,
+          telemetry: app.telemetry
+        )
         .tabItem {
-          Label("STT Bench", systemImage: "gauge.with.dots.needle.67percent")
+          Label("Lab", systemImage: "slider.horizontal.3")
         }
-        .tag(3)
+        .tag(2)
+
+        STTBenchmarkView(session: app.stt)
+          .tabItem {
+            Label("STT Bench", systemImage: "gauge.with.dots.needle.67percent")
+          }
+          .tag(3)
+      }
+    }
+    .onChange(of: developerLabEnabled) { _, enabled in
+      if !enabled && selectedTab >= 2 {
+        selectedTab = 0
+      }
+    }
+    .sheet(isPresented: $showDeveloperLabSheet) {
+      DeveloperLabSheet(
+        stt: app.stt,
+        llm: app.llm,
+        tts: app.tts,
+        telemetry: app.telemetry
+      )
+    }
+  }
+}
+
+private struct DeveloperLabSheet: View {
+  let stt: STTSession
+  let llm: LLMSession
+  let tts: TTSSession
+  let telemetry: TelemetryStore
+
+  @Environment(\.dismiss) private var dismiss
+  @State private var selectedLab = 0
+
+  var body: some View {
+    NavigationStack {
+      VStack(spacing: 0) {
+        Picker("Developer Tool", selection: $selectedLab) {
+          Text("Component Lab").tag(0)
+          Text("STT Bench").tag(1)
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+
+        if selectedLab == 0 {
+          ComponentLabView(stt: stt, llm: llm, tts: tts, telemetry: telemetry)
+        } else {
+          STTBenchmarkView(session: stt)
+        }
+      }
+      .navigationTitle("Developer Lab")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Done") { dismiss() }
+            .bold()
+        }
+      }
     }
   }
 }

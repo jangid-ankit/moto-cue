@@ -53,6 +53,39 @@ final class GGUFDownloader: ObservableObject {
             statusMessage = "\(kind.shortName) already downloaded."
             return
         }
+        downloadTask = Task {
+            _ = await performDownload(kind, url: url, dest: dest)
+        }
+    }
+
+    @discardableResult
+    func downloadAndWait(_ kind: LLMBackendKind) async -> Bool {
+        if isPresent(kind) {
+            refreshFiles()
+            return true
+        }
+        if let activeTask = downloadTask, activeBackend == kind {
+            await activeTask.value
+            return isPresent(kind)
+        }
+        guard !isDownloading, let url = kind.downloadURL, let dest = fileURL(for: kind) else {
+            return isPresent(kind)
+        }
+        let task = Task { @MainActor [weak self] () -> Void in
+            guard let self else { return }
+            _ = await self.performDownload(kind, url: url, dest: dest)
+        }
+        downloadTask = task
+        await task.value
+        return isPresent(kind)
+    }
+
+    private func performDownload(_ kind: LLMBackendKind, url: URL, dest: URL) async -> Bool {
+        if FileManager.default.fileExists(atPath: dest.path) {
+            refreshFiles()
+            statusMessage = "\(kind.shortName) already downloaded."
+            return true
+        }
 
         isDownloading = true
         activeBackend = kind
@@ -61,42 +94,44 @@ final class GGUFDownloader: ObservableObject {
         bytesExpected = 0
         statusMessage = "Downloading \(kind.modelFilename ?? kind.shortName)…"
 
-        downloadTask = Task {
-            do {
-                let delegate = GGUFDownloadDelegate { [weak self] written, expected in
-                    Task { @MainActor in
-                        self?.bytesWritten = written
-                        self?.bytesExpected = expected
-                        self?.progress = expected > 0 ? Double(written) / Double(expected) : 0
-                    }
+        var succeeded = false
+        do {
+            let delegate = GGUFDownloadDelegate { [weak self] written, expected in
+                Task { @MainActor in
+                    self?.bytesWritten = written
+                    self?.bytesExpected = expected
+                    self?.progress = expected > 0 ? Double(written) / Double(expected) : 0
                 }
-                let config = URLSessionConfiguration.default
-                config.waitsForConnectivity = true
-                config.timeoutIntervalForRequest = 120
-                config.timeoutIntervalForResource = 3600
-                let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-                defer { session.finishTasksAndInvalidate() }
-
-                let (tmpURL, response) = try await session.download(from: url)
-                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    throw URLError(.badServerResponse)
-                }
-                try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.moveItem(at: tmpURL, to: dest)
-                refreshFiles()
-                statusMessage = "\(kind.shortName) ready on device."
-            } catch is CancellationError {
-                statusMessage = "Download cancelled."
-            } catch {
-                statusMessage = "Download failed: \(error.localizedDescription)"
             }
-            isDownloading = false
-            activeBackend = nil
-            progress = 0
-            bytesWritten = 0
-            bytesExpected = 0
+            let config = URLSessionConfiguration.default
+            config.waitsForConnectivity = true
+            config.timeoutIntervalForRequest = 120
+            config.timeoutIntervalForResource = 3600
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            let (tmpURL, response) = try await session.download(from: url)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: tmpURL, to: dest)
             refreshFiles()
+            statusMessage = "\(kind.shortName) ready on device."
+            succeeded = true
+        } catch is CancellationError {
+            statusMessage = "Download cancelled."
+        } catch {
+            statusMessage = "Download failed: \(error.localizedDescription)"
         }
+        isDownloading = false
+        activeBackend = nil
+        progress = 0
+        bytesWritten = 0
+        bytesExpected = 0
+        downloadTask = nil
+        refreshFiles()
+        return succeeded
     }
 
     func cancel() {
