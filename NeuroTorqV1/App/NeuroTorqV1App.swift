@@ -7,6 +7,7 @@ final class AppContainer: ObservableObject {
   let tts: TTSSession
   let honda: HondaBTUStore
   let telemetry: TelemetryStore
+  let navigation: NavigationStore
   let rideVoice: RideVoiceCoordinator
 
   @Published private(set) var hasCheckedAssets = false
@@ -20,17 +21,20 @@ final class AppContainer: ObservableObject {
     let tts = TTSSession()
     let honda = HondaBTUStore()
     let telemetry = TelemetryStore()
+    let navigation = NavigationStore(telemetry: telemetry)
     self.stt = stt
     self.llm = llm
     self.tts = tts
     self.honda = honda
     self.telemetry = telemetry
+    self.navigation = navigation
     self.rideVoice = RideVoiceCoordinator(
       stt: stt,
       llm: llm,
       tts: tts,
       honda: honda,
-      telemetry: telemetry)
+      telemetry: telemetry,
+      navigation: navigation)
   }
 
   var isAnyLoading: Bool {

@@ -1,0 +1,383 @@
+import CoreLocation
+import Foundation
+import XCTest
+@testable import NeuroTorqV1
+
+final class NavigationTests: XCTestCase {
+  // MARK: - Polyline Decoder
+
+  func testPolylineDecoderReferenceAndRoundTrip() throws {
+    // Official Google Encoded Polyline example
+    let decoded = try PolylineDecoder.decodeStrict("_p~iF~ps|U_ulLnnqC_mqNvxq`@")
+    XCTAssertEqual(decoded.count, 3)
+    XCTAssertEqual(decoded[0].latitude, 38.5, accuracy: 1e-5)
+    XCTAssertEqual(decoded[0].longitude, -120.2, accuracy: 1e-5)
+    XCTAssertEqual(decoded[1].latitude, 40.7, accuracy: 1e-5)
+    XCTAssertEqual(decoded[1].longitude, -120.95, accuracy: 1e-5)
+    XCTAssertEqual(decoded[2].latitude, 43.252, accuracy: 1e-5)
+    XCTAssertEqual(decoded[2].longitude, -126.453, accuracy: 1e-5)
+
+    // Empty & truncated inputs do not crash
+    XCTAssertTrue(PolylineDecoder.decode("").isEmpty)
+    XCTAssertThrowsError(try PolylineDecoder.decodeStrict("_p~iF~ps|U_ul"))
+    XCTAssertEqual(PolylineDecoder.decode("_p~iF~ps|U_ul").count, 1)
+
+    // Round-trip Mumbai coordinates
+    let mumbai = [
+      CLLocationCoordinate2D(latitude: 19.0596, longitude: 72.8295),
+      CLLocationCoordinate2D(latitude: 19.0176, longitude: 72.8562),
+      CLLocationCoordinate2D(latitude: 18.9438, longitude: 72.8235),
+    ]
+    let encoded = PolylineDecoder.encode(mumbai)
+    let roundTrip = try PolylineDecoder.decodeStrict(encoded)
+    XCTAssertEqual(roundTrip.count, mumbai.count)
+    for (a, b) in zip(mumbai, roundTrip) {
+      XCTAssertEqual(a.latitude, b.latitude, accuracy: 1e-5)
+      XCTAssertEqual(a.longitude, b.longitude, accuracy: 1e-5)
+    }
+  }
+
+  // MARK: - Fixture Decoding & Request Guardrails
+
+  func testFixtureDecodingAndProto3DefaultZeroIndices() throws {
+    let url = try XCTUnwrap(
+      Bundle(for: NavigationTests.self).url(forResource: "compute_routes_two_wheeler", withExtension: "json")
+    )
+    let data = try Data(contentsOf: url)
+    let response = try JSONDecoder().decode(ComputeRoutesResponse.self, from: data)
+    let routes = try XCTUnwrap(response.routes)
+    XCTAssertEqual(routes.count, 2)
+
+    let primary = routes[0]
+    XCTAssertEqual(primary.distanceMeters, 12450)
+    XCTAssertEqual(primary.durationSeconds, 1245.0, accuracy: 0.01)
+    XCTAssertEqual(primary.staticDurationSeconds, 980.0, accuracy: 0.01)
+    XCTAssertTrue(primary.isDefaultRoute)
+    XCTAssertEqual(primary.polylineDetails?.flyoverInfo?.count, 2)
+    // Omitted startIndex in proto3 JSON defaults to 0.
+    XCTAssertEqual(primary.polylineDetails?.flyoverInfo?[0].polylinePointIndex?.startIndex, 0)
+    XCTAssertEqual(primary.polylineDetails?.flyoverInfo?[0].polylinePointIndex?.endIndex, 1)
+    XCTAssertEqual(primary.polylineDetails?.flyoverInfo?[0].flyoverPresence, .exists)
+    XCTAssertEqual(primary.travelAdvisory?.speedReadingIntervals?[0].startPolylinePointIndex, 0)
+    XCTAssertEqual(primary.travelAdvisory?.speedReadingIntervals?[0].endPolylinePointIndex, 1)
+    XCTAssertEqual(primary.travelAdvisory?.speedReadingIntervals?[0].speed, .trafficJam)
+    XCTAssertEqual(
+      primary.legs?[0].steps?[0].navigationInstruction?.conciseSpokenInstruction,
+      "Head north on Western Express Hwy"
+    )
+    XCTAssertTrue(routes[1].isAlternateRoute)
+    XCTAssertEqual(GoogleDurationParser.parse("1245.5s"), 1245.5)
+    XCTAssertNil(GoogleDurationParser.parse("bad"))
+  }
+
+  func testGoogleRoutesRequestGuardrailsAndHeaders() throws {
+    let origin = RouteWaypoint.coordinate(CLLocationCoordinate2D(latitude: 19.0596, longitude: 72.8295))
+    let dest = RouteWaypoint.coordinate(CLLocationCoordinate2D(latitude: 18.9438, longitude: 72.8235))
+    let via = RouteWaypoint.coordinate(CLLocationCoordinate2D(latitude: 19.0176, longitude: 72.8562))
+
+    // Guardrail: strip NARROW_ROAD_INFO_ON_POLYLINE and optimizeWaypointOrder when FLYOVER is present.
+    let guarded = ComputeRoutesRequest.make(
+      origin: origin,
+      destination: dest,
+      intermediates: [via],
+      options: NavigationOptions(avoidTolls: true, avoidHighways: true, avoidTunnels: true, highQualityPolyline: true),
+      extraComputations: [
+        ComputeRoutesRequest.extraTrafficOnPolyline,
+        ComputeRoutesRequest.extraFlyoverOnPolyline,
+        ComputeRoutesRequest.extraNarrowRoadInfo,
+      ],
+      optimizeWaypointOrder: true
+    )
+    XCTAssertEqual(guarded.travelMode, "TWO_WHEELER")
+    XCTAssertEqual(guarded.routingPreference, "TRAFFIC_AWARE_OPTIMAL")
+    XCTAssertEqual(guarded.polylineQuality, "HIGH_QUALITY")
+    XCTAssertEqual(guarded.languageCode, "en-IN")
+    XCTAssertEqual(guarded.units, "METRIC")
+    XCTAssertNil(guarded.computeAlternativeRoutes) // omitted with intermediates
+    XCTAssertNil(guarded.optimizeWaypointOrder) // forbidden with FLYOVER_INFO_ON_POLYLINE
+    XCTAssertFalse(guarded.extraComputations.contains("NARROW_ROAD_INFO_ON_POLYLINE"))
+    XCTAssertEqual(guarded.routeModifiers?.avoidTolls, true)
+    XCTAssertEqual(guarded.routeModifiers?.avoidHighways, true)
+
+    let jsonData = try JSONEncoder().encode(guarded)
+    let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+    let mods = try XCTUnwrap(jsonObj["routeModifiers"] as? [String: Any])
+    XCTAssertNil(mods["avoidTunnels"]) // REST v2 has no avoidTunnels field
+
+    let client = GoogleRoutesClient(apiKeyLoader: { "test-key" }, bundleIdentifier: "com.ankit.neurotorq") { request in
+      XCTAssertEqual(request.httpMethod, "POST")
+      XCTAssertEqual(request.url, GoogleRoutesClient.endpoint)
+      XCTAssertEqual(request.value(forHTTPHeaderField: "X-Goog-Api-Key"), "test-key")
+      XCTAssertEqual(request.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"), "com.ankit.neurotorq")
+      let mask = request.value(forHTTPHeaderField: "X-Goog-FieldMask") ?? ""
+      XCTAssertEqual(mask, GoogleRoutesClient.fieldMask)
+      XCTAssertFalse(mask.contains(" "))
+      XCTAssertFalse(mask.contains("*"))
+      let body = try XCTUnwrap(Data("{\"routes\":[]}".utf8))
+      let resp = HTTPURLResponse(url: GoogleRoutesClient.endpoint, statusCode: 200, httpVersion: nil, headerFields: nil)!
+      return (body, resp)
+    }
+
+    let simpleReq = ComputeRoutesRequest.make(origin: origin, destination: dest)
+    XCTAssertEqual(simpleReq.computeAlternativeRoutes, true)
+    XCTAssertEqual(simpleReq.polylineQuality, "OVERVIEW")
+    let built = try client.buildURLRequest(for: simpleReq, apiKey: "test-key")
+    XCTAssertEqual(built.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"), "com.ankit.neurotorq")
+  }
+
+  func testGoogleRoutesClientMapsHTTPErrorAndEmptyRoutes() async {
+    let url = Bundle(for: NavigationTests.self).url(forResource: "compute_routes_two_wheeler", withExtension: "json")!
+    let fixtureData = try! Data(contentsOf: url)
+
+    let okClient = GoogleRoutesClient(apiKeyLoader: { "k" }) { _ in
+      let resp = HTTPURLResponse(url: GoogleRoutesClient.endpoint, statusCode: 200, httpVersion: nil, headerFields: nil)!
+      return (fixtureData, resp)
+    }
+    do {
+      let routes = try await okClient.computeRoutes(
+        origin: .coordinate(CLLocationCoordinate2D(latitude: 19.0, longitude: 72.8)),
+        destination: .coordinate(CLLocationCoordinate2D(latitude: 18.9, longitude: 72.8))
+      )
+      XCTAssertEqual(routes.count, 2)
+    } catch {
+      XCTFail("Expected fixture decode success, got \(error)")
+    }
+
+    let errClient = GoogleRoutesClient(apiKeyLoader: { "k" }) { _ in
+      let errJson = Data("{\"error\":{\"code\":403,\"message\":\"API key restricted\"}}".utf8)
+      let resp = HTTPURLResponse(url: GoogleRoutesClient.endpoint, statusCode: 403, httpVersion: nil, headerFields: nil)!
+      return (errJson, resp)
+    }
+    do {
+      _ = try await errClient.computeRoutes(
+        origin: .address("A"),
+        destination: .address("B")
+      )
+      XCTFail("Expected HTTP error")
+    } catch let error as GoogleRoutesError {
+      XCTAssertEqual(error, .httpError(statusCode: 403, message: "API key restricted"))
+    } catch {
+      XCTFail("Unexpected error \(error)")
+    }
+  }
+
+  // MARK: - Geometry, Curves, Cues, Dead-Reckoning, Off-Route & ENT Prompt
+
+  func testEngineTimeToManeuverFlyoverJamCurveAndDeduplication() {
+    // Build a straight north path (~1 km) with a 95° right hairpin bend near the end.
+    let p0 = CLLocationCoordinate2D(latitude: 19.0000, longitude: 72.8000)
+    let p1 = CLLocationCoordinate2D(latitude: 19.0030, longitude: 72.8000) // ~333 m
+    let p2 = CLLocationCoordinate2D(latitude: 19.0060, longitude: 72.8000) // ~666 m
+    let p3 = CLLocationCoordinate2D(latitude: 19.0060, longitude: 72.8020) // ~210 m east (~90° turn)
+    let p4 = CLLocationCoordinate2D(latitude: 19.0059, longitude: 72.8040)
+
+    let route = RouteResult(
+      distanceMeters: 1100,
+      duration: "90s",
+      staticDuration: "90s",
+      description: "Test Loop",
+      routeLabels: ["DEFAULT_ROUTE"],
+      polyline: EncodedPolyline(encodedPolyline: PolylineDecoder.encode([p0, p1, p2, p3, p4])),
+      polylineDetails: RoutePolylineDetails(flyoverInfo: [
+        FlyoverInfo(flyoverPresence: .exists, polylinePointIndex: PolylinePointIndex(startIndex: 1, endIndex: 2)),
+      ]),
+      travelAdvisory: RouteTravelAdvisory(speedReadingIntervals: [
+        SpeedReadingInterval(startPolylinePointIndex: 1, endPolylinePointIndex: 3, speed: .trafficJam),
+      ]),
+      legs: [
+        RouteLeg(distanceMeters: 1100, duration: "90s", steps: [
+          RouteStep(
+            distanceMeters: 666, staticDuration: "55s",
+            startLocation: RouteLocation(latLng: RouteLatLng(p0)),
+            endLocation: RouteLocation(latLng: RouteLatLng(p2)),
+            polyline: nil,
+            navigationInstruction: NavigationInstruction(maneuver: "DEPART", instructions: "Head north")
+          ),
+          RouteStep(
+            distanceMeters: 420, staticDuration: "35s",
+            startLocation: RouteLocation(latLng: RouteLatLng(p2)),
+            endLocation: RouteLocation(latLng: RouteLatLng(p4)),
+            polyline: nil,
+            navigationInstruction: NavigationInstruction(maneuver: "TURN_RIGHT", instructions: "Turn right onto Coastal Rd")
+          ),
+        ]),
+      ]
+    )
+
+    var engine = NavigationEngine()
+    let indexed = engine.loadRoute(route, highQualityPolyline: true)!
+    XCTAssertFalse(indexed.curves.isEmpty)
+    XCTAssertEqual(indexed.curves[0].direction, "right")
+
+    var driver = SimulatedGPSDriver(route: indexed, speedKmh: 72.0) // 20 m/s
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    var spokenKinds: [NavigationCueKind] = []
+
+    for tick in 0..<60 {
+      let fix = driver.step(dt: 1.0, timestamp: t0.addingTimeInterval(Double(tick)))
+      if let res = engine.processFix(NavigationLocationInput(
+        coordinate: fix.coordinate,
+        speedMps: fix.speedMps,
+        horizontalAccuracyM: fix.horizontalAccuracyM,
+        timestamp: fix.timestamp,
+        isSimulated: true
+      )) {
+        for action in res.actions {
+          if case .speak(let cue) = action {
+            spokenKinds.append(cue.kind)
+          }
+        }
+      }
+      if driver.isFinished { break }
+    }
+
+    XCTAssertTrue(spokenKinds.contains(.turnWarning))
+    XCTAssertTrue(spokenKinds.contains(.turnNow))
+    XCTAssertTrue(spokenKinds.contains(.flyover))
+    XCTAssertTrue(spokenKinds.contains(.trafficJam))
+    XCTAssertTrue(spokenKinds.contains(.curve) || spokenKinds.contains(.hairpin))
+    XCTAssertTrue(spokenKinds.contains(.arrived))
+    // Deduplication check: each tier fires at most once for this step
+    XCTAssertEqual(spokenKinds.filter { $0 == .turnNow }.count, 1)
+    XCTAssertEqual(spokenKinds.filter { $0 == .flyover }.count, 1)
+    XCTAssertEqual(spokenKinds.filter { $0 == .arrived }.count, 1)
+  }
+
+  func testOffRouteDebounceRerouteCooldownDeadReckoningAndAlternateExpiry() {
+    let p0 = CLLocationCoordinate2D(latitude: 19.0000, longitude: 72.8000)
+    let p1 = CLLocationCoordinate2D(latitude: 19.0100, longitude: 72.8000)
+    let route = RouteResult(
+      distanceMeters: 1112, duration: "600s", staticDuration: "600s",
+      description: "Main", routeLabels: ["DEFAULT_ROUTE"],
+      polyline: EncodedPolyline(encodedPolyline: PolylineDecoder.encode([p0, p1])),
+      polylineDetails: nil, travelAdvisory: nil, legs: nil
+    )
+
+    var engine = NavigationEngine()
+    let indexed = engine.loadRoute(route, now: Date(timeIntervalSince1970: 1000))!
+    let t0 = Date(timeIntervalSince1970: 1000)
+
+    // Initial on-route fix
+    _ = engine.processFix(NavigationLocationInput(
+      coordinate: p0, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0, isSimulated: false))
+
+    // Dead-reckoning advances position smoothly without triggering off-route.
+    let dr = engine.advanceDeadReckoning(
+      now: t0.addingTimeInterval(4.0),
+      ecuSpeedKmh: 54.0,
+      ecuTimestamp: t0.addingTimeInterval(3.5)
+    )
+    XCTAssertEqual(dr?.isDeadReckoning, true)
+    XCTAssertEqual(dr?.speedSource, .ecu)
+    XCTAssertEqual(dr?.isOffRoute, false)
+    XCTAssertGreaterThan(dr?.progressFraction ?? 0, 0)
+
+    // Inject +80 m off-route fixes: must wait > 5 s before requesting reroute.
+    let offCoord = IndexedRoute.offsetCoordinate(
+      indexed.interpolate(atAlongM: 200).coordinate,
+      courseDeg: 0,
+      offsetMeters: 80
+    )
+    let r1 = engine.processFix(NavigationLocationInput(
+      coordinate: offCoord, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0.addingTimeInterval(10), isSimulated: false))
+    XCTAssertEqual(r1?.isOffRoute, true)
+    XCTAssertFalse(r1?.actions.contains(where: { if case .requestReroute = $0 { return true }; return false }) ?? true)
+
+    let r2 = engine.processFix(NavigationLocationInput(
+      coordinate: offCoord, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0.addingTimeInterval(16), isSimulated: false))
+    XCTAssertTrue(r2?.actions.contains(where: { if case .requestReroute = $0 { return true }; return false }) == true)
+
+    // Immediate repeated off-route inside 15 s cooldown must NOT fire another reroute.
+    let r3 = engine.processFix(NavigationLocationInput(
+      coordinate: offCoord, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0.addingTimeInterval(22), isSimulated: false))
+    XCTAssertFalse(r3?.actions.contains(where: { if case .requestReroute = $0 { return true }; return false }) ?? true)
+
+    // Alternate route 10 s ENT prompt window & expiry
+    let faster = RouteResult(
+      distanceMeters: 1100, duration: "240s", staticDuration: "240s",
+      description: "Faster", routeLabels: ["DEFAULT_ROUTE_ALTERNATE"],
+      polyline: EncodedPolyline(encodedPolyline: PolylineDecoder.encode([p0, p1])),
+      polylineDetails: nil, travelAdvisory: nil, legs: nil
+    )
+    let offered = engine.considerAlternateRoute(faster, now: t0.addingTimeInterval(30))
+    XCTAssertNotNil(offered)
+    XCTAssertNil(engine.consumePendingAlternate(now: t0.addingTimeInterval(45))) // expired after 10s
+  }
+
+  // MARK: - Deterministic Router & Compact Snapshot Budget
+
+  func testNavigationIntentsAndCompactSnapshotPrompt() {
+    let navSnap = NavigationSnapshot(
+      active: true,
+      etaMin: 34,
+      remKm: 28.4,
+      nextStep: "Left onto Rani Cross Rd",
+      nextDistM: 420,
+      jamAheadKm: 1.2,
+      onFlyover: true,
+      altSaveMin: 6
+    )
+    let json = navSnap.toCompactJSON()
+    XCTAssertLessThan(json.count, 220) // ~40–60 tokens budget
+    XCTAssertTrue(json.contains("\"etaMin\":34"))
+
+    // Fast-path answers work even with zero OBD2 connection
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "What's my ETA?", navSnapshot: navSnap)?.answer.intent,
+      "nav_eta"
+    )
+    XCTAssertTrue(
+      DeterministicIntentRouter.tryNavigationIntent(query: "next turn", navSnapshot: navSnap)?.answer.text.contains("flyover") == true
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "distance left", navSnapshot: navSnap)?.answer.text,
+      "28.4 kilometers remaining."
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "mute nav", navSnapshot: navSnap)?.command,
+      .mute
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "unmute nav", navSnapshot: .inactive)?.command,
+      .unmute
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "avoid tolls", navSnapshot: navSnap)?.command,
+      .setAvoidTolls(true)
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "avoid highways", navSnapshot: navSnap)?.command,
+      .setAvoidHighways(true)
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "reroute", navSnapshot: navSnap)?.command,
+      .reroute
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "repeat", navSnapshot: navSnap, lastSpokenCue: "Turn left in 100 meters.")?.answer.text,
+      "Turn left in 100 meters."
+    )
+
+    // Open-ended / reasoning queries MUST fall through to LFM3
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "Can I make it on current fuel?", navSnapshot: navSnap))
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "How bad is traffic ahead?", navSnapshot: navSnap))
+
+    // Ephemeral turn context includes both bike telemetry and compact NAVIGATION_JSON
+    let offlineBike = LiveContextSnapshot(
+      connected: false, riding: false, fuelModel: .ols, latest: nil,
+      remainingFuelL: 6.0, tankCapacityL: 15.0, estRangeKm: 120,
+      rideDistanceKm: 0, rideFuelUsedL: 0, rideDurationSec: 0,
+      rideAvgKmpl: nil, rideAvgRpm: nil, milOn: nil, dtcCount: nil, milDistanceKm: nil, sweepHz: 0
+    )
+    let ctx = BikePromptFormatter.buildEphemeralTurnContext(
+      query: "Can I make it on current fuel?",
+      snap: offlineBike,
+      ringBuffer: TelemetryRingBuffer(),
+      recentRides: [],
+      navSnapshot: navSnap
+    )
+    XCTAssertNotNil(ctx)
+    XCTAssertTrue(ctx!.contains("NAVIGATION_JSON:"))
+    XCTAssertTrue(ctx!.contains("\"remKm\":28.4"))
+  }
+}

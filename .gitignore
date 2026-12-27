@@ -12,3 +12,6 @@ DerivedData/
 *.ipa
 *.dSYM.zip
 *.dSYM
+
+# Untracked local secrets (API keys)
+Config/Local.xcconfig

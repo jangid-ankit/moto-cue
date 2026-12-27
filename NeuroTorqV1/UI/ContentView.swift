@@ -24,6 +24,15 @@ struct ContentView: View {
       }
       .tag(0)
 
+      NavigationLabView(
+        navigation: app.navigation,
+        tts: app.tts
+      )
+      .tabItem {
+        Label("Nav", systemImage: "location.north.line")
+      }
+      .tag(1)
+
       BluetoothTelemetryView(
         honda: app.honda,
         telemetry: app.telemetry
@@ -31,7 +40,7 @@ struct ContentView: View {
       .tabItem {
         Label("Bike & Rides", systemImage: "antenna.radiowaves.left.and.right")
       }
-      .tag(1)
+      .tag(2)
 
       if developerLabEnabled {
         ComponentLabView(
@@ -43,17 +52,17 @@ struct ContentView: View {
         .tabItem {
           Label("Lab", systemImage: "slider.horizontal.3")
         }
-        .tag(2)
+        .tag(3)
 
         STTBenchmarkView(session: app.stt)
           .tabItem {
             Label("STT Bench", systemImage: "gauge.with.dots.needle.67percent")
           }
-          .tag(3)
+          .tag(4)
       }
     }
     .onChange(of: developerLabEnabled) { _, enabled in
-      if !enabled && selectedTab >= 2 {
+      if !enabled && selectedTab >= 3 {
         selectedTab = 0
       }
     }

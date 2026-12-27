@@ -171,6 +171,7 @@ final class STTSession: ObservableObject {
   var onLineCompleted: ((CompletedLineRecord) -> Void)?
 
   @Published private(set) var isMicMuted: Bool = false
+  @Published private(set) var isUserSpeaking: Bool = false
   let micMeter = MicMeterState()
 
   private var transcriber: Transcriber?
@@ -418,6 +419,7 @@ final class STTSession: ObservableObject {
     StreamingAudioPlayer.shared.stopMicCapture()
     audioPump.stopAndFlush()
     isMicMuted = false
+    isUserSpeaking = false
     currentMemoryMB = MemorySampler.currentFootprintMB()
   }
 
@@ -487,6 +489,7 @@ final class STTSession: ObservableObject {
 
   private func handleEvent(_ event: TranscriptEvent, receivedAt: Date) {
     if let started = event as? LineStarted {
+      isUserSpeaking = true
       lineStartTimes[started.line.lineId] = receivedAt
       lineFirstPartialMs.removeValue(forKey: started.line.lineId)
       audioPump.noteLineStarted(started.line.lineId)
@@ -506,6 +509,7 @@ final class STTSession: ObservableObject {
       let id = completed.line.lineId
       let partialMs = lineFirstPartialMs.removeValue(forKey: id)
       lineStartTimes.removeValue(forKey: id)
+      isUserSpeaking = !lineStartTimes.isEmpty
       audioPump.noteLineCompleted(id)
       if !liveText.isEmpty {
         liveText = ""

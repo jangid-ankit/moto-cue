@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import UIKit
 
@@ -105,6 +106,7 @@ final class RideVoiceCoordinator: ObservableObject {
   let tts: TTSSession
   let honda: HondaBTUStore
   let telemetry: TelemetryStore
+  let navigation: NavigationStore?
 
   private let sessionCoordinator = VoiceSessionCoordinator.shared
   private var bikeWasConnectedInSession = false
@@ -129,13 +131,15 @@ final class RideVoiceCoordinator: ObservableObject {
     llm: LLMSession,
     tts: TTSSession,
     honda: HondaBTUStore,
-    telemetry: TelemetryStore
+    telemetry: TelemetryStore,
+    navigation: NavigationStore? = nil
   ) {
     self.stt = stt
     self.llm = llm
     self.tts = tts
     self.honda = honda
     self.telemetry = telemetry
+    self.navigation = navigation
 
     let d = UserDefaults.standard
     if let rawMode = d.string(forKey: Self.keyAudioEngineMode),
@@ -307,6 +311,12 @@ final class RideVoiceCoordinator: ObservableObject {
 
   /// Handles both real Honda ENT short taps and on-screen simulated ENT taps.
   func triggerEntTap() {
+    // Allow accepting a faster alternate route during its 10s window without waking the mic.
+    if navigation?.consumePendingEntConfirmation() == true {
+      statusBanner = "Switched to faster route via ENT"
+      return
+    }
+
     switch audioEngineMode {
     case .alwaysOnGated:
       if llm.isGenerating || tts.isSpeaking {
@@ -353,6 +363,7 @@ final class RideVoiceCoordinator: ObservableObject {
           sttLatencyMs: Double(record.latencyMs),
           tts: self.tts,
           telemetry: self.telemetry,
+          navigation: self.navigation,
           configureAudioSessionForTTS: true,
           muteMic: { muted in self.stt.setMuted(muted) }
         )
@@ -430,6 +441,7 @@ final class RideVoiceCoordinator: ObservableObject {
         sttLatencyMs: Double(line.latencyMs),
         tts: tts,
         telemetry: telemetry,
+        navigation: navigation,
         configureAudioSessionForTTS: false,
         onBeforeTTSSpeak: { [weak self] in
           await MainActor.run {
@@ -583,6 +595,79 @@ final class RideVoiceCoordinator: ObservableObject {
           }
         }
       }
+    }
+
+    navigation?.isSpeechAllowed = { [weak self] in
+      guard let self else { return false }
+      return !self.stt.isUserSpeaking
+        && !self.llm.isGenerating
+        && !self.tts.isSpeaking
+        && !self.ridePhase.isInteractiveVoiceActive
+    }
+    navigation?.onSpeakCue = { [weak self] cue in
+      await self?.speakProactiveNavigationCue(cue)
+    }
+  }
+
+  /// Plays proactive turn-by-turn cues directly through Phonon TTS (bypassing STT & LLM).
+  /// - In Always-On Gated mode: reuses the active duplex engine with mic muted.
+  /// - In ENT On-Demand / idle mode: briefly ducks A2DP via `.playback`/`.spokenAudio`
+  ///   without popping CallKit, then deactivates with `.notifyOthersOnDeactivation`.
+  private func speakProactiveNavigationCue(_ cue: NavigationCue) async {
+    guard tts.isReady else { return }
+    guard !stt.isUserSpeaking && !llm.isGenerating && !tts.isSpeaking && !ridePhase.isInteractiveVoiceActive else {
+      return
+    }
+
+    let duplexActive = stt.isRecording
+    let wasMuted = stt.isMicMuted
+    var activatedPlaybackSession = false
+
+    if duplexActive {
+      if !wasMuted { stt.setMuted(true) }
+    } else {
+      let session = AVAudioSession.sharedInstance()
+      do {
+        try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try session.setActive(true)
+        let hasExternalOutput = session.currentRoute.outputs.contains { port in
+          port.portType == .bluetoothA2DP
+            || port.portType == .bluetoothHFP
+            || port.portType == .bluetoothLE
+            || port.portType == .headphones
+            || port.portType == .carAudio
+            || port.portType == .airPlay
+        }
+        if !hasExternalOutput {
+          try? session.overrideOutputAudioPort(.speaker)
+        }
+        activatedPlaybackSession = true
+      } catch {
+        print("NAV_TTS: AVAudioSession playback error: \(error.localizedDescription)")
+        return
+      }
+    }
+
+    defer {
+      tts.finishLiveSpeakingState()
+      if duplexActive {
+        if !wasMuted { stt.setMuted(false) }
+      } else if activatedPlaybackSession {
+        StreamingAudioPlayer.deactivateAudioSession()
+      }
+    }
+
+    do {
+      guard let stream = try await tts.openLiveStream(configureAudioSession: false, onFirstAudioChunk: {}) else {
+        return
+      }
+      stream.enqueue(cue.text)
+      let summary = await stream.finish()
+      let timeout = max(3.0, summary.totalAudioSec + 2.0)
+      _ = await tts.player.waitUntilDrained(timeoutSeconds: timeout)
+      try? await Task.sleep(nanoseconds: duplexActive ? 250_000_000 : 120_000_000)
+    } catch {
+      print("NAV_TTS: failed to speak cue: \(error.localizedDescription)")
     }
   }
 

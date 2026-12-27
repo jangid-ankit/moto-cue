@@ -28,6 +28,12 @@
 	<string>NeuroTorq uses Bluetooth Low Energy to connect to your OBD2 adapter for telemetry and Honda handlebar switches for voice control.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>NeuroTorq uses Bluetooth Low Energy to communicate with your OBD2 adapter and Honda handlebar switches.</string>
+	<key>GOOGLE_ROUTES_API_KEY</key>
+	<string>$(GOOGLE_ROUTES_API_KEY)</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>NeuroTorq uses your location for turn-by-turn motorcycle navigation and upcoming flyover, traffic, and curve alerts.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>NeuroTorq uses your location in the background so turn-by-turn voice cues continue when your iPhone is locked while riding.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>NeuroTorq uses your microphone for local on-device speech recognition and hands-free ride voice commands.</string>
 	<key>UIBackgroundModes</key>
@@ -35,6 +41,7 @@
 		<string>bluetooth-central</string>
 		<string>audio</string>
 		<string>voip</string>
+		<string>location</string>
 	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>

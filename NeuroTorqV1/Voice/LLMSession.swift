@@ -252,7 +252,7 @@ final class LLMSession: ObservableObject {
     status = "Cancelled."
   }
 
-  func sendCustomPrompt(telemetry: TelemetryStore? = nil) async {
+  func sendCustomPrompt(telemetry: TelemetryStore? = nil, navigation: NavigationStore? = nil) async {
     let query = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !query.isEmpty else { return }
     customPrompt = ""
@@ -261,7 +261,8 @@ final class LLMSession: ObservableObject {
         query: query,
         snap: store.liveSnapshot,
         ringBuffer: store.ringBuffer,
-        recentRides: store.rides)
+        recentRides: store.rides,
+        navSnapshot: navigation?.snapshot)
     }
     _ = await runSingle(query: query, turnContext: turnCtx)
   }
@@ -290,6 +291,7 @@ final class LLMSession: ObservableObject {
     sttLatencyMs: Double,
     tts: TTSSession? = nil,
     telemetry: TelemetryStore? = nil,
+    navigation: NavigationStore? = nil,
     configureAudioSessionForTTS: Bool = true,
     onBeforeTTSSpeak: (() async -> Void)? = nil,
     muteMic: ((Bool) -> Void)? = nil
@@ -301,9 +303,16 @@ final class LLMSession: ObservableObject {
       return
     }
 
+    let navIntent = navigation.flatMap { nav in
+      DeterministicIntentRouter.tryNavigationIntent(
+        query: trimmed,
+        navSnapshot: nav.snapshot,
+        etaDate: nav.etaDate,
+        lastSpokenCue: nav.lastSpokenCue?.text)
+    }
     let snap = telemetry?.liveSnapshot
     let rides = telemetry?.rides ?? []
-    let deterministic = snap.flatMap {
+    let deterministic = navIntent?.answer ?? snap.flatMap {
       DeterministicIntentRouter.tryDeterministicAnswer(
         query: trimmed,
         snap: $0,
@@ -385,6 +394,12 @@ final class LLMSession: ObservableObject {
         }
       }
 
+      if let navCommand = navIntent?.command, let navigation {
+        Task { @MainActor in
+          navigation.execute(navCommand)
+        }
+      }
+
       firstAudioLock.lock()
       let ttfa = firstAudioElapsedMs
       firstAudioLock.unlock()
@@ -415,13 +430,14 @@ final class LLMSession: ObservableObject {
       return
     }
 
-    // Standard LFM3 / FM path with ephemeral bike telemetry context
+    // Standard LFM3 / FM path with ephemeral bike telemetry + compact nav JSON context
     let turnContext = telemetry.flatMap { store in
       BikePromptFormatter.buildEphemeralTurnContext(
         query: trimmed,
         snap: store.liveSnapshot,
         ringBuffer: store.ringBuffer,
-        recentRides: store.rides)
+        recentRides: store.rides,
+        navSnapshot: navigation?.snapshot)
     }
 
     let chunkerBox = PhraseChunkerBox()

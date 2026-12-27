@@ -5,6 +5,11 @@ struct DeterministicAnswer: Equatable, Sendable {
   let text: String
 }
 
+struct NavigationIntentResult: Equatable, Sendable {
+  let answer: DeterministicAnswer
+  let command: NavigationVoiceCommand?
+}
+
 /// Zero-LLM fast-path for high-frequency riding telemetry questions (<1 ms).
 /// Keeps LFM3-1.7B idle until conversational reasoning, route Q&A, windowed
 /// diagnostics, or comparisons are needed.
@@ -20,6 +25,10 @@ enum DeterministicIntentRouter {
 
   private static let bikeQueryRegex = try! NSRegularExpression(
     pattern: "\\b(rpm|revs?|speed|fast|slow|throttle|tps|gear|shift|oil|engine|temp|temperature|hot|cold|coolant|iat|intake|map|manifold|pressure|stft|trim|fuel|tank|range|mileage|kmpl|km/l|economy|efficiency|fault|codes?|dtc|dtcs|mil|check engine|diagnostic|diagnostics|obd|ble|ride|riding|trip|cruise|cb350|bike|motorcycle|refuel|refueling)\\b"
+  )
+
+  private static let navigationQueryRegex = try! NSRegularExpression(
+    pattern: "\\b(eta|route|reroute|recalculate|navigation|nav|turn|next turn|distance left|time left|how far|how long|arrive|arrival|destination|traffic|jam|flyover|toll|tolls|highway|highways|detour|alternate|make it)\\b"
   )
 
   private static let windowRegex = try! NSRegularExpression(
@@ -53,6 +62,142 @@ enum DeterministicIntentRouter {
     let q = normalizeQuery(query)
     guard !q.isEmpty else { return false }
     return matches(bikeQueryRegex, in: q)
+  }
+
+  static func isNavigationQuery(_ query: String) -> Bool {
+    let q = normalizeQuery(query)
+    guard !q.isEmpty else { return false }
+    return matches(navigationQueryRegex, in: q)
+  }
+
+  /// Zero-LLM navigation fast-path (<1 ms). Works even when OBD2 is offline so desk
+  /// simulation and dongle-free rides get instant spoken answers and route commands.
+  /// Open-ended/analytical queries (e.g. "Can I make it on current fuel?" or
+  /// "How bad is traffic ahead?") return `nil` so they fall through to LFM3-1.7B.
+  static func tryNavigationIntent(
+    query: String,
+    navSnapshot: NavigationSnapshot,
+    etaDate: Date? = nil,
+    lastSpokenCue: String? = nil
+  ) -> NavigationIntentResult? {
+    let q = normalizeQuery(query)
+    guard !q.isEmpty, q.count <= 96 else { return nil }
+    let words = q.split(separator: " ").count
+
+    // Always allow mute / unmute / avoid-preference commands even if phrasing is short.
+    if words <= 6, matches("\\b(unmute|resume)\\s+(nav|navigation|alerts?|cues?)\\b", in: q) {
+      return NavigationIntentResult(
+        answer: DeterministicAnswer(intent: "nav_unmute", text: "Navigation alerts unmuted."),
+        command: .unmute
+      )
+    }
+    if words <= 6, matches("\\b(mute|silence|stop)\\s+(nav|navigation|alerts?|cues?)\\b", in: q) {
+      return NavigationIntentResult(
+        answer: DeterministicAnswer(intent: "nav_mute", text: "Navigation alerts muted."),
+        command: .mute
+      )
+    }
+    if words <= 8,
+       !matches("\\b(should|why|if|worth|compare|bad|good)\\b", in: q)
+    {
+      if matches("\\b(avoid|no|skip)\\s+tolls?\\b", in: q) {
+        return NavigationIntentResult(
+          answer: DeterministicAnswer(intent: "nav_avoid_tolls", text: "Avoiding tolls and recalculating."),
+          command: .setAvoidTolls(true)
+        )
+      }
+      if matches("\\b(allow|include|use)\\s+tolls?\\b", in: q) {
+        return NavigationIntentResult(
+          answer: DeterministicAnswer(intent: "nav_allow_tolls", text: "Allowing tolls and recalculating."),
+          command: .setAvoidTolls(false)
+        )
+      }
+      if matches("\\b(avoid|no|skip)\\s+highways?\\b", in: q) {
+        return NavigationIntentResult(
+          answer: DeterministicAnswer(intent: "nav_avoid_highways", text: "Avoiding highways and recalculating."),
+          command: .setAvoidHighways(true)
+        )
+      }
+      if matches("\\b(allow|include|use)\\s+highways?\\b", in: q) {
+        return NavigationIntentResult(
+          answer: DeterministicAnswer(intent: "nav_allow_highways", text: "Allowing highways and recalculating."),
+          command: .setAvoidHighways(false)
+        )
+      }
+    }
+
+    guard navSnapshot.active else { return nil }
+
+    // Let reasoning / fuel-feasibility / traffic-severity questions hit LFM3 with both contexts.
+    if matches("\\b(why|explain|compare|should|shall|bad|worst|heavy|make it|enough fuel|can i|refuel|fuel)\\b", in: q) {
+      return nil
+    }
+
+    if words <= 7, matches("\\b(reroute|recalculate|recalculate route|new route|find another route)\\b", in: q) {
+      return NavigationIntentResult(
+        answer: DeterministicAnswer(intent: "nav_reroute", text: "Recalculating route."),
+        command: .reroute
+      )
+    }
+
+    if words <= 8, matches("\\b(repeat|repeat turn|repeat that|say that again)\\b", in: q) {
+      let text = lastSpokenCue.flatMap { $0.isEmpty ? nil : $0 }
+        ?? "In \(NavigationEngine.roundMetersForSpeech(navSnapshot.nextDistM)) meters, \(navSnapshot.nextStep)."
+      return NavigationIntentResult(
+        answer: DeterministicAnswer(intent: "nav_repeat", text: text),
+        command: nil
+      )
+    }
+
+    if words <= 10, matches("\\b(eta|time left|arrival time|when will i arrive|how long left|how long)\\b", in: q) {
+      let arrivalPart: String
+      if let etaDate {
+        let fmt = DateFormatter()
+        fmt.timeStyle = .short
+        fmt.dateStyle = .none
+        arrivalPart = ", arriving at \(fmt.string(from: etaDate))"
+      } else {
+        arrivalPart = ""
+      }
+      let minWord = navSnapshot.etaMin == 1 ? "minute" : "minutes"
+      return NavigationIntentResult(
+        answer: DeterministicAnswer(
+          intent: "nav_eta",
+          text: "\(navSnapshot.etaMin) \(minWord) remaining\(arrivalPart)."
+        ),
+        command: nil
+      )
+    }
+
+    if words <= 10, matches("\\b(next turn|next step|where next|upcoming turn)\\b", in: q) {
+      let flyHint = navSnapshot.onFlyover ? " You are on the flyover." : ""
+      let distText: String
+      if navSnapshot.nextDistM >= 1000 {
+        distText = String(format: "%.1f kilometers", Double(navSnapshot.nextDistM) / 1000.0)
+      } else {
+        distText = "\(NavigationEngine.roundMetersForSpeech(navSnapshot.nextDistM)) meters"
+      }
+      let cleanStep = navSnapshot.nextStep.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+      return NavigationIntentResult(
+        answer: DeterministicAnswer(
+          intent: "nav_next_turn",
+          text: "In \(distText), \(cleanStep).\(flyHint)"
+        ),
+        command: nil
+      )
+    }
+
+    if words <= 10, matches("\\b(distance left|how far|km left|kilometers left|remaining distance)\\b", in: q) {
+      return NavigationIntentResult(
+        answer: DeterministicAnswer(
+          intent: "nav_distance_left",
+          text: String(format: "%.1f kilometers remaining.", navSnapshot.remKm)
+        ),
+        command: nil
+      )
+    }
+
+    return nil
   }
 
   static func parseRequestedWindowSeconds(_ query: String) -> Int? {

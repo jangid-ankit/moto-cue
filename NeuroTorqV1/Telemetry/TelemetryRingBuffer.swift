@@ -258,25 +258,37 @@ enum BikePromptFormatter {
     return "RECENT SAVED RIDES (\(subset.count) of \(requested) requested): \(formatRecentRidesSummary(subset))"
   }
 
+  static func formatNavigationSnapshotForPrompt(_ nav: NavigationSnapshot) -> String {
+    "NAVIGATION_JSON: \(nav.toCompactJSON())"
+  }
+
   static func buildEphemeralTurnContext(
     query: String,
     snap: LiveContextSnapshot,
     ringBuffer: TelemetryRingBuffer,
     recentRides: [RideSummary],
+    navSnapshot: NavigationSnapshot? = nil,
     nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
   ) -> String? {
     let windowSec = DeterministicIntentRouter.parseRequestedWindowSeconds(query)
     let pastLimit = DeterministicIntentRouter.parseRequestedPastRidesLimit(query)
     let isBikeQuery = DeterministicIntentRouter.isBikeTelemetryQuery(query)
+    let isNavQuery = DeterministicIntentRouter.isNavigationQuery(query)
+    let hasNav = navSnapshot?.active == true
     let hasLiveOrRides = snap.connected || snap.riding || !recentRides.isEmpty
 
-    guard hasLiveOrRides && (isBikeQuery || windowSec != nil || pastLimit != nil) else {
+    guard (hasLiveOrRides && (isBikeQuery || windowSec != nil || pastLimit != nil))
+      || (hasNav && (isNavQuery || isBikeQuery))
+    else {
       return nil
     }
 
     var blocks: [String] = []
-    if isBikeQuery || snap.connected {
+    if hasLiveOrRides && (isBikeQuery || snap.connected || hasNav) {
       blocks.append(formatLiveSnapshotForPrompt(snap))
+    }
+    if let navSnapshot, navSnapshot.active {
+      blocks.append(formatNavigationSnapshotForPrompt(navSnapshot))
     }
     if let windowSec {
       let stats = ringBuffer.computeWindowStats(windowSeconds: windowSec, nowMs: nowMs)

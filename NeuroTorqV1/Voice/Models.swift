@@ -201,4 +201,13 @@ enum RideVoicePhase: String, Equatable, Sendable {
   var isArmed: Bool {
     self != .off
   }
+
+  var isInteractiveVoiceActive: Bool {
+    switch self {
+    case .activatingAudio, .listeningTurn, .listeningFollowUp, .thinking, .speaking:
+      return true
+    case .off, .arming, .listeningGated, .entReady, .waitingBikeReconnect:
+      return false
+    }
+  }
 }

@@ -1,0 +1,495 @@
+import CoreLocation
+import SwiftUI
+
+struct NavigationLabView: View {
+  @ObservedObject var navigation: NavigationStore
+  @ObservedObject var tts: TTSSession
+
+  @State private var destinationInput: String = ""
+  @State private var showKeySheet = false
+  @State private var draftAPIKey: String = ""
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        if navigation.isNavigating {
+          liveHudSection
+        }
+        if let err = navigation.lastError {
+          Section {
+            Label(err, systemImage: "exclamationmark.triangle.fill")
+              .font(.caption)
+              .foregroundStyle(.red)
+          }
+        }
+        routeInputSection
+        mumbaiPresetsSection
+        modifiersSection
+        if navigation.isNavigating {
+          simulationSection
+        }
+        setupSection
+        cueLogSection
+      }
+      .navigationTitle("Navigation")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button {
+            draftAPIKey = ""
+            showKeySheet = true
+          } label: {
+            Image(systemName: navigation.apiKeySource == .missing ? "key.slash" : "key.fill")
+              .foregroundStyle(navigation.apiKeySource == .missing ? .orange : .green)
+          }
+          .accessibilityLabel("Google Routes API Key")
+        }
+      }
+      .sheet(isPresented: $showKeySheet) {
+        NavigationAPIKeySheet(
+          navigation: navigation,
+          draftAPIKey: $draftAPIKey
+        )
+      }
+    }
+  }
+
+  // MARK: - Live Step & ETA HUD
+
+  private var liveHudSection: some View {
+    Section("Active Route · \(navigation.destinationLabel)") {
+      if let alt = navigation.pendingAlternate {
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Faster route saves \(alt.saveMinutes) min")
+              .font(.subheadline.bold())
+            Text("Tap Accept or press Honda ENT (10 s window)")
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+          }
+          Spacer()
+          Button("Accept") {
+            _ = navigation.consumePendingEntConfirmation()
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(.green)
+          .controlSize(.small)
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(alignment: .firstTextBaseline) {
+          Text(formatDistanceMeters(navigation.distanceToNextStepM))
+            .font(.title2.bold().monospacedDigit())
+          Text(navigation.nextManeuverLabel)
+            .font(.headline)
+            .lineLimit(1)
+          Spacer()
+          if let ttm = navigation.timeToNextStepSec {
+            Text(String(format: "%.0fs", ttm))
+              .font(.caption.monospacedDigit())
+              .foregroundStyle(.secondary)
+          }
+        }
+        Text(navigation.currentStepInstruction)
+          .font(.callout)
+          .foregroundStyle(.secondary)
+      }
+
+      HStack(spacing: 6) {
+        MetricTile(
+          title: "ETA",
+          value: formatDurationMinutes(navigation.snapshot.etaMin),
+          subtitle: navigation.etaDate.map { shortTimeString($0) } ?? "—"
+        )
+        MetricTile(
+          title: "Rem",
+          value: String(format: "%.1f km", navigation.snapshot.remKm),
+          subtitle: "Step \(navigation.currentStepIndex + 1)/\(max(1, navigation.totalSteps))"
+        )
+        MetricTile(
+          title: "Speed",
+          value: String(format: "%.0f", navigation.effectiveSpeedKmh),
+          subtitle: navigation.speedSource.rawValue.uppercased()
+        )
+        MetricTile(
+          title: "Jam",
+          value: String(format: "%.1f km", navigation.jamAheadKm),
+          subtitle: navigation.onFlyover ? "FLYOVER" : (navigation.upcomingFlyoverM.map { "Fly \($0)m" } ?? "Clear")
+        )
+      }
+      .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+
+      if hasVisibleHudBadge {
+        HStack(spacing: 6) {
+          if navigation.onFlyover {
+            statusBadge("ON FLYOVER", color: .purple)
+          }
+          if navigation.isOffRoute {
+            statusBadge("OFF ROUTE (\(Int(navigation.distanceFromRouteM))m)", color: .red)
+          }
+          if navigation.isDeadReckoning {
+            statusBadge("DEAD RECKONING", color: .orange)
+          }
+          if navigation.options.isMuted {
+            statusBadge("MUTED", color: .secondary)
+          }
+          if let deg = navigation.upcomingCurveDeg {
+            statusBadge(String(format: "CURVE %.0f°", deg), color: .yellow)
+          }
+          Spacer()
+          if !tts.isReady {
+            Text("Load TTS for audio")
+              .font(.caption2)
+              .foregroundStyle(.orange)
+          }
+        }
+      }
+
+      HStack(spacing: 8) {
+        Button("Reroute") {
+          navigation.triggerReroute(reason: "lab_manual")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+
+        Button(navigation.options.isMuted ? "Unmute" : "Mute") {
+          navigation.options.isMuted.toggle()
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+
+        Button("Test Alt") {
+          navigation.offerMockAlternateForTesting(saveMinutes: 6)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+
+        Spacer()
+
+        Button("Stop", role: .destructive) {
+          navigation.stopNavigation()
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+      }
+    }
+  }
+
+  // MARK: - Destination Input & Presets
+
+  private var routeInputSection: some View {
+    Section("Destination") {
+      TextField("lat,lng (e.g. 18.9438,72.8235) or address", text: $destinationInput)
+        .font(.callout)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+
+      HStack {
+        Button {
+          Task { await computeCustomDestination() }
+        } label: {
+          if navigation.isFetchingRoute {
+            ProgressView()
+              .controlSize(.small)
+          } else {
+            Label("Compute Route", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+          }
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(destinationInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || navigation.isFetchingRoute)
+
+        Spacer()
+
+        Text("Calls: \(navigation.routeFetchCount)")
+          .font(.caption2.monospacedDigit())
+          .foregroundStyle(.secondary)
+      }
+      if navigation.lastFetchAt != nil {
+        Text("Last fetch: \(navigation.lastFetchReason) · \(navigation.activeRouteSummary)")
+          .font(.caption2)
+          .foregroundStyle(.tertiary)
+      }
+    }
+  }
+
+  private var mumbaiPresetsSection: some View {
+    Section("Mumbai Ride Presets") {
+      ForEach(NavigationPresetRoute.mumbaiPresets) { preset in
+        Button {
+          Task { await navigation.startPreset(preset) }
+        } label: {
+          HStack {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(preset.name)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+              Text(preset.subtitle)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Image(systemName: "play.circle.fill")
+              .foregroundStyle(Color.accentColor)
+          }
+        }
+        .disabled(navigation.isFetchingRoute)
+      }
+    }
+  }
+
+  // MARK: - Route Modifiers
+
+  private var modifiersSection: some View {
+    Section("Two-Wheeler Options") {
+      Toggle("Avoid Tolls", isOn: $navigation.options.avoidTolls)
+      Toggle("Avoid Highways", isOn: $navigation.options.avoidHighways)
+      Toggle(isOn: $navigation.options.avoidTunnels) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Avoid Tunnels (Optimal Traffic)")
+          Text("Switches routingPreference to TRAFFIC_AWARE_OPTIMAL.")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+      }
+      Toggle(isOn: $navigation.options.highQualityPolyline) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("HIGH_QUALITY Polyline")
+          Text("Enables sharp curve & hairpin alerts along route.")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+      }
+      Toggle("12-min Traffic Refresh (while moving)", isOn: $navigation.options.trafficRefreshEnabled)
+    }
+  }
+
+  // MARK: - Desk Simulation Controls
+
+  private var simulationSection: some View {
+    Section("Simulated GPS Playback") {
+      HStack(spacing: 8) {
+        Button {
+          if navigation.simPlaying {
+            navigation.pauseSimulation()
+          } else {
+            navigation.startSimulation()
+          }
+        } label: {
+          Label(navigation.simPlaying ? "Pause" : "Simulate", systemImage: navigation.simPlaying ? "pause.fill" : "play.fill")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+
+        Button("Reset") {
+          navigation.scrubSimulation(to: 0)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+
+        Spacer()
+
+        Text(String(format: "%.0f%%", navigation.simProgress * 100))
+          .font(.caption.monospacedDigit())
+          .foregroundStyle(.secondary)
+      }
+
+      VStack(alignment: .leading, spacing: 4) {
+        Text(String(format: "Sim Speed: %.0f km/h", navigation.simSpeedKmh))
+          .font(.caption)
+        Slider(value: $navigation.simSpeedKmh, in: 15...120, step: 5)
+      }
+
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Progress Scrub")
+          .font(.caption)
+        Slider(
+          value: Binding(
+            get: { navigation.simProgress },
+            set: { navigation.scrubSimulation(to: $0) }
+          ),
+          in: 0...1
+        )
+      }
+
+      Toggle("Inject +80 m Off-Route Offset", isOn: $navigation.simInjectOffRoute)
+    }
+  }
+
+  // MARK: - Setup & Diagnostics
+
+  private var setupSection: some View {
+    Section("Config & Permissions") {
+      LabeledContent("Routes API Key") {
+        Button(apiKeySourceLabel) {
+          draftAPIKey = ""
+          showKeySheet = true
+        }
+        .font(.caption.bold())
+        .foregroundStyle(navigation.apiKeySource == .missing ? .orange : .green)
+      }
+      LabeledContent("Location Auth") {
+        HStack(spacing: 8) {
+          Text(authStatusLabel)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          if navigation.locationAuthStatus == .notDetermined
+            || navigation.locationAuthStatus == .authorizedWhenInUse
+          {
+            Button("Request") {
+              navigation.requestLocationPermission()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+          }
+        }
+      }
+    }
+  }
+
+  // MARK: - Cue Log
+
+  private var cueLogSection: some View {
+    Section("Spoken Cue Log (\(navigation.cueLog.count))") {
+      if navigation.cueLog.isEmpty {
+        Text("No cues emitted yet. Start a route or simulation to test turn, flyover, traffic, and curve announcements.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      } else {
+        ForEach(navigation.cueLog) { cue in
+          VStack(alignment: .leading, spacing: 2) {
+            HStack {
+              Text(cue.kind.rawValue.uppercased())
+                .font(.caption2.bold())
+                .foregroundStyle(Color.accentColor)
+              Spacer()
+              Text(shortTimeString(cue.timestamp))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.tertiary)
+            }
+            Text(cue.text)
+              .font(.caption)
+          }
+          .padding(.vertical, 2)
+        }
+      }
+    }
+  }
+
+  // MARK: - Helpers
+
+  private func computeCustomDestination() async {
+    let raw = destinationInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else { return }
+    let waypoint: RouteWaypoint
+    let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+    if parts.count == 2, let lat = Double(parts[0]), let lng = Double(parts[1]),
+       (-90...90).contains(lat), (-180...180).contains(lng)
+    {
+      waypoint = .coordinate(CLLocationCoordinate2D(latitude: lat, longitude: lng))
+    } else {
+      waypoint = .address(raw)
+    }
+    await navigation.startNavigation(origin: nil, destination: waypoint, label: raw)
+  }
+
+  private var apiKeySourceLabel: String {
+    switch navigation.apiKeySource {
+    case .keychain: return "Keychain"
+    case .buildConfig: return "Build Config"
+    case .missing: return "Missing (Tap)"
+    }
+  }
+
+  private var authStatusLabel: String {
+    switch navigation.locationAuthStatus {
+    case .notDetermined: return "Not Set"
+    case .restricted: return "Restricted"
+    case .denied: return "Denied"
+    case .authorizedWhenInUse: return "When In Use"
+    case .authorizedAlways: return "Always"
+    @unknown default: return "Unknown"
+    }
+  }
+
+  private func statusBadge(_ title: String, color: Color) -> some View {
+    Text(title)
+      .font(.caption2.bold())
+      .padding(.horizontal, 6)
+      .padding(.vertical, 2)
+      .background(color.opacity(0.18), in: Capsule())
+      .foregroundStyle(color)
+  }
+
+  private var hasVisibleHudBadge: Bool {
+    navigation.onFlyover
+      || navigation.isOffRoute
+      || navigation.isDeadReckoning
+      || navigation.options.isMuted
+      || navigation.upcomingCurveDeg != nil
+      || !tts.isReady
+  }
+
+  private func formatDurationMinutes(_ minutes: Int) -> String {
+    if minutes >= 60 {
+      return "\(minutes / 60)h \(minutes % 60)m"
+    }
+    return "\(minutes)m"
+  }
+
+  private func formatDistanceMeters(_ meters: Double) -> String {
+    if meters >= 1000 {
+      return String(format: "%.1f km", meters / 1000.0)
+    }
+    return "\(max(0, Int(meters.rounded()))) m"
+  }
+
+  private func shortTimeString(_ date: Date) -> String {
+    let f = DateFormatter()
+    f.timeStyle = .medium
+    f.dateStyle = .none
+    return f.string(from: date)
+  }
+}
+
+private struct NavigationAPIKeySheet: View {
+  @ObservedObject var navigation: NavigationStore
+  @Binding var draftAPIKey: String
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section("Google Routes API Key") {
+          SecureField("Paste restricted API key", text: $draftAPIKey)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+          Text("Stored in iOS Keychain under service `NeuroTorq.Navigation` (separate from Honda BTU pairing). Alternatively add `Config/Local.xcconfig`.")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        Section {
+          Button("Save to Keychain") {
+            navigation.saveAPIKeyToKeychain(draftAPIKey)
+            dismiss()
+          }
+          .disabled(draftAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+          if navigation.apiKeySource == .keychain {
+            Button("Remove Keychain Key", role: .destructive) {
+              navigation.deleteAPIKeyFromKeychain()
+              dismiss()
+            }
+          }
+        }
+      }
+      .navigationTitle("Routes API Key")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Done") { dismiss() }
+        }
+      }
+    }
+  }
+}

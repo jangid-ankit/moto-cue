@@ -1,0 +1,707 @@
+import CoreLocation
+import Foundation
+
+/// `@MainActor` navigation state holder mirroring `TelemetryStore` and `HondaBTUStore`.
+/// Coordinates `CLLocationManager`, `GoogleRoutesClient`, off-main `NavigationEngine`,
+/// ECU speed fusion from `TelemetryStore`, spoken-cue delivery, and 10 s ENT prompts.
+@MainActor
+final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelegate {
+  @Published var options: NavigationOptions = .default {
+    didSet {
+      var cfg = engineConfig
+      cfg.highQualityPolyline = options.highQualityPolyline
+      engineConfig = cfg
+      engine.updateConfig(cfg)
+    }
+  }
+
+  @Published private(set) var isNavigating = false
+  @Published private(set) var isFetchingRoute = false
+  @Published private(set) var lastError: String?
+  @Published private(set) var destinationLabel: String = ""
+  @Published private(set) var activeRouteSummary: String = ""
+  @Published private(set) var activeRoute: RouteResult?
+  @Published private(set) var alternateRoutes: [RouteResult] = []
+  @Published private(set) var locationAuthStatus: CLAuthorizationStatus = .notDetermined
+  @Published private(set) var apiKeySource: NavigationAPIKeySource = .missing
+
+  @Published private(set) var snapshot: NavigationSnapshot = .inactive
+  @Published private(set) var currentStepIndex: Int = 0
+  @Published private(set) var totalSteps: Int = 0
+  @Published private(set) var currentStepInstruction: String = "No active route"
+  @Published private(set) var nextManeuverLabel: String = "—"
+  @Published private(set) var etaDate: Date?
+  @Published private(set) var remainingDurationSec: TimeInterval = 0
+  @Published private(set) var remainingDistanceM: Double = 0
+  @Published private(set) var distanceToNextStepM: Double = 0
+  @Published private(set) var timeToNextStepSec: TimeInterval?
+  @Published private(set) var effectiveSpeedKmh: Double = 0
+  @Published private(set) var speedSource: SpeedSource = .none
+  @Published private(set) var distanceFromRouteM: Double = 0
+  @Published private(set) var isOffRoute = false
+  @Published private(set) var isDeadReckoning = false
+  @Published private(set) var onFlyover = false
+  @Published private(set) var upcomingFlyoverM: Int?
+  @Published private(set) var jamAheadKm: Double = 0
+  @Published private(set) var upcomingCurveDeg: Double?
+  @Published private(set) var progressFraction: Double = 0
+
+  @Published private(set) var pendingAlternate: PendingAlternateRoutePrompt?
+  @Published private(set) var cueLog: [NavigationCue] = []
+  @Published private(set) var lastSpokenCue: NavigationCue?
+
+  // Desk simulation controls
+  @Published private(set) var isSimulating = false
+  @Published private(set) var simPlaying = false
+  @Published var simSpeedKmh: Double = 50.0 {
+    didSet { simDriver?.speedKmh = simSpeedKmh }
+  }
+  @Published var simInjectOffRoute = false {
+    didSet { simDriver?.lateralOffsetM = simInjectOffRoute ? 80.0 : 0.0 }
+  }
+  @Published private(set) var simProgress: Double = 0
+
+  // Quota & diagnostics
+  @Published private(set) var routeFetchCount = 0
+  @Published private(set) var lastFetchAt: Date?
+  @Published private(set) var lastFetchReason: String = "—"
+
+  /// Returns `false` while user speech, LLM generation, or TTS output is active.
+  var isSpeechAllowed: (() -> Bool)?
+  /// Plays a concise spoken cue via Phonon TTS (`StreamingAudioPlayer`).
+  var onSpeakCue: ((NavigationCue) async -> Void)?
+
+  private let telemetry: TelemetryStore
+  private let routesClient: GoogleRoutesClient
+  private let locationManager = CLLocationManager()
+
+  private var engineConfig = NavigationEngineConfig.default
+  private var engine = NavigationEngine()
+  private var simDriver: SimulatedGPSDriver?
+  private var currentOrigin: RouteWaypoint?
+  private var currentDestination: RouteWaypoint?
+  private var lastLocation: CLLocation?
+  private var lastUiUpdateAt: Date = .distantPast
+  private var lastTrafficRefreshAt: Date?
+  private var deferredCue: NavigationCue?
+  private var isSpeakingCue = false
+
+  private var simTimer: Timer?
+  private var watchdogTimer: Timer?
+
+  private static let maxCueLogCount = 50
+  private static let uiThrottleSec: TimeInterval = 0.25
+  private static let trafficRefreshIntervalSec: TimeInterval = 12 * 60
+  private static let simTickIntervalSec: TimeInterval = 0.2
+
+  init(
+    telemetry: TelemetryStore,
+    routesClient: GoogleRoutesClient = GoogleRoutesClient()
+  ) {
+    self.telemetry = telemetry
+    self.routesClient = routesClient
+    super.init()
+    self.locationManager.delegate = self
+    self.locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+    self.locationManager.activityType = .automotiveNavigation
+    self.locationManager.pausesLocationUpdatesAutomatically = false
+    self.locationManager.distanceFilter = 5
+    self.locationAuthStatus = locationManager.authorizationStatus
+    refreshAPIKeyStatus()
+  }
+
+  deinit {
+    simTimer?.invalidate()
+    watchdogTimer?.invalidate()
+  }
+
+  // MARK: - API Key & Location Permissions
+
+  func refreshAPIKeyStatus() {
+    apiKeySource = NavigationAPIKeyProvider.resolve().source
+  }
+
+  func saveAPIKeyToKeychain(_ rawKey: String) {
+    NavigationKeychain.saveAPIKey(rawKey)
+    refreshAPIKeyStatus()
+  }
+
+  func deleteAPIKeyFromKeychain() {
+    NavigationKeychain.deleteAPIKey()
+    refreshAPIKeyStatus()
+  }
+
+  func requestLocationPermission() {
+    let status = locationManager.authorizationStatus
+    if status == .notDetermined {
+      locationManager.requestWhenInUseAuthorization()
+    } else if status == .authorizedWhenInUse {
+      locationManager.requestAlwaysAuthorization()
+    }
+  }
+
+  // MARK: - Route Lifecycle
+
+  func startPreset(_ preset: NavigationPresetRoute) async {
+    options = preset.defaultOptions
+    await startNavigation(
+      origin: .coordinate(preset.origin.coordinate),
+      destination: .coordinate(preset.destination.coordinate),
+      label: preset.name
+    )
+  }
+
+  func startNavigation(
+    origin: RouteWaypoint?,
+    destination: RouteWaypoint,
+    label: String? = nil
+  ) async {
+    lastError = nil
+    let resolvedOrigin: RouteWaypoint
+    if let origin {
+      resolvedOrigin = origin
+    } else if let lastLocation {
+      resolvedOrigin = .coordinate(lastLocation.coordinate)
+    } else {
+      lastError = "No origin GPS fix yet. Enable location or select a Mumbai preset."
+      return
+    }
+
+    currentOrigin = resolvedOrigin
+    currentDestination = destination
+    destinationLabel = label ?? destination.address ?? "Destination"
+
+    guard let routes = await fetchRoutes(
+      origin: resolvedOrigin,
+      destination: destination,
+      reason: "trip_start"
+    ), let primary = routes.first else { return }
+
+    activateRoute(primary, alternates: Array(routes.dropFirst()), resetCooldown: true)
+    beginTrackingLoops()
+    if !isSimulating {
+      startRealLocationUpdatesIfAuthorized()
+    }
+    emitOrEnqueueCue(NavigationCue(
+      kind: .rerouted,
+      text: "Route ready. \(Int((primary.durationSeconds / 60.0).rounded())) minutes, \(String(format: "%.1f", Double(primary.distanceMeters ?? 0) / 1000.0)) kilometers.",
+      isTimeCritical: false
+    ))
+  }
+
+  /// Loads a route directly (useful for offline fixture testing or alternate acceptance).
+  func loadOfflineRoute(_ route: RouteResult, label: String = "Simulated Route") {
+    lastError = nil
+    destinationLabel = label
+    activateRoute(route, alternates: [], resetCooldown: true)
+    beginTrackingLoops()
+  }
+
+  func stopNavigation() {
+    stopSimulation()
+    watchdogTimer?.invalidate()
+    watchdogTimer = nil
+    locationManager.stopUpdatingLocation()
+    engine.clear()
+    isNavigating = false
+    activeRoute = nil
+    alternateRoutes = []
+    activeRouteSummary = ""
+    pendingAlternate = nil
+    deferredCue = nil
+    snapshot = .inactive
+    currentStepIndex = 0
+    totalSteps = 0
+    currentStepInstruction = "No active route"
+    nextManeuverLabel = "—"
+    etaDate = nil
+    remainingDurationSec = 0
+    remainingDistanceM = 0
+    distanceToNextStepM = 0
+    timeToNextStepSec = nil
+    effectiveSpeedKmh = 0
+    speedSource = .none
+    distanceFromRouteM = 0
+    isOffRoute = false
+    isDeadReckoning = false
+    onFlyover = false
+    upcomingFlyoverM = nil
+    jamAheadKm = 0
+    upcomingCurveDeg = nil
+    progressFraction = 0
+  }
+
+  func triggerReroute(reason: String, forceIgnoreCooldown: Bool = false, alreadyDispatched: Bool = false) {
+    guard isNavigating, let destination = currentDestination else { return }
+    let now = Date()
+    if !alreadyDispatched {
+      guard forceIgnoreCooldown || engine.canTriggerManualReroute(at: now) else {
+        recordCueOnly(NavigationCue(
+          kind: .commandAck,
+          text: "Reroute cooling down to protect API quota.",
+          isTimeCritical: false
+        ))
+        return
+      }
+      engine.markRerouteDispatched(at: now)
+    }
+
+    let originWaypoint: RouteWaypoint
+    if let simDriver {
+      let fix = simDriver.route.interpolate(atAlongM: simDriver.alongM)
+      originWaypoint = .coordinate(fix.coordinate)
+    } else if let lastLocation {
+      originWaypoint = .coordinate(lastLocation.coordinate)
+    } else if let currentOrigin {
+      originWaypoint = currentOrigin
+    } else {
+      return
+    }
+
+    Task { @MainActor [weak self] in
+      guard let self,
+            let routes = await self.fetchRoutes(origin: originWaypoint, destination: destination, reason: reason),
+            let primary = routes.first
+      else { return }
+      self.activateRoute(primary, alternates: Array(routes.dropFirst()), resetCooldown: false)
+      self.emitOrEnqueueCue(NavigationCue(
+        kind: .rerouted,
+        text: "Rerouted. \(Int((primary.durationSeconds / 60.0).rounded())) minutes remaining.",
+        isTimeCritical: false
+      ))
+    }
+  }
+
+  // MARK: - Voice Command & ENT Confirmation Hooks
+
+  func execute(_ command: NavigationVoiceCommand) {
+    switch command {
+    case .mute:
+      options.isMuted = true
+    case .unmute:
+      options.isMuted = false
+    case .repeatCue:
+      if let last = lastSpokenCue {
+        emitOrEnqueueCue(NavigationCue(kind: .commandAck, text: last.text, isTimeCritical: false))
+      }
+    case .reroute:
+      triggerReroute(reason: "voice_reroute", forceIgnoreCooldown: false)
+    case .setAvoidTolls(let avoid):
+      guard options.avoidTolls != avoid else { return }
+      options.avoidTolls = avoid
+      if isNavigating { triggerReroute(reason: avoid ? "voice_avoid_tolls" : "voice_allow_tolls", forceIgnoreCooldown: true) }
+    case .setAvoidHighways(let avoid):
+      guard options.avoidHighways != avoid else { return }
+      options.avoidHighways = avoid
+      if isNavigating { triggerReroute(reason: avoid ? "voice_avoid_highways" : "voice_allow_highways", forceIgnoreCooldown: true) }
+    }
+  }
+
+  /// Synchronous check for `RideVoiceCoordinator.triggerEntTap()`.
+  /// Returns `true` when an active 10-second alternate route prompt was consumed so the
+  /// ENT tap accepts the faster route WITHOUT waking the mic or CallKit.
+  @discardableResult
+  func consumePendingEntConfirmation(now: Date = Date()) -> Bool {
+    guard let accepted = engine.consumePendingAlternate(now: now) else {
+      pendingAlternate = engine.pendingAlternate
+      return false
+    }
+    pendingAlternate = nil
+    activateRoute(accepted, alternates: alternateRoutes.filter { $0 != accepted }, resetCooldown: false)
+    emitOrEnqueueCue(NavigationCue(
+      kind: .rerouted,
+      text: "Switched to faster route. \(Int((accepted.durationSeconds / 60.0).rounded())) minutes remaining.",
+      isTimeCritical: false
+    ))
+    return true
+  }
+
+  func offerMockAlternateForTesting(saveMinutes: Int = 6) {
+    guard let current = activeRoute else { return }
+    let fasterSec = max(60, Int(current.durationSeconds) - saveMinutes * 60)
+    let alt = RouteResult(
+      distanceMeters: current.distanceMeters,
+      duration: "\(fasterSec)s",
+      staticDuration: current.staticDuration,
+      description: "Faster Alternate (Test)",
+      routeLabels: ["DEFAULT_ROUTE_ALTERNATE"],
+      polyline: current.polyline,
+      polylineDetails: current.polylineDetails,
+      travelAdvisory: current.travelAdvisory,
+      legs: current.legs
+    )
+    if let action = engine.considerAlternateRoute(alt) {
+      handleEngineActions([action])
+    }
+  }
+
+  // MARK: - Simulated GPS Playback Controls
+
+  func startSimulation() {
+    guard let indexed = engine.indexedRoute else {
+      lastError = "Load or fetch a route before starting simulation."
+      return
+    }
+    if simDriver == nil {
+      simDriver = SimulatedGPSDriver(route: indexed, speedKmh: simSpeedKmh)
+    }
+    simDriver?.speedKmh = simSpeedKmh
+    simDriver?.lateralOffsetM = simInjectOffRoute ? 80.0 : 0.0
+    locationManager.stopUpdatingLocation()
+    isSimulating = true
+    simPlaying = true
+    if lastError?.hasPrefix("Location ") == true {
+      lastError = nil
+    }
+
+    simTimer?.invalidate()
+    simTimer = Timer.scheduledTimer(withTimeInterval: Self.simTickIntervalSec, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.stepSimulationTick()
+      }
+    }
+  }
+
+  func pauseSimulation() {
+    simPlaying = false
+    simTimer?.invalidate()
+    simTimer = nil
+  }
+
+  func stopSimulation() {
+    pauseSimulation()
+    isSimulating = false
+    simDriver = nil
+    simProgress = 0
+  }
+
+  func scrubSimulation(to fraction: Double) {
+    guard let indexed = engine.indexedRoute else { return }
+    if simDriver == nil {
+      simDriver = SimulatedGPSDriver(route: indexed, speedKmh: simSpeedKmh)
+    }
+    simDriver?.scrub(to: fraction)
+    simDriver?.lateralOffsetM = simInjectOffRoute ? 80.0 : 0.0
+    simProgress = simDriver?.progressFraction ?? 0
+    if let fix = simDriver?.step(dt: 0, timestamp: Date()) {
+      applyLocationFix(NavigationLocationInput(
+        coordinate: fix.coordinate,
+        speedMps: fix.speedMps,
+        horizontalAccuracyM: fix.horizontalAccuracyM,
+        timestamp: fix.timestamp,
+        isSimulated: true
+      ), forceUI: true)
+    }
+  }
+
+  // MARK: - CLLocationManagerDelegate
+
+  nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    let status = manager.authorizationStatus
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      self.locationAuthStatus = status
+      if (status == .authorizedWhenInUse || status == .authorizedAlways)
+        && self.isNavigating && !self.isSimulating
+      {
+        self.enableBackgroundLocationIfSupported()
+        self.locationManager.startUpdatingLocation()
+        if self.lastError?.hasPrefix("Location ") == true {
+          self.lastError = nil
+        }
+      }
+    }
+  }
+
+  nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    guard let latest = locations.last else { return }
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      self.lastLocation = latest
+      guard self.isNavigating && !self.isSimulating else { return }
+      self.applyLocationFix(NavigationLocationInput(
+        coordinate: latest.coordinate,
+        speedMps: latest.speed >= 0 ? latest.speed : nil,
+        horizontalAccuracyM: latest.horizontalAccuracy >= 0 ? latest.horizontalAccuracy : 999,
+        timestamp: latest.timestamp,
+        isSimulated: false
+      ))
+    }
+  }
+
+  nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      // Ignore CoreLocation errors while using desk simulation.
+      guard !self.isSimulating else { return }
+      if let clErr = error as? CLError, clErr.code == .denied {
+        self.lastError = "Location permission off — enable in iOS Settings or tap Simulate for desk testing."
+        self.locationManager.stopUpdatingLocation()
+        return
+      }
+      self.lastError = "Location error: \(error.localizedDescription)"
+    }
+  }
+
+  // MARK: - Private Internals
+
+  private func fetchRoutes(
+    origin: RouteWaypoint,
+    destination: RouteWaypoint,
+    reason: String
+  ) async -> [RouteResult]? {
+    guard !isFetchingRoute else { return nil }
+    isFetchingRoute = true
+    defer { isFetchingRoute = false }
+    do {
+      let routes = try await routesClient.computeRoutes(
+        origin: origin,
+        destination: destination,
+        options: options
+      )
+      routeFetchCount += 1
+      lastFetchAt = Date()
+      lastFetchReason = reason
+      lastError = nil
+      return routes
+    } catch {
+      lastError = error.localizedDescription
+      return nil
+    }
+  }
+
+  private func activateRoute(
+    _ route: RouteResult,
+    alternates: [RouteResult],
+    resetCooldown: Bool
+  ) {
+    guard let indexed = engine.loadRoute(
+      route,
+      highQualityPolyline: options.highQualityPolyline,
+      resetRerouteCooldown: resetCooldown
+    ) else {
+      lastError = "Route polyline was empty or could not be decoded."
+      return
+    }
+    isNavigating = true
+    activeRoute = route
+    alternateRoutes = alternates
+    activeRouteSummary = route.summaryLabel
+    lastTrafficRefreshAt = Date()
+    totalSteps = indexed.steps.count
+    currentStepIndex = 0
+    currentStepInstruction = indexed.steps.first?.instruction ?? route.summaryLabel
+    nextManeuverLabel = NavigationInstruction.humanizeManeuver(indexed.steps.first?.maneuver)
+    remainingDistanceM = indexed.totalDistanceM
+    remainingDurationSec = indexed.totalDurationSec
+    etaDate = Date().addingTimeInterval(indexed.totalDurationSec)
+    distanceToNextStepM = indexed.steps.first?.distanceMeters ?? indexed.totalDistanceM
+    snapshot = NavigationSnapshot(
+      active: true,
+      etaMin: max(0, Int((indexed.totalDurationSec / 60.0).rounded())),
+      remKm: ((indexed.totalDistanceM / 1000.0) * 10.0).rounded() / 10.0,
+      nextStep: String(currentStepInstruction.prefix(48)),
+      nextDistM: Int(distanceToNextStepM.rounded()),
+      jamAheadKm: 0,
+      onFlyover: false,
+      altSaveMin: 0
+    )
+
+    if isSimulating {
+      simDriver = SimulatedGPSDriver(route: indexed, speedKmh: simSpeedKmh)
+      simDriver?.lateralOffsetM = simInjectOffRoute ? 80.0 : 0.0
+      simProgress = 0
+    }
+  }
+
+  private func stepSimulationTick() {
+    guard isSimulating, simPlaying, var driver = simDriver else { return }
+    let fix = driver.step(dt: Self.simTickIntervalSec, timestamp: Date())
+    simDriver = driver
+    simProgress = fix.progressFraction
+    applyLocationFix(NavigationLocationInput(
+      coordinate: fix.coordinate,
+      speedMps: fix.speedMps,
+      horizontalAccuracyM: fix.horizontalAccuracyM,
+      timestamp: fix.timestamp,
+      isSimulated: true
+    ))
+    if driver.isFinished {
+      pauseSimulation()
+    }
+  }
+
+  private func applyLocationFix(_ fix: NavigationLocationInput, forceUI: Bool = false) {
+    let ecu = sampleECUSpeed()
+    guard let result = engine.processFix(fix, ecuSpeedKmh: ecu.kmh, ecuTimestamp: ecu.timestamp) else {
+      return
+    }
+    publishUpdate(result, forceUI: forceUI || !result.actions.isEmpty)
+    handleEngineActions(result.actions)
+  }
+
+  private func sampleECUSpeed() -> (kmh: Double?, timestamp: Date?) {
+    // TelemetryRingBuffer is @MainActor-owned; always read it here and pass value to engine.
+    guard telemetry.connectedDeviceId != nil,
+          let latest = telemetry.ringBuffer.getLatest(),
+          let spd = latest.speedKmh
+    else { return (nil, nil) }
+    return (spd, Date(timeIntervalSince1970: Double(latest.timestampMs) / 1000.0))
+  }
+
+  private func publishUpdate(_ u: NavigationUpdateResult, forceUI: Bool) {
+    let now = Date()
+    guard forceUI || now.timeIntervalSince(lastUiUpdateAt) >= Self.uiThrottleSec else { return }
+    lastUiUpdateAt = now
+
+    snapshot = u.snapshot
+    currentStepIndex = u.currentStepIndex
+    totalSteps = u.totalSteps
+    currentStepInstruction = u.currentStepInstruction
+    nextManeuverLabel = u.nextManeuverLabel
+    etaDate = u.etaDate
+    remainingDurationSec = u.remainingDurationSec
+    remainingDistanceM = u.remainingDistanceM
+    distanceToNextStepM = u.distanceToNextStepM
+    timeToNextStepSec = u.timeToNextStepSec
+    effectiveSpeedKmh = u.effectiveSpeedKmh
+    speedSource = u.speedSource
+    distanceFromRouteM = u.distanceFromRouteM
+    isOffRoute = u.isOffRoute
+    isDeadReckoning = u.isDeadReckoning
+    onFlyover = u.onFlyover
+    upcomingFlyoverM = u.upcomingFlyoverM
+    jamAheadKm = u.jamAheadKm
+    upcomingCurveDeg = u.upcomingCurveDeg
+    progressFraction = u.progressFraction
+    pendingAlternate = engine.pendingAlternate
+  }
+
+  private func handleEngineActions(_ actions: [NavigationAction]) {
+    for action in actions {
+      switch action {
+      case .speak(let cue):
+        emitOrEnqueueCue(cue)
+      case .requestReroute(let reason):
+        triggerReroute(reason: reason, forceIgnoreCooldown: true, alreadyDispatched: true)
+      case .offerAlternate(_, let saveMinutes):
+        pendingAlternate = engine.pendingAlternate
+        emitOrEnqueueCue(NavigationCue(
+          kind: .alternateAvailable,
+          text: "Faster route saves \(saveMinutes) minutes. Press ENT to switch.",
+          isTimeCritical: false
+        ))
+      }
+    }
+  }
+
+  private func emitOrEnqueueCue(_ cue: NavigationCue) {
+    recordCueOnly(cue)
+    guard !options.isMuted || cue.kind == .commandAck else { return }
+    guard let onSpeakCue else { return }
+
+    let allowed = isSpeechAllowed?() ?? true
+    guard allowed && !isSpeakingCue else {
+      if !cue.isTimeCritical {
+        deferredCue = cue
+      }
+      return
+    }
+
+    isSpeakingCue = true
+    Task { @MainActor [weak self] in
+      await onSpeakCue(cue)
+      self?.isSpeakingCue = false
+    }
+  }
+
+  private func recordCueOnly(_ cue: NavigationCue) {
+    if cue.kind != .commandAck {
+      lastSpokenCue = cue
+    }
+    cueLog.insert(cue, at: 0)
+    if cueLog.count > Self.maxCueLogCount {
+      cueLog.removeLast()
+    }
+  }
+
+  private func beginTrackingLoops() {
+    watchdogTimer?.invalidate()
+    watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.handleWatchdogTick()
+      }
+    }
+  }
+
+  private func handleWatchdogTick() {
+    guard isNavigating else { return }
+    let now = Date()
+
+    engine.clearExpiredAlternate(now: now)
+    if pendingAlternate != engine.pendingAlternate {
+      pendingAlternate = engine.pendingAlternate
+    }
+
+    // Flush one non-critical deferred cue once voice session goes idle.
+    if let queued = deferredCue, !isSpeakingCue, (isSpeechAllowed?() ?? true) {
+      deferredCue = nil
+      emitOrEnqueueCue(queued)
+    }
+
+    // Dead-reckoning during short real GPS drops.
+    if !isSimulating {
+      let ecu = sampleECUSpeed()
+      if let dr = engine.advanceDeadReckoning(now: now, ecuSpeedKmh: ecu.kmh, ecuTimestamp: ecu.timestamp) {
+        publishUpdate(dr, forceUI: !dr.actions.isEmpty)
+        handleEngineActions(dr.actions)
+      }
+    }
+
+    // Optional 12-min traffic refresh while moving.
+    if options.trafficRefreshEnabled,
+       !isSimulating,
+       effectiveSpeedKmh >= 5.0,
+       let lastRefresh = lastTrafficRefreshAt,
+       now.timeIntervalSince(lastRefresh) >= Self.trafficRefreshIntervalSec,
+       let destination = currentDestination,
+       let lastLocation
+    {
+      lastTrafficRefreshAt = now
+      Task { @MainActor [weak self] in
+        guard let self,
+              let routes = await self.fetchRoutes(
+                origin: .coordinate(lastLocation.coordinate),
+                destination: destination,
+                reason: "traffic_refresh"
+              ),
+              let best = routes.first
+        else { return }
+        if let action = self.engine.considerAlternateRoute(best) {
+          self.handleEngineActions([action])
+        }
+      }
+    }
+  }
+
+  private func startRealLocationUpdatesIfAuthorized() {
+    switch locationManager.authorizationStatus {
+    case .authorizedAlways, .authorizedWhenInUse:
+      enableBackgroundLocationIfSupported()
+      locationManager.startUpdatingLocation()
+    case .notDetermined:
+      locationManager.requestWhenInUseAuthorization()
+    case .denied, .restricted:
+      lastError = "Location permission off — enable in iOS Settings or tap Simulate for desk testing."
+    @unknown default:
+      break
+    }
+  }
+
+  private func enableBackgroundLocationIfSupported() {
+    let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+    guard modes.contains("location") else { return }
+    locationManager.allowsBackgroundLocationUpdates = true
+    locationManager.showsBackgroundLocationIndicator = true
+  }
+}
