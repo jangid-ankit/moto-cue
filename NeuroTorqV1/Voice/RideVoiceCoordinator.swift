@@ -111,6 +111,8 @@ final class RideVoiceCoordinator: ObservableObject {
   private let sessionCoordinator = VoiceSessionCoordinator.shared
   private var bikeWasConnectedInSession = false
   private var onDemandTurnTask: Task<Void, Never>?
+  private var activeNavCueTask: Task<Void, Never>?
+  private var activeNavCueToken: UUID?
   private var noSpeechTimer: Task<Void, Never>?
   private var maxSpeechTimer: Task<Void, Never>?
   private var activeLineContinuation: CheckedContinuation<CompletedLineRecord?, Never>?
@@ -202,6 +204,7 @@ final class RideVoiceCoordinator: ObservableObject {
 
   func startRideVoice() async {
     guard !isRideVoiceArmed else { return }
+    await cancelActiveNavCueAsync(clearDeferred: false)
     ridePhase = .arming
     statusBanner = "Preparing Ride Voice stack…"
 
@@ -261,6 +264,7 @@ final class RideVoiceCoordinator: ObservableObject {
 
   func stopRideVoice(reason: String = "Stopped") async {
     stopEngineNoiseMonitor()
+    await cancelActiveNavCueAsync(clearDeferred: true)
     cancelActiveTurn(reason: "ride_stopped")
     honda.setRideArmed(false)
     bikeWasConnectedInSession = false
@@ -303,6 +307,7 @@ final class RideVoiceCoordinator: ObservableObject {
       stt.stopRecording()
       statusBanner = "Paused"
     } else {
+      await cancelActiveNavCueAsync(clearDeferred: false)
       startEngineNoiseMonitor()
       _ = await stt.startRecording(configureAudioSession: true)
       statusBanner = "Listening (Always-On Gated)"
@@ -319,7 +324,16 @@ final class RideVoiceCoordinator: ObservableObject {
 
     switch audioEngineMode {
     case .alwaysOnGated:
-      if llm.isGenerating || tts.isSpeaking {
+      if activeNavCueToken != nil {
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          await self.cancelActiveNavCueAsync(clearDeferred: false)
+          if self.isRideVoiceArmed && self.stt.isRecording && !self.ridePhase.isInteractiveVoiceActive {
+            self.stt.setMuted(false)
+          }
+          self.statusBanner = "Nav cue interrupted via ENT"
+        }
+      } else if llm.isGenerating || tts.isSpeaking {
         cancelActiveTurn(reason: "ent_barge_in")
         statusBanner = "Turn interrupted via ENT"
       } else if isRideVoiceArmed && stt.isRecording {
@@ -356,6 +370,7 @@ final class RideVoiceCoordinator: ObservableObject {
     stt.onLineCompleted = { [weak self] record in
       Task { @MainActor [weak self] in
         guard let self else { return }
+        await self.cancelActiveNavCueAsync(clearDeferred: false)
         self.stt.setRunningEngineBoost(self.telemetry.hasRunningEngine())
         if self.isRideVoiceArmed { self.ridePhase = .thinking }
         await self.llm.handlePipelineTranscript(
@@ -386,6 +401,7 @@ final class RideVoiceCoordinator: ObservableObject {
   }
 
   private func runOnDemandEntTurn() async {
+    await cancelActiveNavCueAsync(clearDeferred: false)
     ridePhase = .activatingAudio
     statusBanner = "Activating audio session…"
     stt.setRunningEngineBoost(telemetry.hasRunningEngine())
@@ -533,6 +549,12 @@ final class RideVoiceCoordinator: ObservableObject {
   private func cancelActiveTurn(reason: String) {
     onDemandTurnTask?.cancel()
     onDemandTurnTask = nil
+    if activeNavCueToken != nil || activeNavCueTask != nil {
+      activeNavCueToken = nil
+      activeNavCueTask?.cancel()
+      activeNavCueTask = nil
+      navigation?.clearActiveCueDispatch()
+    }
     finishWaitingForSpeech(with: nil)
     llm.cancelGeneration()
     Task { await tts.stopSpeaking() }
@@ -599,13 +621,21 @@ final class RideVoiceCoordinator: ObservableObject {
 
     navigation?.isSpeechAllowed = { [weak self] in
       guard let self else { return false }
-      return !self.stt.isUserSpeaking
-        && !self.llm.isGenerating
-        && !self.tts.isSpeaking
-        && !self.ridePhase.isInteractiveVoiceActive
+      return NavigationSpeechPolicy.canSpeakProactiveCue(
+        isNavMuted: self.navigation?.options.isMuted ?? false,
+        isUserSpeaking: self.stt.isUserSpeaking,
+        isLLMGenerating: self.llm.isGenerating,
+        isTTSSpeaking: self.tts.isSpeaking,
+        isTTSSweeping: self.tts.isSweeping,
+        ridePhase: self.ridePhase,
+        hasActiveNavCue: self.activeNavCueToken != nil
+      )
     }
     navigation?.onSpeakCue = { [weak self] cue in
       await self?.speakProactiveNavigationCue(cue)
+    }
+    navigation?.onCancelActiveCue = { [weak self] in
+      self?.cancelActiveNavCueFromNavigation()
     }
     navigation?.onNavigationActiveChanged = { [weak self] active in
       self?.syncDynamicKeyterms(navigationActive: active)
@@ -625,66 +655,136 @@ final class RideVoiceCoordinator: ObservableObject {
     }
   }
 
+  private func cancelActiveNavCueFromNavigation() {
+    let hadActive = activeNavCueToken != nil || activeNavCueTask != nil
+    activeNavCueToken = nil
+    activeNavCueTask?.cancel()
+    activeNavCueTask = nil
+    guard hadActive else { return }
+    tts.player.stop()
+    Task { @MainActor [weak self] in
+      guard let self,
+            self.activeNavCueToken == nil,
+            !self.ridePhase.isInteractiveVoiceActive,
+            !self.llm.isGenerating
+      else { return }
+      await self.tts.stopSpeaking()
+    }
+  }
+
+  private func cancelActiveNavCueAsync(clearDeferred: Bool) async {
+    let hadActive = activeNavCueToken != nil || activeNavCueTask != nil
+    activeNavCueToken = nil
+    activeNavCueTask?.cancel()
+    activeNavCueTask = nil
+    if clearDeferred {
+      navigation?.cancelPendingAndResetSpeakingCue(notifyHandler: false)
+    } else {
+      navigation?.clearActiveCueDispatch()
+    }
+    guard hadActive else { return }
+    await tts.stopSpeaking()
+  }
+
   /// Plays proactive turn-by-turn cues directly through Phonon TTS (bypassing STT & LLM).
-  /// - In Always-On Gated mode: reuses the active duplex engine with mic muted.
-  /// - In ENT On-Demand / idle mode: briefly ducks A2DP via `.playback`/`.spokenAudio`
-  ///   without popping CallKit, then deactivates with `.notifyOthersOnDeactivation`.
+  /// Guarded by an ownership token (`activeNavCueToken`) so any preempting voice turn,
+  /// `stopRideVoice()`, or nav mute cleanly cancels playback without its `defer` deactivating
+  /// a newly started turn's `AVAudioSession`, resetting `isSpeaking`, or unmuting the mic.
   private func speakProactiveNavigationCue(_ cue: NavigationCue) async {
     guard tts.isReady else { return }
-    guard !stt.isUserSpeaking && !llm.isGenerating && !tts.isSpeaking && !ridePhase.isInteractiveVoiceActive else {
+    guard NavigationSpeechPolicy.canSpeakProactiveCue(
+      isNavMuted: navigation?.options.isMuted ?? false,
+      isUserSpeaking: stt.isUserSpeaking,
+      isLLMGenerating: llm.isGenerating,
+      isTTSSpeaking: tts.isSpeaking,
+      isTTSSweeping: tts.isSweeping,
+      ridePhase: ridePhase,
+      hasActiveNavCue: activeNavCueToken != nil
+    ) else {
       return
     }
 
-    let duplexActive = stt.isRecording
-    let wasMuted = stt.isMicMuted
-    var activatedPlaybackSession = false
+    let token = UUID()
+    activeNavCueToken = token
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      let duplexActive = self.stt.isRecording
+      let wasMuted = self.stt.isMicMuted
+      var activatedPlaybackSession = false
 
-    if duplexActive {
-      if !wasMuted { stt.setMuted(true) }
-    } else {
-      let session = AVAudioSession.sharedInstance()
-      do {
-        try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-        try session.setActive(true)
-        let hasExternalOutput = session.currentRoute.outputs.contains { port in
-          port.portType == .bluetoothA2DP
-            || port.portType == .bluetoothHFP
-            || port.portType == .bluetoothLE
-            || port.portType == .headphones
-            || port.portType == .carAudio
-            || port.portType == .airPlay
-        }
-        if !hasExternalOutput {
-          try? session.overrideOutputAudioPort(.speaker)
-        }
-        activatedPlaybackSession = true
-      } catch {
-        print("NAV_TTS: AVAudioSession playback error: \(error.localizedDescription)")
-        return
-      }
-    }
-
-    defer {
-      tts.finishLiveSpeakingState()
       if duplexActive {
-        if !wasMuted { stt.setMuted(false) }
-      } else if activatedPlaybackSession {
-        StreamingAudioPlayer.deactivateAudioSession()
+        if !wasMuted { self.stt.setMuted(true) }
+      } else {
+        let session = AVAudioSession.sharedInstance()
+        do {
+          try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+          try session.setActive(true)
+          let hasExternalOutput = session.currentRoute.outputs.contains { port in
+            port.portType == .bluetoothA2DP
+              || port.portType == .bluetoothHFP
+              || port.portType == .bluetoothLE
+              || port.portType == .headphones
+              || port.portType == .carAudio
+              || port.portType == .airPlay
+          }
+          if !hasExternalOutput {
+            try? session.overrideOutputAudioPort(.speaker)
+          }
+          activatedPlaybackSession = true
+        } catch {
+          print("NAV_TTS: AVAudioSession playback error: \(error.localizedDescription)")
+          if self.activeNavCueToken == token {
+            self.activeNavCueToken = nil
+            self.activeNavCueTask = nil
+          }
+          return
+        }
       }
-    }
 
-    do {
-      guard let stream = try await tts.openLiveStream(configureAudioSession: false, onFirstAudioChunk: {}) else {
-        return
+      defer {
+        let stillOwnsLine = self.activeNavCueToken == token && !Task.isCancelled
+        if self.activeNavCueToken == token {
+          self.activeNavCueToken = nil
+          self.activeNavCueTask = nil
+        }
+        if stillOwnsLine {
+          self.tts.finishLiveSpeakingState()
+          if duplexActive {
+            if !wasMuted
+              && self.stt.isRecording
+              && !self.ridePhase.isInteractiveVoiceActive
+              && self.ridePhase != .waitingBikeReconnect
+            {
+              self.stt.setMuted(false)
+            }
+          } else if activatedPlaybackSession {
+            StreamingAudioPlayer.deactivateAudioSession()
+          }
+        }
       }
-      stream.enqueue(cue.text)
-      let summary = await stream.finish()
-      let timeout = max(3.0, summary.totalAudioSec + 2.0)
-      _ = await tts.player.waitUntilDrained(timeoutSeconds: timeout)
-      try? await Task.sleep(nanoseconds: duplexActive ? 250_000_000 : 120_000_000)
-    } catch {
-      print("NAV_TTS: failed to speak cue: \(error.localizedDescription)")
+
+      guard self.activeNavCueToken == token && !Task.isCancelled else { return }
+
+      do {
+        guard let stream = try await self.tts.openLiveStream(configureAudioSession: false, onFirstAudioChunk: {}) else {
+          return
+        }
+        guard self.activeNavCueToken == token && !Task.isCancelled else {
+          return
+        }
+        stream.enqueue(cue.text)
+        let summary = await stream.finish()
+        guard self.activeNavCueToken == token && !Task.isCancelled else { return }
+        let timeout = max(3.0, summary.totalAudioSec + 2.0)
+        _ = await self.tts.player.waitUntilDrained(timeoutSeconds: timeout)
+        guard self.activeNavCueToken == token && !Task.isCancelled else { return }
+        try? await Task.sleep(nanoseconds: duplexActive ? 250_000_000 : 120_000_000)
+      } catch {
+        print("NAV_TTS: failed to speak cue: \(error.localizedDescription)")
+      }
     }
+    activeNavCueTask = task
+    await task.value
   }
 
   private func rearmAfterBikeReconnect(target: RideVoicePhase) async {

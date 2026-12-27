@@ -553,4 +553,55 @@ final class NavigationTests: XCTestCase {
       "nav_next_turn"
     )
   }
+
+  func testDeferredCueExpiryAndSpeechArbitrationPolicy() {
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    var slot = DeferredNavigationCueSlot()
+
+    // Time-critical maneuver cues are dropped instead of deferred stale.
+    let turnNow = NavigationCue(kind: .turnNow, text: "Turn left now.", timestamp: t0, isTimeCritical: true)
+    slot.enqueueIfEligible(turnNow, now: t0)
+    XCTAssertNil(slot.cue)
+
+    // Non-critical cues queue with 20 s TTL and return when valid.
+    let alt = NavigationCue(kind: .alternateAvailable, text: "Faster route available.", timestamp: t0, isTimeCritical: false)
+    slot.enqueueIfEligible(alt, now: t0, ttlSec: 20.0)
+    XCTAssertEqual(slot.dequeueIfValid(now: t0.addingTimeInterval(10.0))?.kind, .alternateAvailable)
+    XCTAssertNil(slot.cue) // cleared on dequeue
+
+    // Expired deferred cue is pruned / dropped without playing.
+    let rerouted = NavigationCue(kind: .rerouted, text: "Rerouted.", timestamp: t0, isTimeCritical: false)
+    slot.enqueueIfEligible(rerouted, now: t0, ttlSec: 20.0)
+    XCTAssertNil(slot.dequeueIfValid(now: t0.addingTimeInterval(20.0)))
+
+    // Explicit clear (stop Ride Voice / mute / stop nav) drops queued cue immediately.
+    slot.enqueueIfEligible(rerouted, now: t0, ttlSec: 20.0)
+    slot.clear()
+    XCTAssertNil(slot.dequeueIfValid(now: t0.addingTimeInterval(1.0)))
+
+    // Speech policy: Voice Off / ENT Ready / Always-On Idle allow nav audio when unmuted.
+    XCTAssertTrue(NavigationSpeechPolicy.canSpeakProactiveCue(
+      isNavMuted: false, isUserSpeaking: false, isLLMGenerating: false,
+      isTTSSpeaking: false, isTTSSweeping: false, ridePhase: .off, hasActiveNavCue: false))
+    XCTAssertTrue(NavigationSpeechPolicy.canSpeakProactiveCue(
+      isNavMuted: false, isUserSpeaking: false, isLLMGenerating: false,
+      isTTSSpeaking: false, isTTSSweeping: false, ridePhase: .entReady, hasActiveNavCue: false))
+    XCTAssertTrue(NavigationSpeechPolicy.canSpeakProactiveCue(
+      isNavMuted: false, isUserSpeaking: false, isLLMGenerating: false,
+      isTTSSpeaking: false, isTTSSweeping: false, ridePhase: .listeningGated, hasActiveNavCue: false))
+
+    // Blocked when muted, sweeping, user speaking, LLM generating, TTS speaking, interactive voice, or cue active.
+    XCTAssertFalse(NavigationSpeechPolicy.canSpeakProactiveCue(
+      isNavMuted: true, isUserSpeaking: false, isLLMGenerating: false,
+      isTTSSpeaking: false, isTTSSweeping: false, ridePhase: .off, hasActiveNavCue: false))
+    XCTAssertFalse(NavigationSpeechPolicy.canSpeakProactiveCue(
+      isNavMuted: false, isUserSpeaking: false, isLLMGenerating: false,
+      isTTSSpeaking: false, isTTSSweeping: true, ridePhase: .off, hasActiveNavCue: false))
+    XCTAssertFalse(NavigationSpeechPolicy.canSpeakProactiveCue(
+      isNavMuted: false, isUserSpeaking: false, isLLMGenerating: false,
+      isTTSSpeaking: false, isTTSSweeping: false, ridePhase: .listeningFollowUp, hasActiveNavCue: false))
+    XCTAssertFalse(NavigationSpeechPolicy.canSpeakProactiveCue(
+      isNavMuted: false, isUserSpeaking: false, isLLMGenerating: false,
+      isTTSSpeaking: false, isTTSSweeping: false, ridePhase: .entReady, hasActiveNavCue: true))
+  }
 }

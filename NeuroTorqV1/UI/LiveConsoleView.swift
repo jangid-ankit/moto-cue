@@ -924,6 +924,22 @@ private struct ConsoleNavStripView: View {
               .foregroundStyle(palette.mutedText)
               .lineLimit(1)
           }
+
+          // One-tap Nav Audio Mute / Unmute
+          Button {
+            navigation.options.isMuted.toggle()
+          } label: {
+            Image(systemName: navigation.options.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+              .font(.system(size: 12, weight: .bold))
+              .foregroundStyle(navigation.options.isMuted ? palette.amber : palette.rpmBlueLit)
+              .frame(width: 28, height: 26)
+              .background(
+                (navigation.options.isMuted ? palette.amber : palette.rpmBlueLit).opacity(0.16),
+                in: RoundedRectangle(cornerRadius: 7)
+              )
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(navigation.options.isMuted ? "Unmute navigation audio" : "Mute navigation audio")
         }
         .padding(.horizontal, 12)
         .frame(minHeight: 36)

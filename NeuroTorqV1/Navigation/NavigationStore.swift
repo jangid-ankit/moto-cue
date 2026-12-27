@@ -1,6 +1,64 @@
 import CoreLocation
 import Foundation
 
+/// Holds at most one non-critical deferred navigation cue with a short TTL so stale
+/// announcements never blurt out long after a voice turn or Ride Voice stop.
+struct DeferredNavigationCueSlot: Equatable, Sendable {
+  static let defaultTTLSec: TimeInterval = 20.0
+
+  private(set) var cue: NavigationCue?
+  private(set) var expiresAt: Date?
+
+  mutating func enqueueIfEligible(
+    _ cue: NavigationCue,
+    now: Date = Date(),
+    ttlSec: TimeInterval = defaultTTLSec
+  ) {
+    guard !cue.isTimeCritical else { return }
+    self.cue = cue
+    self.expiresAt = now.addingTimeInterval(ttlSec)
+  }
+
+  mutating func clear() {
+    cue = nil
+    expiresAt = nil
+  }
+
+  mutating func pruneIfExpired(now: Date = Date()) {
+    guard let expiresAt, now >= expiresAt else { return }
+    clear()
+  }
+
+  mutating func dequeueIfValid(now: Date = Date()) -> NavigationCue? {
+    guard let cue, let expiresAt else { return nil }
+    clear()
+    return now < expiresAt ? cue : nil
+  }
+}
+
+/// Pure gating rule determining whether proactive navigation TTS may acquire the shared audio line.
+enum NavigationSpeechPolicy {
+  static func canSpeakProactiveCue(
+    isNavMuted: Bool,
+    isUserSpeaking: Bool,
+    isLLMGenerating: Bool,
+    isTTSSpeaking: Bool,
+    isTTSSweeping: Bool,
+    ridePhase: RideVoicePhase,
+    hasActiveNavCue: Bool
+  ) -> Bool {
+    guard !isNavMuted,
+          !isUserSpeaking,
+          !isLLMGenerating,
+          !isTTSSpeaking,
+          !isTTSSweeping,
+          !ridePhase.isInteractiveVoiceActive,
+          !hasActiveNavCue
+    else { return false }
+    return true
+  }
+}
+
 /// `@MainActor` navigation state holder mirroring `TelemetryStore` and `HondaBTUStore`.
 /// Coordinates `CLLocationManager`, `GoogleRoutesClient`, off-main `NavigationEngine`,
 /// ECU speed fusion from `TelemetryStore`, spoken-cue delivery, and 10 s ENT prompts.
@@ -12,6 +70,9 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       cfg.highQualityPolyline = options.highQualityPolyline
       engineConfig = cfg
       engine.updateConfig(cfg)
+      if options.isMuted && !oldValue.isMuted {
+        cancelPendingAndResetSpeakingCue(notifyHandler: true)
+      }
     }
   }
 
@@ -78,6 +139,8 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   var isSpeechAllowed: (() -> Bool)?
   /// Plays a concise spoken cue via Phonon TTS (`StreamingAudioPlayer`).
   var onSpeakCue: ((NavigationCue) async -> Void)?
+  /// Cancels any currently playing proactive nav cue (wired by `RideVoiceCoordinator`).
+  var onCancelActiveCue: (() -> Void)?
   /// Fires when navigation active state changes so STT can toggle dynamic nav keyterms.
   var onNavigationActiveChanged: ((Bool) -> Void)?
 
@@ -95,7 +158,8 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   private var lastLocation: CLLocation?
   private var lastUiUpdateAt: Date = .distantPast
   private var lastTrafficRefreshAt: Date?
-  private var deferredCue: NavigationCue?
+  private var deferredCueSlot = DeferredNavigationCueSlot()
+  private var activeCueDispatchID: UUID?
   private var isSpeakingCue = false
 
   private var simTimer: Timer?
@@ -224,7 +288,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     alternateRoutes = []
     activeRouteSummary = ""
     pendingAlternate = nil
-    deferredCue = nil
+    cancelPendingAndResetSpeakingCue(notifyHandler: true)
     snapshot = .inactive
     currentStepIndex = 0
     totalSteps = 0
@@ -708,6 +772,24 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
   }
 
+  func clearDeferredCue() {
+    deferredCueSlot.clear()
+  }
+
+  func clearActiveCueDispatch() {
+    activeCueDispatchID = nil
+    isSpeakingCue = false
+  }
+
+  func cancelPendingAndResetSpeakingCue(notifyHandler: Bool) {
+    deferredCueSlot.clear()
+    activeCueDispatchID = nil
+    isSpeakingCue = false
+    if notifyHandler {
+      onCancelActiveCue?()
+    }
+  }
+
   private func emitOrEnqueueCue(_ cue: NavigationCue) {
     recordCueOnly(cue)
     guard !options.isMuted || cue.kind == .commandAck else { return }
@@ -715,16 +797,20 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
 
     let allowed = isSpeechAllowed?() ?? true
     guard allowed && !isSpeakingCue else {
-      if !cue.isTimeCritical {
-        deferredCue = cue
-      }
+      deferredCueSlot.enqueueIfEligible(cue)
       return
     }
 
+    let dispatchID = UUID()
+    activeCueDispatchID = dispatchID
     isSpeakingCue = true
     Task { @MainActor [weak self] in
       await onSpeakCue(cue)
-      self?.isSpeakingCue = false
+      guard let self else { return }
+      if self.activeCueDispatchID == dispatchID {
+        self.activeCueDispatchID = nil
+        self.isSpeakingCue = false
+      }
     }
   }
 
@@ -756,9 +842,12 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       pendingAlternate = engine.pendingAlternate
     }
 
-    // Flush one non-critical deferred cue once voice session goes idle.
-    if let queued = deferredCue, !isSpeakingCue, (isSpeechAllowed?() ?? true) {
-      deferredCue = nil
+    // Expire stale deferred cues and flush one non-critical cue once the TTS line is free.
+    deferredCueSlot.pruneIfExpired(now: now)
+    if !isSpeakingCue,
+       (isSpeechAllowed?() ?? true),
+       let queued = deferredCueSlot.dequeueIfValid(now: now)
+    {
       emitOrEnqueueCue(queued)
     }
 
