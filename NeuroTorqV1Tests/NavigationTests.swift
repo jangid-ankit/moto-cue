@@ -379,5 +379,143 @@ final class NavigationTests: XCTestCase {
     XCTAssertNotNil(ctx)
     XCTAssertTrue(ctx!.contains("NAVIGATION_JSON:"))
     XCTAssertTrue(ctx!.contains("\"remKm\":28.4"))
+    // Pure nav query must NOT attach verbose LIVE BIKE STATUS when OBD2 isn't asked about
+    let connectedBike = LiveContextSnapshot(
+      connected: true, riding: false, fuelModel: .ols, latest: nil,
+      remainingFuelL: 12.0, tankCapacityL: 15.0, estRangeKm: 280,
+      rideDistanceKm: 0, rideFuelUsedL: 0, rideDurationSec: 0,
+      rideAvgKmpl: nil, rideAvgRpm: nil, milOn: false, dtcCount: 0, milDistanceKm: 0, sweepHz: 5.0
+    )
+    let pureNavCtx = BikePromptFormatter.buildEphemeralTurnContext(
+      query: "Okay, am I supposed to stay on this flyover?",
+      snap: connectedBike,
+      ringBuffer: TelemetryRingBuffer(),
+      recentRides: [],
+      navSnapshot: navSnap
+    )
+    XCTAssertNotNil(pureNavCtx)
+    XCTAssertTrue(pureNavCtx!.contains("NAVIGATION_JSON:"))
+    XCTAssertFalse(pureNavCtx!.contains("LIVE BIKE STATUS:"))
+  }
+
+  @MainActor
+  func testLogDrivenPatchesETARepairTimeFastPathAndDestField() {
+    let navSnap = NavigationSnapshot(
+      active: true,
+      dest: "Marine Drive",
+      etaMin: 46,
+      remKm: 16.6,
+      nextStep: "Join Senapati Bapat Marg",
+      nextDistM: 250,
+      jamAheadKm: 0,
+      onFlyover: true,
+      altSaveMin: 0
+    )
+    XCTAssertTrue(navSnap.toCompactJSON().contains("\"dest\":\"Marine Drive\""))
+
+    // STT "E. T. A" and "etf" repair + filler tolerance
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "What is my E. T. A?", navSnapshot: navSnap)?.answer.intent,
+      "nav_eta"
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "Okay what is my etf when will i reach the destination", navSnapshot: navSnap)?.answer.intent,
+      "nav_eta"
+    )
+
+    // Current time Fast-Path
+    let timeAns = DeterministicIntentRouter.tryUtilityAnswer(query: "Okay, what is the time right now?")
+    XCTAssertEqual(timeAns?.intent, "current_time")
+    XCTAssertTrue(timeAns?.text.hasPrefix("It's ") == true)
+
+    // Dynamic nav keyterms remain separate from default 16 bike keyterms
+    XCTAssertFalse(STTSession.bikeKeytermsPreset.contains("ETA"))
+    XCTAssertTrue(STTSession.navigationKeyterms.contains("ETA"))
+    XCTAssertTrue(STTSession.navigationKeyterms.contains("flyover"))
+  }
+
+  // MARK: - Phase 2: Google Places Search Along Route & Classification
+
+  func testPlacesSearchAlongRouteParsingDetourClassificationAndPOIIntents() async throws {
+    let p0 = CLLocationCoordinate2D(latitude: 19.0000, longitude: 72.8000)
+    let p1 = CLLocationCoordinate2D(latitude: 19.0100, longitude: 72.8000) // ~1.11 km north
+    let route = RouteResult(
+      distanceMeters: 1112,
+      duration: "300s",
+      staticDuration: "300s",
+      description: "Main",
+      routeLabels: ["DEFAULT_ROUTE"],
+      polyline: EncodedPolyline(encodedPolyline: PolylineDecoder.encode([p0, p1])),
+      polylineDetails: nil,
+      travelAdvisory: nil,
+      legs: nil
+    )
+    let indexed = try XCTUnwrap(IndexedRoute(route: route))
+    let fixtureURL = try XCTUnwrap(
+      Bundle(for: NavigationTests.self).url(forResource: "places_along_route", withExtension: "json")
+    )
+    let fixtureData = try Data(contentsOf: fixtureURL)
+
+    let client = GooglePlacesClient(
+      apiKeyLoader: { "test-key" },
+      bundleIdentifier: "com.ankit.neurotorq"
+    ) { request in
+      XCTAssertEqual(request.url, GooglePlacesClient.endpoint)
+      XCTAssertEqual(request.httpMethod, "POST")
+      XCTAssertEqual(request.value(forHTTPHeaderField: "X-Goog-Api-Key"), "test-key")
+      XCTAssertEqual(request.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"), "com.ankit.neurotorq")
+      let mask = request.value(forHTTPHeaderField: "X-Goog-FieldMask") ?? ""
+      XCTAssertEqual(mask, GooglePlacesClient.enterpriseFieldMask)
+      XCTAssertFalse(mask.contains(" "))
+      XCTAssertFalse(mask.contains("*"))
+      let resp = HTTPURLResponse(url: GooglePlacesClient.endpoint, statusCode: 200, httpVersion: nil, headerFields: nil)!
+      return (fixtureData, resp)
+    }
+
+    let pois = try await client.searchAlongRoute(
+      category: .fuel,
+      indexedRoute: indexed,
+      origin: RouteLatLng(p0),
+      baselineRemainingDistanceM: 1112,
+      baselineRemainingDurationSec: 300,
+      includeRatingAndOpenStatus: true
+    )
+    XCTAssertEqual(pois.count, 3)
+
+    // Rider at ~400 m north: HP (~111 m) is PASSED, BPCL (~667 m) is OPEN AHEAD, Shell (~890 m) is CLOSED AHEAD
+    let set = RoutePOIClassifier.classify(pois, category: .fuel, currentAlongM: 400)
+    XCTAssertEqual(set.aheadOpen.map(\.poi.name), ["BPCL Highway Fuel"])
+    XCTAssertEqual(set.aheadClosed.map(\.poi.name), ["Shell Express"])
+    XCTAssertEqual(set.passed.map(\.poi.name), ["HP Petrol Yelahanka"])
+    // Detour computed from two-leg routingSummaries: (650+700) - 1112 = 238 m
+    XCTAssertEqual(set.aheadOpen[0].poi.detourDistanceM ?? 0, 238, accuracy: 1.0)
+
+    let spoken = RoutePOIClassifier.formatSpokenAnswer(set)
+    XCTAssertTrue(spoken.contains("BPCL Highway Fuel"))
+    XCTAssertTrue(spoken.contains("open"))
+
+    // Brand filter for already-passed HP reports honestly
+    let hpSet = RoutePOIClassifier.classify(pois, category: .fuel, currentAlongM: 400, brandFilter: "hp")
+    let hpSpoken = RoutePOIClassifier.formatSpokenAnswer(hpSet, brandFilter: "hp")
+    XCTAssertTrue(hpSpoken.contains("No hp fuel station ahead"))
+    XCTAssertTrue(hpSpoken.contains("HP Petrol Yelahanka"))
+
+    // Prompt formatter includes all 3 groups cleanly
+    let promptBlock = try XCTUnwrap(RoutePOIClassifier.formatForPrompt(set))
+    XCTAssertTrue(promptBlock.contains("POIS_AHEAD"))
+    XCTAssertTrue(promptBlock.contains("POIS_CLOSED"))
+    XCTAssertTrue(promptBlock.contains("POIS_PASSED"))
+
+    // POI intent parser distinguishes lookup vs analytical queries
+    let lookup = try XCTUnwrap(DeterministicIntentRouter.parsePOISearchIntent("Okay can you tell me if there is any fuel station on my way"))
+    XCTAssertEqual(lookup.category, .fuel)
+    XCTAssertFalse(lookup.isAnalytical)
+
+    let brandLookup = try XCTUnwrap(DeterministicIntentRouter.parsePOISearchIntent("Nearest HP petrol pump"))
+    XCTAssertEqual(brandLookup.brandFilter, "hp")
+
+    let analytical = try XCTUnwrap(DeterministicIntentRouter.parsePOISearchIntent("Which cafe should I stop at on my route?"))
+    XCTAssertEqual(analytical.category, .cafe)
+    XCTAssertTrue(analytical.isAnalytical)
   }
 }

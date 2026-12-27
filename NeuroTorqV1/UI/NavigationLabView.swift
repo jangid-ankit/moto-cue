@@ -27,6 +27,7 @@ struct NavigationLabView: View {
         modifiersSection
         if navigation.isNavigating {
           simulationSection
+          placesAlongRouteSection
         }
         setupSection
         cueLogSection
@@ -313,6 +314,106 @@ struct NavigationLabView: View {
       }
 
       Toggle("Inject +80 m Off-Route Offset", isOn: $navigation.simInjectOffRoute)
+    }
+  }
+
+  // MARK: - Phase 2: Places Along Route
+
+  private var placesAlongRouteSection: some View {
+    Section("Along-Route Places (Search Along Route)") {
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 6) {
+          ForEach(POICategory.quickPresets) { category in
+            let selected = navigation.activePOICategory == category && navigation.classifiedPOIs != nil
+            Button(category.label) {
+              Task { _ = await navigation.fetchAndClassifyPOIs(category: category) }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(selected ? .blue : .secondary.opacity(0.35))
+            .foregroundStyle(selected ? Color.white : Color.primary)
+            .controlSize(.small)
+            .disabled(navigation.isSearchingPOIs)
+          }
+        }
+        .padding(.vertical, 2)
+      }
+
+      Toggle("Include Rating & Live Open Status", isOn: $navigation.includePOIRatingAndOpenStatus)
+        .font(.caption)
+
+      HStack {
+        if navigation.isSearchingPOIs {
+          ProgressView()
+            .controlSize(.small)
+          Text("Searching along route…")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        } else {
+          Text("Places calls: \(navigation.placesFetchCount) (10-min route cache)")
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+        Spacer()
+        if navigation.classifiedPOIs != nil {
+          Button("Refresh") {
+            Task { _ = await navigation.fetchAndClassifyPOIs(category: navigation.activePOICategory, forceRefresh: true) }
+          }
+          .font(.caption2)
+          .disabled(navigation.isSearchingPOIs)
+        }
+      }
+
+      if let poiErr = navigation.poiError {
+        Text(poiErr)
+          .font(.caption)
+          .foregroundStyle(.red)
+      }
+
+      if let set = navigation.classifiedPOIs {
+        if set.isEmpty {
+          Text("No \(set.category.spokenSingular) found along this route.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        } else {
+          ForEach(set.aheadOpen.prefix(5)) { item in
+            poiRow(item)
+          }
+          ForEach(set.aheadClosed.prefix(3)) { item in
+            poiRow(item)
+          }
+          ForEach(set.passed.prefix(3)) { item in
+            poiRow(item)
+          }
+        }
+      }
+    }
+  }
+
+  private func poiRow(_ item: ClassifiedRoutePOI) -> some View {
+    HStack(spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(item.poi.name)
+          .font(.caption.weight(.semibold))
+          .lineLimit(1)
+        let distText = item.status == .passed
+          ? String(format: "Passed %.1f km ago", item.distancePassedKm)
+          : String(format: "%.1f km ahead · %.1f km detour", item.distanceAheadKm, item.detourKm)
+        let ratingText = item.poi.rating.map { String(format: " · %.1f★", $0) } ?? ""
+        Text(distText + ratingText)
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+      }
+      Spacer()
+      switch item.status {
+      case .openAhead:
+        statusBadge("OPEN", color: .green)
+      case .unknownAhead:
+        statusBadge("AHEAD", color: .blue)
+      case .closedAhead:
+        statusBadge("CLOSED", color: .red)
+      case .passed:
+        statusBadge("PASSED", color: .secondary)
+      }
     }
   }
 

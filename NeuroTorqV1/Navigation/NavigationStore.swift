@@ -66,17 +66,29 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   @Published private(set) var lastFetchAt: Date?
   @Published private(set) var lastFetchReason: String = "—"
 
+  // Phase 2: Places Along Route
+  @Published var includePOIRatingAndOpenStatus = true
+  @Published private(set) var activePOICategory: POICategory = .fuel
+  @Published private(set) var isSearchingPOIs = false
+  @Published private(set) var poiError: String?
+  @Published private(set) var placesFetchCount = 0
+  @Published private(set) var classifiedPOIs: ClassifiedPOISet?
+
   /// Returns `false` while user speech, LLM generation, or TTS output is active.
   var isSpeechAllowed: (() -> Bool)?
   /// Plays a concise spoken cue via Phonon TTS (`StreamingAudioPlayer`).
   var onSpeakCue: ((NavigationCue) async -> Void)?
+  /// Fires when navigation active state changes so STT can toggle dynamic nav keyterms.
+  var onNavigationActiveChanged: ((Bool) -> Void)?
 
   private let telemetry: TelemetryStore
   private let routesClient: GoogleRoutesClient
+  private let placesClient: GooglePlacesClient
   private let locationManager = CLLocationManager()
 
   private var engineConfig = NavigationEngineConfig.default
   private var engine = NavigationEngine()
+  private var poiCache: [String: (fetchedAt: Date, pois: [RoutePOI])] = [:]
   private var simDriver: SimulatedGPSDriver?
   private var currentOrigin: RouteWaypoint?
   private var currentDestination: RouteWaypoint?
@@ -92,14 +104,17 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   private static let maxCueLogCount = 50
   private static let uiThrottleSec: TimeInterval = 0.25
   private static let trafficRefreshIntervalSec: TimeInterval = 12 * 60
+  private static let poiCacheTTLSec: TimeInterval = 10 * 60
   private static let simTickIntervalSec: TimeInterval = 0.2
 
   init(
     telemetry: TelemetryStore,
-    routesClient: GoogleRoutesClient = GoogleRoutesClient()
+    routesClient: GoogleRoutesClient = GoogleRoutesClient(),
+    placesClient: GooglePlacesClient = GooglePlacesClient()
   ) {
     self.telemetry = telemetry
     self.routesClient = routesClient
+    self.placesClient = placesClient
     super.init()
     self.locationManager.delegate = self
     self.locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
@@ -203,6 +218,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     watchdogTimer = nil
     locationManager.stopUpdatingLocation()
     engine.clear()
+    let wasNavigating = isNavigating
     isNavigating = false
     activeRoute = nil
     alternateRoutes = []
@@ -229,6 +245,12 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     jamAheadKm = 0
     upcomingCurveDeg = nil
     progressFraction = 0
+    poiCache.removeAll()
+    classifiedPOIs = nil
+    poiError = nil
+    if wasNavigating {
+      onNavigationActiveChanged?(false)
+    }
   }
 
   func triggerReroute(reason: String, forceIgnoreCooldown: Bool = false, alreadyDispatched: Bool = false) {
@@ -270,6 +292,79 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
         isTimeCritical: false
       ))
     }
+  }
+
+  // MARK: - Phase 2: Search Along Route (Cached)
+
+  /// Searches Places API (New) along the active route polyline once per `(route, category)`
+  /// with a 10-minute TTL, then classifies open-ahead / closed-ahead / passed locally.
+  func fetchAndClassifyPOIs(
+    category: POICategory,
+    brandFilter: String? = nil,
+    forceRefresh: Bool = false
+  ) async -> ClassifiedPOISet? {
+    guard let indexed = engine.indexedRoute else {
+      poiError = "Start a route before searching along route."
+      return nil
+    }
+    activePOICategory = category
+    poiError = nil
+
+    let cacheKey = category.id
+    let now = Date()
+    if !forceRefresh,
+       let cached = poiCache[cacheKey],
+       now.timeIntervalSince(cached.fetchedAt) <= Self.poiCacheTTLSec
+    {
+      let classified = RoutePOIClassifier.classify(
+        cached.pois,
+        category: category,
+        currentAlongM: engine.currentAlongRouteM,
+        brandFilter: brandFilter
+      )
+      classifiedPOIs = classified
+      return classified
+    }
+
+    guard !isSearchingPOIs else { return classifiedPOIs }
+    isSearchingPOIs = true
+    defer { isSearchingPOIs = false }
+
+    let currentInterp = indexed.interpolate(atAlongM: engine.currentAlongRouteM)
+    let originCoord = lastLocation.flatMap { isSimulating ? nil : RouteLatLng($0.coordinate) }
+      ?? RouteLatLng(currentInterp.coordinate)
+    let baselineRemDist = max(0, indexed.totalDistanceM - engine.currentAlongRouteM)
+    let baselineRemDur = max(0, indexed.remainingDurationSec(atAlongM: engine.currentAlongRouteM))
+
+    do {
+      let pois = try await placesClient.searchAlongRoute(
+        category: category,
+        indexedRoute: indexed,
+        origin: originCoord,
+        baselineRemainingDistanceM: baselineRemDist,
+        baselineRemainingDurationSec: baselineRemDur,
+        includeRatingAndOpenStatus: includePOIRatingAndOpenStatus
+      )
+      placesFetchCount += 1
+      poiCache[cacheKey] = (fetchedAt: now, pois: pois)
+      let classified = RoutePOIClassifier.classify(
+        pois,
+        category: category,
+        currentAlongM: engine.currentAlongRouteM,
+        brandFilter: brandFilter
+      )
+      classifiedPOIs = classified
+      return classified
+    } catch {
+      poiError = error.localizedDescription
+      return nil
+    }
+  }
+
+  /// Re-classifies cached POIs as the rider moves along the route (zero API calls).
+  func currentPOIPromptBlock() -> String? {
+    guard let activeSet = classifiedPOIs else { return nil }
+    return RoutePOIClassifier.formatForPrompt(activeSet)
   }
 
   // MARK: - Voice Command & ENT Confirmation Hooks
@@ -475,8 +570,10 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     alternates: [RouteResult],
     resetCooldown: Bool
   ) {
+    let wasNavigating = isNavigating
     guard let indexed = engine.loadRoute(
       route,
+      destinationLabel: destinationLabel,
       highQualityPolyline: options.highQualityPolyline,
       resetRerouteCooldown: resetCooldown
     ) else {
@@ -488,6 +585,9 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     alternateRoutes = alternates
     activeRouteSummary = route.summaryLabel
     lastTrafficRefreshAt = Date()
+    poiCache.removeAll()
+    classifiedPOIs = nil
+    poiError = nil
     totalSteps = indexed.steps.count
     currentStepIndex = 0
     currentStepInstruction = indexed.steps.first?.instruction ?? route.summaryLabel
@@ -498,6 +598,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     distanceToNextStepM = indexed.steps.first?.distanceMeters ?? indexed.totalDistanceM
     snapshot = NavigationSnapshot(
       active: true,
+      dest: String(destinationLabel.prefix(36)),
       etaMin: max(0, Int((indexed.totalDurationSec / 60.0).rounded())),
       remKm: ((indexed.totalDistanceM / 1000.0) * 10.0).rounded() / 10.0,
       nextStep: String(currentStepInstruction.prefix(48)),
@@ -506,6 +607,10 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       onFlyover: false,
       altSaveMin: 0
     )
+
+    if !wasNavigating {
+      onNavigationActiveChanged?(true)
+    }
 
     if isSimulating {
       simDriver = SimulatedGPSDriver(route: indexed, speedKmh: simSpeedKmh)
@@ -575,6 +680,14 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     upcomingCurveDeg = u.upcomingCurveDeg
     progressFraction = u.progressFraction
     pendingAlternate = engine.pendingAlternate
+
+    if let cached = poiCache[activePOICategory.id] {
+      classifiedPOIs = RoutePOIClassifier.classify(
+        cached.pois,
+        category: activePOICategory,
+        currentAlongM: engine.currentAlongRouteM
+      )
+    }
   }
 
   private func handleEngineActions(_ actions: [NavigationAction]) {

@@ -61,6 +61,9 @@
 		AA0000000000000000000039 /* NavigationLabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000039 /* NavigationLabView.swift */; };
 		AA000000000000000000003A /* NavigationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000003A /* NavigationTests.swift */; };
 		AA000000000000000000003B /* compute_routes_two_wheeler.json in Resources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000003B /* compute_routes_two_wheeler.json */; };
+		AA000000000000000000003C /* RoutePOIModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000003E /* RoutePOIModels.swift */; };
+		AA000000000000000000003D /* GooglePlacesClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000003F /* GooglePlacesClient.swift */; };
+		AA000000000000000000003E /* places_along_route.json in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000040 /* places_along_route.json */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -145,6 +148,9 @@
 		BB000000000000000000003B /* compute_routes_two_wheeler.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = compute_routes_two_wheeler.json; sourceTree = "<group>"; };
 		BB000000000000000000003C /* Secrets.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Secrets.xcconfig; sourceTree = "<group>"; };
 		BB000000000000000000003D /* Local.xcconfig.example */ = {isa = PBXFileReference; lastKnownFileType = text; path = Local.xcconfig.example; sourceTree = "<group>"; };
+		BB000000000000000000003E /* RoutePOIModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutePOIModels.swift; sourceTree = "<group>"; };
+		BB000000000000000000003F /* GooglePlacesClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GooglePlacesClient.swift; sourceTree = "<group>"; };
+		BB0000000000000000000040 /* places_along_route.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = places_along_route.json; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -298,6 +304,8 @@
 				BB0000000000000000000033 /* NavigationModels.swift */,
 				BB0000000000000000000034 /* PolylineDecoder.swift */,
 				BB0000000000000000000035 /* GoogleRoutesClient.swift */,
+				BB000000000000000000003E /* RoutePOIModels.swift */,
+				BB000000000000000000003F /* GooglePlacesClient.swift */,
 				BB0000000000000000000036 /* RouteGeometry.swift */,
 				BB0000000000000000000037 /* NavigationEngine.swift */,
 				BB0000000000000000000038 /* NavigationStore.swift */,
@@ -309,6 +317,7 @@
 			isa = PBXGroup;
 			children = (
 				BB000000000000000000003B /* compute_routes_two_wheeler.json */,
+				BB0000000000000000000040 /* places_along_route.json */,
 			);
 			path = Fixtures;
 			sourceTree = "<group>";
@@ -451,6 +460,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA000000000000000000003B /* compute_routes_two_wheeler.json in Resources */,
+				AA000000000000000000003E /* places_along_route.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -500,6 +510,8 @@
 				AA0000000000000000000033 /* NavigationModels.swift in Sources */,
 				AA0000000000000000000034 /* PolylineDecoder.swift in Sources */,
 				AA0000000000000000000035 /* GoogleRoutesClient.swift in Sources */,
+				AA000000000000000000003C /* RoutePOIModels.swift in Sources */,
+				AA000000000000000000003D /* GooglePlacesClient.swift in Sources */,
 				AA0000000000000000000036 /* RouteGeometry.swift in Sources */,
 				AA0000000000000000000037 /* NavigationEngine.swift in Sources */,
 				AA0000000000000000000038 /* NavigationStore.swift in Sources */,

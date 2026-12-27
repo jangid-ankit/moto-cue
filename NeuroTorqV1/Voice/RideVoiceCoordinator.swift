@@ -607,6 +607,18 @@ final class RideVoiceCoordinator: ObservableObject {
     navigation?.onSpeakCue = { [weak self] cue in
       await self?.speakProactiveNavigationCue(cue)
     }
+    navigation?.onNavigationActiveChanged = { [weak self] active in
+      self?.syncDynamicKeyterms(navigationActive: active)
+    }
+  }
+
+  private func syncDynamicKeyterms(navigationActive: Bool) {
+    let base = stt.parsedKeyterms
+    if navigationActive {
+      stt.applyDynamicKeyterms(base + STTSession.navigationKeyterms)
+    } else {
+      stt.applyDynamicKeyterms(base)
+    }
   }
 
   /// Plays proactive turn-by-turn cues directly through Phonon TTS (bypassing STT & LLM).
@@ -777,6 +789,9 @@ final class RideVoiceCoordinator: ObservableObject {
 
   private func loadSTTIfNeeded(_ needed: Bool) async {
     if needed { await stt.loadSelectedModel() }
+    if navigation?.isNavigating == true {
+      syncDynamicKeyterms(navigationActive: true)
+    }
   }
 
   private func loadLLMIfNeeded(_ needed: Bool, layers: Int32) async {

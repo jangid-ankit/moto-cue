@@ -303,16 +303,42 @@ final class LLMSession: ObservableObject {
       return
     }
 
-    let navIntent = navigation.flatMap { nav in
+    let utilityAnswer = DeterministicIntentRouter.tryUtilityAnswer(query: trimmed)
+    let navIntent = utilityAnswer == nil ? navigation.flatMap { nav in
       DeterministicIntentRouter.tryNavigationIntent(
         query: trimmed,
         navSnapshot: nav.snapshot,
         etaDate: nav.etaDate,
         lastSpokenCue: nav.lastSpokenCue?.text)
-    }
+    } : nil
     let snap = telemetry?.liveSnapshot
     let rides = telemetry?.rides ?? []
-    let deterministic = navIntent?.answer ?? snap.flatMap {
+    var poiDeterministic: DeterministicAnswer?
+    var dynamicPOIContext: String?
+
+    if utilityAnswer == nil && navIntent == nil,
+       let navigation, navigation.isNavigating,
+       let poiIntent = DeterministicIntentRouter.parsePOISearchIntent(trimmed)
+    {
+      let poiSet = await navigation.fetchAndClassifyPOIs(
+        category: poiIntent.category,
+        brandFilter: poiIntent.brandFilter
+      )
+      if let poiSet {
+        if poiIntent.isAnalytical {
+          dynamicPOIContext = RoutePOIClassifier.formatForPrompt(poiSet)
+        } else {
+          poiDeterministic = DeterministicAnswer(
+            intent: "poi_\(poiIntent.category.label.lowercased())",
+            text: RoutePOIClassifier.formatSpokenAnswer(poiSet, brandFilter: poiIntent.brandFilter)
+          )
+        }
+      } else if let err = navigation.poiError, !poiIntent.isAnalytical {
+        poiDeterministic = DeterministicAnswer(intent: "poi_error", text: err)
+      }
+    }
+
+    let deterministic = utilityAnswer ?? navIntent?.answer ?? poiDeterministic ?? snap.flatMap {
       DeterministicIntentRouter.tryDeterministicAnswer(
         query: trimmed,
         snap: $0,
@@ -430,14 +456,15 @@ final class LLMSession: ObservableObject {
       return
     }
 
-    // Standard LFM3 / FM path with ephemeral bike telemetry + compact nav JSON context
+    // Standard LFM3 / FM path with ephemeral bike telemetry + compact nav JSON + optional POI context
     let turnContext = telemetry.flatMap { store in
       BikePromptFormatter.buildEphemeralTurnContext(
         query: trimmed,
         snap: store.liveSnapshot,
         ringBuffer: store.ringBuffer,
         recentRides: store.rides,
-        navSnapshot: navigation?.snapshot)
+        navSnapshot: navigation?.snapshot,
+        poiContext: dynamicPOIContext ?? navigation?.currentPOIPromptBlock())
     }
 
     let chunkerBox = PhraseChunkerBox()

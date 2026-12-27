@@ -90,6 +90,13 @@ final class STTSession: ObservableObject {
   static let bikeKeytermsPreset =
     "RPM, oil temperature, coolant, fuel economy, range, last ride, toll, BP, HP, BPCL, Highway Dhaba, Nandi Hills, Sadahalli, mechanic, Starbucks, Rani Cross"
 
+  /// Appended dynamically via `setKeyterms` ONLY while navigation is active.
+  static let navigationKeyterms: [String] = [
+    "ETA", "flyover", "reroute", "traffic", "destination",
+    "mute nav", "avoid tolls", "avoid highways",
+    "petrol", "fuel station", "hospital", "cafe",
+  ]
+
   @Published private(set) var loadedSingleThreadORT: Bool = false
   @Published private(set) var loadedKeytermCount: Int = 0
   let gatePreRollMs: Int = 400
@@ -222,9 +229,16 @@ final class STTSession: ObservableObject {
 
   func applyDynamicKeyterms(_ terms: [String]) {
     guard let transcriber, let loadedModel, loadedModel.isStreaming else { return }
+    var seen = Set<String>()
     let clean = terms
       .map { $0.replacingOccurrences(of: ",", with: " ").trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
+      .filter { term in
+        guard !term.isEmpty else { return false }
+        let key = term.lowercased()
+        guard !seen.contains(key) else { return false }
+        seen.insert(key)
+        return true
+      }
     do {
       try transcriber.setKeyterms(clean)
       loadedKeytermCount = clean.count

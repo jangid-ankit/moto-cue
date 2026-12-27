@@ -366,10 +366,11 @@ struct NavigationInstruction: Codable, Equatable, Sendable {
 
 // MARK: - Runtime Navigation State & Compact LLM Snapshot
 
-/// Compact (~40–60 token JSON) navigation snapshot injected ephemerally into
+/// Compact (~45–70 token JSON) navigation snapshot injected ephemerally into
 /// LFM3-1.7B `turnContext` so the cached system prompt prefix stays intact.
 struct NavigationSnapshot: Codable, Equatable, Sendable {
   let active: Bool
+  let dest: String
   let etaMin: Int
   let remKm: Double
   let nextStep: String
@@ -378,8 +379,31 @@ struct NavigationSnapshot: Codable, Equatable, Sendable {
   let onFlyover: Bool
   let altSaveMin: Int
 
+  init(
+    active: Bool,
+    dest: String = "",
+    etaMin: Int,
+    remKm: Double,
+    nextStep: String,
+    nextDistM: Int,
+    jamAheadKm: Double,
+    onFlyover: Bool,
+    altSaveMin: Int
+  ) {
+    self.active = active
+    self.dest = dest
+    self.etaMin = etaMin
+    self.remKm = remKm
+    self.nextStep = nextStep
+    self.nextDistM = nextDistM
+    self.jamAheadKm = jamAheadKm
+    self.onFlyover = onFlyover
+    self.altSaveMin = altSaveMin
+  }
+
   static let inactive = NavigationSnapshot(
     active: false,
+    dest: "",
     etaMin: 0,
     remKm: 0,
     nextStep: "",

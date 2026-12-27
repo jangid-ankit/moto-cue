@@ -44,10 +44,12 @@ struct NavigationLocationInput: Sendable {
 /// callouts, flyover/jam/curve alerts, and 10 s alternate-route ENT prompts.
 struct NavigationEngine: Sendable {
   private(set) var indexedRoute: IndexedRoute?
+  private(set) var destinationLabel: String = ""
   private(set) var config: NavigationEngineConfig
   private(set) var pendingAlternate: PendingAlternateRoutePrompt?
   private(set) var lastRerouteRequestAt: Date?
   private(set) var consecutiveAutoReroutes: Int = 0
+  var currentAlongRouteM: Double { lastAlongM }
 
   private var lastMatchedIndex: Int = 0
   private var lastAlongM: Double = 0
@@ -75,12 +77,14 @@ struct NavigationEngine: Sendable {
 
   mutating func loadRoute(
     _ route: RouteResult,
+    destinationLabel: String = "",
     highQualityPolyline: Bool? = nil,
     resetRerouteCooldown: Bool = false,
     now: Date = Date()
   ) -> IndexedRoute? {
     guard let indexed = IndexedRoute(route: route) else { return nil }
     indexedRoute = indexed
+    self.destinationLabel = destinationLabel
     if let highQualityPolyline {
       config.highQualityPolyline = highQualityPolyline
     }
@@ -106,6 +110,7 @@ struct NavigationEngine: Sendable {
 
   mutating func clear() {
     indexedRoute = nil
+    destinationLabel = ""
     pendingAlternate = nil
     lastMatchedIndex = 0
     lastAlongM = 0
@@ -162,7 +167,7 @@ struct NavigationEngine: Sendable {
     clearExpiredAlternate(now: now)
     guard let prompt = pendingAlternate else { return nil }
     pendingAlternate = nil
-    _ = loadRoute(prompt.route, now: now)
+    _ = loadRoute(prompt.route, destinationLabel: destinationLabel, now: now)
     return prompt.route
   }
 
@@ -543,8 +548,10 @@ struct NavigationEngine: Sendable {
     let altSaveMin = pendingAlternate.flatMap { now <= $0.expiresAt ? $0.saveMinutes : nil } ?? 0
 
     let shortNextStep = String(nextStep.instruction.prefix(48))
+    let shortDest = String(destinationLabel.prefix(36))
     let snapshot = NavigationSnapshot(
       active: true,
+      dest: shortDest,
       etaMin: max(0, Int((remDurSec / 60.0).rounded())),
       remKm: remKmRounded,
       nextStep: shortNextStep,

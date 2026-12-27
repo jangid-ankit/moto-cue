@@ -268,6 +268,7 @@ enum BikePromptFormatter {
     ringBuffer: TelemetryRingBuffer,
     recentRides: [RideSummary],
     navSnapshot: NavigationSnapshot? = nil,
+    poiContext: String? = nil,
     nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
   ) -> String? {
     let windowSec = DeterministicIntentRouter.parseRequestedWindowSeconds(query)
@@ -279,16 +280,21 @@ enum BikePromptFormatter {
 
     guard (hasLiveOrRides && (isBikeQuery || windowSec != nil || pastLimit != nil))
       || (hasNav && (isNavQuery || isBikeQuery))
+      || (poiContext?.isEmpty == false && isNavQuery)
     else {
       return nil
     }
 
     var blocks: [String] = []
-    if hasLiveOrRides && (isBikeQuery || snap.connected || hasNav) {
+    let wantsBikeBlock = isBikeQuery || windowSec != nil || (!hasNav && snap.connected)
+    if hasLiveOrRides && wantsBikeBlock {
       blocks.append(formatLiveSnapshotForPrompt(snap))
     }
     if let navSnapshot, navSnapshot.active {
       blocks.append(formatNavigationSnapshotForPrompt(navSnapshot))
+    }
+    if let poiContext, !poiContext.isEmpty, (isNavQuery || isBikeQuery) {
+      blocks.append(poiContext)
     }
     if let windowSec {
       let stats = ringBuffer.computeWindowStats(windowSeconds: windowSec, nowMs: nowMs)

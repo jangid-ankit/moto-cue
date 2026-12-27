@@ -28,7 +28,7 @@ enum DeterministicIntentRouter {
   )
 
   private static let navigationQueryRegex = try! NSRegularExpression(
-    pattern: "\\b(eta|route|reroute|recalculate|navigation|nav|turn|next turn|distance left|time left|how far|how long|arrive|arrival|destination|traffic|jam|flyover|toll|tolls|highway|highways|detour|alternate|make it)\\b"
+    pattern: "\\b(eta|etf|route|reroute|recalculate|navigation|nav|turn|next turn|distance left|time left|how far|how long|arrive|arrival|reach|destination|traffic|jam|flyover|toll|tolls|highway|highways|detour|alternate|make it|petrol|diesel|fuel station|gas station|pump|mechanic|service center|puncture|hospital|clinic|pharmacy|mall|shopping|cafe|coffee|restaurant|food|dhaba|nearest|along (?:my |the )?route|on (?:my |the )?way)\\b"
   )
 
   private static let windowRegex = try! NSRegularExpression(
@@ -52,10 +52,12 @@ enum DeterministicIntentRouter {
     let collapsed = stripped
       .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    // Repair common STT misspellings of RPM (e.g. "R. P. N" / "r p m" / "rpms").
+    // Repair common STT misspellings of RPM and ETA (e.g. "R. P. N", "E. T. A", "etf").
     return collapsed
       .replacingOccurrences(of: "\\br\\s+p\\s+[mn]\\b", with: "rpm", options: .regularExpression)
       .replacingOccurrences(of: "\\brpms\\b", with: "rpm", options: .regularExpression)
+      .replacingOccurrences(of: "\\be\\s+t\\s+[af]\\b", with: "eta", options: .regularExpression)
+      .replacingOccurrences(of: "\\betf\\b", with: "eta", options: .regularExpression)
   }
 
   static func isBikeTelemetryQuery(_ query: String) -> Bool {
@@ -68,6 +70,21 @@ enum DeterministicIntentRouter {
     let q = normalizeQuery(query)
     guard !q.isEmpty else { return false }
     return matches(navigationQueryRegex, in: q)
+  }
+
+  /// Zero-LLM utility fast-path for queries that need neither OBD2 nor navigation (e.g. current time).
+  static func tryUtilityAnswer(query: String, now: Date = Date()) -> DeterministicAnswer? {
+    let q = normalizeQuery(query)
+    guard !q.isEmpty, q.count <= 80 else { return nil }
+    let words = q.split(separator: " ").count
+    guard words <= 10 else { return nil }
+    if matches("\\b(what time is it|what is the time|whats the time|current time|time right now|tell me the time)\\b", in: q) {
+      let fmt = DateFormatter()
+      fmt.timeStyle = .short
+      fmt.dateStyle = .none
+      return DeterministicAnswer(intent: "current_time", text: "It's \(fmt.string(from: now)).")
+    }
+    return nil
   }
 
   /// Zero-LLM navigation fast-path (<1 ms). Works even when OBD2 is offline so desk
@@ -149,7 +166,7 @@ enum DeterministicIntentRouter {
       )
     }
 
-    if words <= 10, matches("\\b(eta|time left|arrival time|when will i arrive|how long left|how long)\\b", in: q) {
+    if words <= 14, matches("\\b(eta|time left|arrival time|when will i arrive|when do i arrive|when will i reach|when do i reach|reach (?:my |the )?destination|how long left|how long)\\b", in: q) {
       let arrivalPart: String
       if let etaDate {
         let fmt = DateFormatter()
@@ -169,7 +186,7 @@ enum DeterministicIntentRouter {
       )
     }
 
-    if words <= 10, matches("\\b(next turn|next step|where next|upcoming turn)\\b", in: q) {
+    if words <= 14, matches("\\b(next turn|next step|where next|upcoming turn)\\b", in: q) {
       let flyHint = navSnapshot.onFlyover ? " You are on the flyover." : ""
       let distText: String
       if navSnapshot.nextDistM >= 1000 {
@@ -187,7 +204,7 @@ enum DeterministicIntentRouter {
       )
     }
 
-    if words <= 10, matches("\\b(distance left|how far|km left|kilometers left|remaining distance)\\b", in: q) {
+    if words <= 14, matches("\\b(distance left|how far|km left|kilometers left|remaining distance)\\b", in: q) {
       return NavigationIntentResult(
         answer: DeterministicAnswer(
           intent: "nav_distance_left",
@@ -473,6 +490,59 @@ enum DeterministicIntentRouter {
     }
 
     return nil
+  }
+
+  /// Extracts a Phase 2 Search Along Route POI intent (e.g. fuel station, HP petrol,
+  /// mechanic, hospital, cafe, restaurant/dhaba, shopping mall).
+  static func parsePOISearchIntent(_ query: String) -> POISearchIntent? {
+    let q = normalizeQuery(query)
+    guard !q.isEmpty, q.count <= 120 else { return nil }
+
+    let isAnalytical = matches(
+      "\\b(which|best|recommend|compare|should|shall|make it|enough fuel|can i reach|cheaper|better|worth)\\b",
+      in: q
+    )
+
+    let category: POICategory
+    if matches("\\b(petrol|diesel|fuel station|gas station|pump|bpcl|hpcl|indian oil|iocl|shell)\\b", in: q)
+      || matches("\\b(hp|bp)\\s+(petrol|fuel|pump|station)\\b", in: q)
+    {
+      category = .fuel
+    } else if matches("\\b(mechanic|puncture|repair shop|service center|garage)\\b", in: q) {
+      category = .mechanic
+    } else if matches("\\b(hospital|clinic|medical|pharmacy|emergency)\\b", in: q) {
+      category = .hospital
+    } else if matches("\\b(cafe|coffee|starbucks|tea shop)\\b", in: q) {
+      category = .cafe
+    } else if matches("\\b(restaurant|restaurants|dhaba|food|darshini|lunch|dinner|breakfast)\\b", in: q) {
+      category = .food
+    } else if matches("\\b(mall|malls|shopping mall|shopping malls|shopping center)\\b", in: q) {
+      category = .mall
+    } else {
+      return nil
+    }
+
+    let brandFilter: String?
+    if matches("\\b(hpcl|hp)\\b", in: q) {
+      brandFilter = "hp"
+    } else if matches("\\b(bpcl|bp)\\b", in: q) {
+      brandFilter = "bp"
+    } else if matches("\\bshell\\b", in: q) {
+      brandFilter = "shell"
+    } else if matches("\\b(indian oil|indianoil|iocl)\\b", in: q) {
+      brandFilter = "indian oil"
+    } else if matches("\\bstarbucks\\b", in: q) {
+      brandFilter = "starbucks"
+    } else {
+      brandFilter = nil
+    }
+
+    return POISearchIntent(
+      category: category,
+      queryText: category.textQuery,
+      brandFilter: brandFilter,
+      isAnalytical: isAnalytical
+    )
   }
 
   private static func parseCountToken(_ token: String) -> Int? {

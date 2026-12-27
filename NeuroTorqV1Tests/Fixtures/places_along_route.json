@@ -1,0 +1,51 @@
+{
+  "places": [
+    {
+      "id": "place_hp_passed",
+      "displayName": { "text": "HP Petrol Yelahanka", "languageCode": "en" },
+      "location": { "latitude": 19.0010, "longitude": 72.8000 },
+      "primaryType": "gas_station",
+      "businessStatus": "OPERATIONAL",
+      "currentOpeningHours": { "openNow": true },
+      "rating": 4.2
+    },
+    {
+      "id": "place_bpcl_open",
+      "displayName": { "text": "BPCL Highway Fuel", "languageCode": "en" },
+      "location": { "latitude": 19.0060, "longitude": 72.8005 },
+      "primaryType": "gas_station",
+      "businessStatus": "OPERATIONAL",
+      "currentOpeningHours": { "openNow": true },
+      "rating": 4.5
+    },
+    {
+      "id": "place_shell_closed",
+      "displayName": { "text": "Shell Express", "languageCode": "en" },
+      "location": { "latitude": 19.0080, "longitude": 72.8000 },
+      "primaryType": "gas_station",
+      "businessStatus": "OPERATIONAL",
+      "currentOpeningHours": { "openNow": false },
+      "rating": 4.1
+    }
+  ],
+  "routingSummaries": [
+    {
+      "legs": [
+        { "duration": "60s", "distanceMeters": 300 },
+        { "duration": "300s", "distanceMeters": 1000 }
+      ]
+    },
+    {
+      "legs": [
+        { "duration": "120s", "distanceMeters": 650 },
+        { "duration": "240s", "distanceMeters": 700 }
+      ]
+    },
+    {
+      "legs": [
+        { "duration": "200s", "distanceMeters": 900 },
+        { "duration": "100s", "distanceMeters": 300 }
+      ]
+    }
+  ]
+}
