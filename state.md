@@ -57,7 +57,7 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 │   ├── Resources/two_cities.wav
 │   ├── App/
 │   │   ├── AppDelegate.swift                # CoreBluetooth state restoration (HondaBTU + OBD2)
-│   │   └── NeuroTorqV1App.swift             # Owns AppContainer + optional auto-load on launch
+│   │   └── NeuroTorqV1App.swift             # Owns AppContainer (download/prepare helpers) + optional auto-load
 │   ├── BLE/
 │   │   ├── Honda/                           # HondaCrypto.swift, HondaENT.swift, HondaBTUManager.swift
 │   │   └── OBD2/                            # ELM327Session.swift, OBD2RideLogger.swift, OBD2Manager.swift
@@ -82,11 +82,13 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 │   │   ├── STTSession.swift                 # Moonshine 1T ORT + RMS gate + pre-roll + +6 dB RPM boost
 │   │   └── RideVoiceCoordinator.swift       # Audio Mode toggle + Auto-Switch toggle + Ride Voice + 8s post-TTS window
 │   └── UI/
-│       ├── ContentView.swift                # Current 4-tab layout (Ride | Bike & OBD2 | Lab | STT Bench)
-│       ├── LiveBikeBarView.swift
-│       ├── RidePipelineView.swift
-│       ├── BluetoothTelemetryView.swift
-│       └── ComponentLabView.swift
+│       ├── ContentView.swift                # 2-tab layout (Ride | Bike & Rides) + optional Lab / STT Bench
+│       ├── LeanRideView.swift               # Lean primary screen with isolated leaf observers + action dock
+│       ├── VoiceAndComputeSettingsSheet.swift # Compute presets, Audio Mode, Mic Gate, Dev Lab toggles
+│       ├── SharedVoiceComponents.swift      # SystemPromptSheet, MicMeterBarView, MicGateControlStrip, MetricTile
+│       ├── BikeDiagnosticsSheet.swift       # Raw ELM327 console, supported PIDs, Honda packet trace
+│       ├── BluetoothTelemetryView.swift     # Streamlined Bike & Rides tab + OBD2ScanSheet
+│       └── ComponentLabView.swift           # Developer Lab + STTBenchmarkView
 └── NeuroTorqV1Tests/
     ├── HondaBTUTests.swift
     ├── OBD2ManagerTests.swift
@@ -124,59 +126,3 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 4. **`StreamingAudioPlayer` lock ordering**: Never call `engine.inputNode.removeTap(onBus: 0)` while holding `self.lock` (`NSRecursiveLock`).
 5. **`ORT: 1T` & `MicMeterState`**: Keep `MOONSHINE_ORT_SINGLE_THREAD=1` and keep high-frequency meter state isolated to leaf views (`MicMeterBarView`) so SwiftUI never runs 10 Hz full-screen diffs.
 6. **Honda Keychain & Ignition Reconnect**: Keep `NeuroTorq.HondaBTU` Keychain service and `NeuroTorq.HondaBTU.central` / `NeuroTorq.OBD2.central` restoration IDs unchanged. Cold launch must stay `Off` unless CoreBluetooth state restoration wakes the app.
-
----
-
-## 6. Lean UI Implementation Plan (Next Coding Session)
-
-### Problem With Current Prototype UI
-The current `RidePipelineView` (`~605` lines) and `ContentView` (`4` tabs) expose all lab/benchmark controls (`4 MetricTiles`, `Zero-GPU` / `Fast Metal` / `Load All`, `Auto-Switch`, `Audio Mode`, `Session Policy`, `MicGateControlStrip`, raw debug footers, plus separate `Lab` and `STT Bench` tabs) directly on the primary riding surface. For daily motorcycle use and background/foreground CPU efficiency, the primary UI should be ultra-lean, glove-friendly, and free of constant layout churn.
-
-### Target Information Architecture (2 Primary Tabs + Sheets)
-
-#### Tab 1 — `Ride` (`LeanRideView.swift`, replaces `RidePipelineView` as primary screen)
-1. **Top Status Pill (`CompactBikeHeaderView`)**:
-   - Single compact capsule bar: `[CB350RS dot + state]` · `[OBD2 dot + Hz/Reconnect]` · `[Voice Phase pill (`ENT Ready` / `Follow-Up 8s` / `Gated` / `Off`)]`
-   - Top-right toolbar:
-     - **Settings (`gearshape`)** → opens `VoiceAndComputeSettingsSheet`
-     - **Prompt (`text.bubble`)** → opens `SystemPromptSheet`
-     - **Overflow (`ellipsis.circle`)** → Copy MD report, Clear conversation, Open Developer Lab
-2. **Glanceable Bike Strip (`GlanceTelemetryStrip`, shown when OBD2/Mock active)**:
-   - 4 oversized high-contrast monospaced readouts in one horizontal row: **RPM**, **km/h**, **Oil °C**, **Fuel L / Range km** (observing `telemetry.uiTick` only inside this leaf view so the rest of `RideView` does not re-render at 5 Hz).
-   - Quick `"REC"` indicator if CSV ride logging is active.
-3. **First-Run Setup Banner (shown only when models are missing on disk)**:
-   - Single clean card (`"Download Voice Stack (~1.2 GB)"` + progress bar) so a fresh install requires zero trips to the `Lab` tab.
-4. **Minimal Conversation Feed (`LeanTurnListView`)**:
-   - Shows live partial STT / streaming reply bubble when active, plus clean user/assistant cards (`TTFA` badge only in compact `caption2`; hide verbose `TTFT`/`tok/s`/`MB` breakdowns unless a `Show Timing Details` dev toggle is enabled).
-5. **Bottom Glove-Friendly Action Dock (`RideActionDock`)**:
-   - Oversized primary button (`minHeight >= 56`): **Start Ride Voice** / **Stop Ride Voice** (with color-coded state: Green = Ready/Start, Blue = Listening/Follow-Up, Red = Stop).
-   - Attached secondary button (shown dynamically):
-     - In `ENT On-Demand` when armed: **Ask (ENT)** / **Cancel**
-     - In `Always-On Gated`: **Mute / Unmute** (or **Mic Only** when Ride Voice is off)
-     - While speaking/generating: **Stop Speaking** barge-in button.
-
-#### Tab 2 — `Bike & Rides` (`BluetoothTelemetryView.swift`, streamlined)
-1. **Bike Connections Card**: Honda BTU enable + Phone mode + Auto-Phone mode; OBD2 quick connect / scan sheet / Mock toggle.
-2. **Tank & Ride Recording Card**: Fuel model (`OLS` / `Speed-Density`), Tank gauge + Refill, `Start / Stop CSV Ride`.
-3. **Saved Rides List**: Distance, duration, avg km/L, Share CSV (`ShareLink`), swipe-to-delete.
-4. **Collapsed `Diagnostics` Sheet (`BikeDiagnosticsSheet`)**: Moves Raw ELM327 console, full PID table (`supportedPids`), and Honda 10-packet hex trace out of the main scroll view behind one `"Diagnostics"` button.
-
-#### Sheets & Optional Developer Lab
-- **`VoiceAndComputeSettingsSheet`** (opened from `Ride` gear button):
-  - Compute preset (`Zero-GPU` vs `Fast Metal`), **`Auto-Switch GPU↔CPU`** toggle, `Auto-Load on Launch` toggle
-  - **`Audio Mode` (`Always-On Gated` vs `ENT On-Demand`)**, `Session Policy` (`Automatic` / `CallKit HFP` / `Direct`), **`8s Follow-Up Window`** toggle, `A2DP TTS` toggle
-  - `RMS Gate` mode / dB slider / `+6 dB RPM Boost` / `ORT 1T`
-  - **`Developer Lab` toggle** (reveals `Lab` + `STT Bench` sheet/tab for `two_cities.wav` sweeps & individual component testing).
-
-### Implementation Phases for Next Session
-1. **Phase 1 — Extract Sheets (`VoiceAndComputeSettingsSheet`, `BikeDiagnosticsSheet`)**: Move all tuning/debug controls out of `RidePipelineView` & `BluetoothTelemetryView` with zero behavior change.
-2. **Phase 2 — Build `LeanRideView` + Leaf Observers**: Isolate `GlanceTelemetryStrip` (`telemetry.uiTick`), `MicMeterBarView` (`stt.micMeter`), and `CompactBikeHeaderView` (`honda.snapshot`) into leaf structs so 5 Hz OBD2 and 10 Hz audio updates never re-layout the conversation feed or action dock.
-3. **Phase 3 — First-Run Download & Auto-Load Flow**: Add a one-tap `"Download & Prepare All"` helper on `AppContainer` so missing GGUF/Moonshine/Phonon assets download cleanly from the `Ride` screen without entering `Lab`.
-4. **Phase 4 — Verify & Benchmark**: Confirm `xcodebuild` Debug + Release builds, run `NeuroTorqV1Tests` on unlocked iPhone 16, and profile `Time Profiler` (`ui_main` CPU < 3% FG, < 0.5% idle) + test 8s CallKit follow-up + Fast-Path + `<think>` guard on the bike.
-
----
-
-## 7. Remaining Feature Backlog (Post-Lean-UI)
-1. **Dynamic Navigation Keyterms (`NavSnapshot` + `NavKeytermStore`)**: Pruned ~35 location-aware keyterms pushed via `STTSession.applyDynamicKeyterms` as route/POIs advance (`state.md` in `voice-agent-lab`).
-2. **Phonon Cold-Start Warmup**: Synthesize 1 tiny silent/dummy phrase during `PhononTTSBackend.load()` to eliminate cold Turn-1 latency bump.
-3. **Expand Fast-Path Compound / Unit Coverage**: Handle compound bike queries (e.g. `"speed and RPM"`, `"coolant and oil temp"`) directly in `DeterministicIntentRouter` and tune `keyterm_boost` for `"Highway Dhaba 44"` / `"last ride"`.

@@ -3,40 +3,41 @@ import SwiftUI
 struct BluetoothTelemetryView: View {
   @ObservedObject var honda: HondaBTUStore
   @ObservedObject var telemetry: TelemetryStore
-  @ObservedObject var rideVoice: RideVoiceCoordinator
 
-  @State private var rawCommandInput = "ATRV"
-  @State private var rawCommandOutput = ""
-  @State private var isSendingRaw = false
+  @State private var showScanSheet = false
+  @State private var showDiagnosticsSheet = false
 
   var body: some View {
     NavigationStack {
       List {
-        hondaSection
-        obd2ConnectionSection
-        if telemetry.connectedDeviceId != nil {
-          liveTelemetrySection
-          rawConsoleSection
-        }
+        bikeConnectionsSection
+        tankAndRideSection
         ridesHistorySection
+        diagnosticsSection
       }
-      .navigationTitle("Bike & OBD2 BLE")
+      .navigationTitle("Bike & Rides")
       .navigationBarTitleDisplayMode(.inline)
-      .onAppear { telemetry.isTelemetryScreenVisible = true }
-      .onDisappear { telemetry.isTelemetryScreenVisible = false }
+      .sheet(isPresented: $showScanSheet) {
+        OBD2ScanSheet(telemetry: telemetry)
+      }
+      .sheet(isPresented: $showDiagnosticsSheet) {
+        BikeDiagnosticsSheet(honda: honda, telemetry: telemetry)
+      }
+      .onAppear { telemetry.beginTelemetryDisplay() }
+      .onDisappear { telemetry.endTelemetryDisplay() }
     }
   }
 
-  // MARK: - Honda CB350RS BTU
+  // MARK: - Bike Connections
 
-  private var hondaSection: some View {
-    Section("Honda CB350RS Handlebar BTU") {
+  private var bikeConnectionsSection: some View {
+    Section("Bike Connections") {
       Toggle(isOn: Binding(
         get: { honda.snapshot.enabled },
         set: { honda.setEnabled($0) }
       )) {
         VStack(alignment: .leading, spacing: 2) {
-          Text("Honda BTU Connection")
+          Text("Honda CB350RS BTU")
             .font(.subheadline.bold())
           Text("\(honda.snapshot.device) · \(honda.snapshot.state)")
             .font(.caption)
@@ -44,86 +45,55 @@ struct BluetoothTelemetryView: View {
         }
       }
 
-      Toggle("Allow Short ENT Tap Voice Trigger", isOn: Binding(
+      Toggle("Allow Short ENT Voice Trigger", isOn: Binding(
         get: { honda.snapshot.allowTap },
         set: { honda.setAllowTap($0) }
       ))
 
-      Toggle("Auto-Request Phone Mode on Connect", isOn: Binding(
+      Toggle("Auto-Request Phone Mode", isOn: Binding(
         get: { honda.snapshot.autoRequestPhoneMode },
         set: { honda.setAutoRequestPhoneMode($0) }
       ))
 
-      HStack(spacing: 8) {
-        Button("Request Phone Mode") {
-          honda.requestPhoneMode()
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
-        .disabled(!honda.snapshot.canRequestMode)
-
-        Button("Simulate ENT Tap") {
-          honda.simulateEntShortTap()
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+      Button("Request Phone Mode") {
+        honda.requestPhoneMode()
       }
+      .buttonStyle(.borderedProminent)
+      .controlSize(.small)
+      .disabled(!honda.snapshot.canRequestMode)
 
-      HStack {
-        Text("Packet: \(honda.snapshot.packet)")
-        Spacer()
-        Text("Gesture: \(honda.snapshot.gesture)")
-        Spacer()
-        Text("Count: \(honda.snapshot.count)")
-      }
-      .font(.caption.monospaced())
-      .foregroundStyle(.secondary)
+      Divider()
 
-      if !honda.snapshot.recent.isEmpty {
-        VStack(alignment: .leading, spacing: 2) {
-          Text("Recent ENT Packets")
-            .font(.caption2.bold())
-            .foregroundStyle(.secondary)
-          ForEach(honda.snapshot.recent, id: \.self) { line in
-            Text(line)
-              .font(.caption2.monospaced())
-          }
-        }
-      }
-    }
-  }
-
-  // MARK: - OBD2 Adapter
-
-  private var obd2ConnectionSection: some View {
-    Section("OBD2 ELM327 BLE Adapter") {
       VStack(alignment: .leading, spacing: 4) {
-        Text("Status: \(telemetry.statusMessage)")
-          .font(.subheadline)
+        HStack {
+          Text("OBD2 Adapter")
+            .font(.subheadline.bold())
+          Spacer()
+          Text(obdBadgeText)
+            .font(.caption.monospaced())
+            .foregroundStyle(telemetry.connectedDeviceId != nil ? .green : .secondary)
+        }
+        Text(telemetry.statusMessage)
+          .font(.caption)
+          .foregroundStyle(.secondary)
         if let err = telemetry.errorMessage {
           Text(err)
             .font(.caption)
             .foregroundStyle(.red)
         }
-        Text("BLE: \(telemetry.bleState) · Phase: \(telemetry.phase) · \(String(format: "%.1f", telemetry.sweepHz)) Hz")
-          .font(.caption2.monospaced())
-          .foregroundStyle(.secondary)
       }
 
       HStack(spacing: 8) {
         if telemetry.connectedDeviceId == nil {
-          Button(telemetry.isScanning ? "Stop Scan" : "Scan BLE") {
-            if telemetry.isScanning {
-              telemetry.stopScan()
-            } else {
-              telemetry.startScan()
-            }
+          Button("Scan OBD2") {
+            telemetry.startScan()
+            showScanSheet = true
           }
           .buttonStyle(.borderedProminent)
           .controlSize(.small)
 
           if telemetry.lastAdapter != nil {
-            Button(telemetry.connectingDeviceId != nil ? "Cancel" : "Reconnect Last") {
+            Button(telemetry.connectingDeviceId != nil ? "Cancel" : "Reconnect") {
               if telemetry.connectingDeviceId != nil {
                 telemetry.cancelConnect()
               } else {
@@ -141,7 +111,7 @@ struct BluetoothTelemetryView: View {
           .controlSize(.small)
         }
 
-        Button(telemetry.isMockMode ? "Stop Mock" : "Mock CB350RS") {
+        Button(telemetry.isMockMode ? "Stop Mock" : "Mock Ride") {
           if telemetry.isMockMode {
             telemetry.stopMockSession()
           } else {
@@ -151,128 +121,84 @@ struct BluetoothTelemetryView: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
       }
-
-      if telemetry.connectedDeviceId == nil && !telemetry.devices.isEmpty {
-        ForEach(telemetry.devices) { dev in
-          Button {
-            telemetry.connectDevice(dev)
-          } label: {
-            HStack {
-              VStack(alignment: .leading, spacing: 2) {
-                Text(dev.name ?? "Unnamed BLE Device")
-                  .font(.subheadline.bold())
-                Text(dev.id)
-                  .font(.caption2.monospaced())
-                  .foregroundStyle(.secondary)
-              }
-              Spacer()
-              Text("\(dev.rssi) dBm")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-            }
-          }
-        }
-      }
     }
   }
 
-  // MARK: - Live Telemetry & Fuel
+  private var obdBadgeText: String {
+    if telemetry.connectedDeviceId != nil {
+      return telemetry.isMockMode ? "Mock 5.0 Hz" : String(format: "%.1f Hz", telemetry.sweepHz)
+    }
+    if telemetry.connectingDeviceId != nil { return "Connecting…" }
+    if telemetry.reconnecting { return "Reconnecting…" }
+    return "Disconnected"
+  }
 
-  private var liveTelemetrySection: some View {
-    Section("Live Telemetry & Ride Controls") {
+  // MARK: - Tank & Ride Recording
+
+  private var tankAndRideSection: some View {
+    Section("Tank & Ride Recording") {
       Picker("Fuel Model", selection: $telemetry.fuelModelMode) {
         Text("CB350RS OLS").tag(OBDFuelModelMode.ols)
         Text("Speed-Density").tag(OBDFuelModelMode.speedDensity)
       }
       .pickerStyle(.segmented)
 
-      HStack {
-        Text(String(format: "Tank: %.1f / %.0f L", telemetry.fuelTank.remainingL, telemetry.fuelTank.capacityL))
-          .font(.caption.monospacedDigit())
-        if let range = telemetry.liveSnapshot.estRangeKm {
-          Text("· Est Range ~\(range) km")
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
+      let capacity = max(telemetry.fuelTank.capacityL, 0.1)
+      let fraction = min(1.0, max(0.0, telemetry.fuelTank.remainingL / capacity))
+      let estRangeKm = LiveContextSnapshot.estimateConservativeRangeKm(
+        remainingL: telemetry.fuelTank.remainingL,
+        avgKmpl: telemetry.activeRide?.avgKmpl ?? 35.0,
+        reserveL: telemetry.fuelTank.reserveL
+      )
+
+      VStack(alignment: .leading, spacing: 6) {
+        HStack {
+          Text(String(format: "Tank: %.1f / %.0f L", telemetry.fuelTank.remainingL, telemetry.fuelTank.capacityL))
+            .font(.subheadline.monospacedDigit().bold())
+          if let range = estRangeKm {
+            Text("· ~\(range) km")
+              .font(.caption.monospacedDigit())
+              .foregroundStyle(.secondary)
+          }
+          Spacer()
+          Button("Refill") {
+            telemetry.refillTank()
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
         }
-        Spacer()
-        Button("Refill") {
-          telemetry.refillTank()
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.mini)
+        ProgressView(value: fraction)
+          .tint(telemetry.fuelTank.remainingL <= telemetry.fuelTank.reserveL ? .orange : .green)
       }
 
       Toggle("Keep Screen Awake", isOn: $telemetry.keepScreenAwake)
 
       HStack(spacing: 10) {
-        if !telemetry.isMockMode {
-          Button(telemetry.isRecording ? "Stop Ride CSV" : "Start Ride CSV") {
-            if telemetry.isRecording {
-              telemetry.stopRideRecording()
-            } else {
-              telemetry.startRideRecording()
-            }
+        Button(telemetry.isRecording ? "Stop Ride CSV" : "Start Ride CSV") {
+          if telemetry.isRecording {
+            telemetry.stopRideRecording()
+          } else {
+            telemetry.startRideRecording()
           }
-          .buttonStyle(.borderedProminent)
-          .tint(telemetry.isRecording ? .red : .green)
-          .controlSize(.small)
         }
+        .buttonStyle(.borderedProminent)
+        .tint(telemetry.isRecording ? .red : .green)
+        .controlSize(.small)
+        .disabled(telemetry.connectedDeviceId == nil || telemetry.isMockMode)
+
         if let hc = telemetry.healthCheck {
           Text("MIL: \(hc.milOn == true ? "ON" : "OFF") (\(hc.dtcCount ?? 0) DTC)")
             .font(.caption.monospaced())
             .foregroundStyle(hc.milOn == true ? .red : .secondary)
         }
       }
-
-      let sortedMetrics = telemetry.supportedPids.compactMap { telemetry.metrics[$0] }
-      ForEach(sortedMetrics) { metric in
-        HStack {
-          VStack(alignment: .leading, spacing: 1) {
-            Text(metric.name)
-              .font(.caption.bold())
-            Text(String(format: "PID 0x%02X · %@", metric.pidNumber, telemetry.pidModes[metric.pidNumber] ?? "off"))
-              .font(.caption2.monospaced())
-              .foregroundStyle(.tertiary)
-          }
-          Spacer()
-          Text(metric.formatted)
-            .font(.subheadline.monospacedDigit())
-        }
-      }
     }
   }
 
-  private var rawConsoleSection: some View {
-    Section("ELM327 Raw Console") {
-      HStack {
-        TextField("ATZ / 010C / ATRV", text: $rawCommandInput)
-          .textInputAutocapitalization(.characters)
-          .autocorrectionDisabled()
-          .font(.caption.monospaced())
-        Button(isSendingRaw ? "…" : "Send") {
-          let cmd = rawCommandInput.trimmingCharacters(in: .whitespacesAndNewlines)
-          guard !cmd.isEmpty else { return }
-          isSendingRaw = true
-          Task {
-            let res = await telemetry.sendRawCommand(cmd)
-            rawCommandOutput = "\(res.command) (\(res.elapsedMs)ms): \(res.cleaned.isEmpty ? (res.error?.rawValue ?? res.raw) : res.cleaned)"
-            isSendingRaw = false
-          }
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(isSendingRaw || telemetry.isMockMode)
-      }
-      if !rawCommandOutput.isEmpty {
-        Text(rawCommandOutput)
-          .font(.caption2.monospaced())
-          .foregroundStyle(.secondary)
-      }
-    }
-  }
+  // MARK: - Saved Rides
 
   private var ridesHistorySection: some View {
-    Section("Saved CSV Rides (\(telemetry.rides.count))") {
+    Section("Saved Rides (\(telemetry.rides.count))") {
       if telemetry.rides.isEmpty {
         Text("No ride CSV files recorded yet.")
           .font(.caption)
@@ -283,16 +209,9 @@ struct BluetoothTelemetryView: View {
             VStack(alignment: .leading, spacing: 2) {
               Text(ride.fileName)
                 .font(.caption.bold())
-              Text(String(
-                format: "%.2f km · %d rows · max %.0f RPM · %.0f km/h%@",
-                ride.distanceEstKm,
-                ride.rowCount,
-                ride.maxRpm,
-                ride.maxSpeedKmh,
-                ride.avgKmpl.map { String(format: " · %.1f km/L", $0) } ?? ""
-              ))
-              .font(.caption2.monospacedDigit())
-              .foregroundStyle(.secondary)
+              Text(rideSummaryLine(ride))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
             }
             Spacer()
             ShareLink(item: URL(fileURLWithPath: ride.filePath)) {
@@ -306,6 +225,105 @@ struct BluetoothTelemetryView: View {
             } label: {
               Label("Delete", systemImage: "trash")
             }
+          }
+        }
+      }
+    }
+  }
+
+  private var diagnosticsSection: some View {
+    Section {
+      Button {
+        showDiagnosticsSheet = true
+      } label: {
+        HStack {
+          Label("Diagnostics", systemImage: "wrench.and.screwdriver")
+          Spacer()
+          Image(systemName: "chevron.right")
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+        }
+      }
+    }
+  }
+
+  private func rideSummaryLine(_ ride: RideSummary) -> String {
+    var parts: [String] = [String(format: "%.2f km", ride.distanceEstKm)]
+    if let ended = ride.endedAtMs, ended > ride.startedAtMs {
+      let mins = max(1, Int(((Double(ended - ride.startedAtMs)) / 60_000.0).rounded()))
+      parts.append("\(mins) min")
+    }
+    if let avg = ride.avgKmpl {
+      parts.append(String(format: "%.1f km/L", avg))
+    }
+    return parts.joined(separator: " · ")
+  }
+}
+
+private struct OBD2ScanSheet: View {
+  @ObservedObject var telemetry: TelemetryStore
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      List {
+        Section {
+          HStack {
+            Text(telemetry.isScanning ? "Scanning for ELM327 BLE adapters…" : telemetry.statusMessage)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            Spacer()
+            if telemetry.isScanning {
+              ProgressView()
+                .controlSize(.small)
+            }
+          }
+          Button(telemetry.isScanning ? "Stop Scan" : "Scan Again") {
+            if telemetry.isScanning {
+              telemetry.stopScan()
+            } else {
+              telemetry.startScan()
+            }
+          }
+          .controlSize(.small)
+        }
+
+        Section("Nearby Devices (\(telemetry.devices.count))") {
+          if telemetry.devices.isEmpty {
+            Text("No BLE devices found yet.")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          } else {
+            ForEach(telemetry.devices) { dev in
+              Button {
+                telemetry.connectDevice(dev)
+                dismiss()
+              } label: {
+                HStack {
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text(dev.name ?? "Unnamed BLE Device")
+                      .font(.subheadline.bold())
+                    Text(dev.id)
+                      .font(.caption2.monospaced())
+                      .foregroundStyle(.secondary)
+                  }
+                  Spacer()
+                  Text("\(dev.rssi) dBm")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+              }
+            }
+          }
+        }
+      }
+      .navigationTitle("Scan OBD2 BLE")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Done") {
+            telemetry.stopScan()
+            dismiss()
           }
         }
       }

@@ -37,10 +37,12 @@
 		AA000000000000000000001C /* STTSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001C /* STTSession.swift */; };
 		AA000000000000000000001D /* RideVoiceCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001D /* RideVoiceCoordinator.swift */; };
 		AA000000000000000000001E /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001E /* ContentView.swift */; };
-		AA000000000000000000001F /* LiveBikeBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001F /* LiveBikeBarView.swift */; };
-		AA0000000000000000000020 /* RidePipelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000020 /* RidePipelineView.swift */; };
+		AA000000000000000000001F /* LeanRideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001F /* LeanRideView.swift */; };
+		AA0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift */; };
 		AA0000000000000000000021 /* BluetoothTelemetryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000021 /* BluetoothTelemetryView.swift */; };
 		AA0000000000000000000022 /* ComponentLabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000022 /* ComponentLabView.swift */; };
+		AA0000000000000000000029 /* SharedVoiceComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000002A /* SharedVoiceComponents.swift */; };
+		AA000000000000000000002A /* BikeDiagnosticsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000002B /* BikeDiagnosticsSheet.swift */; };
 		AA0000000000000000000023 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000023 /* Assets.xcassets */; };
 		AA0000000000000000000024 /* two_cities.wav in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000024 /* two_cities.wav */; };
 		AA0000000000000000000025 /* MoonshineVoice in Frameworks */ = {isa = PBXBuildFile; productRef = FF0000000000000000000002 /* MoonshineVoice */; };
@@ -107,10 +109,12 @@
 		BB000000000000000000001C /* STTSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = STTSession.swift; sourceTree = "<group>"; };
 		BB000000000000000000001D /* RideVoiceCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideVoiceCoordinator.swift; sourceTree = "<group>"; };
 		BB000000000000000000001E /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
-		BB000000000000000000001F /* LiveBikeBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveBikeBarView.swift; sourceTree = "<group>"; };
-		BB0000000000000000000020 /* RidePipelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RidePipelineView.swift; sourceTree = "<group>"; };
+		BB000000000000000000001F /* LeanRideView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeanRideView.swift; sourceTree = "<group>"; };
+		BB0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAndComputeSettingsSheet.swift; sourceTree = "<group>"; };
 		BB0000000000000000000021 /* BluetoothTelemetryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BluetoothTelemetryView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000022 /* ComponentLabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComponentLabView.swift; sourceTree = "<group>"; };
+		BB000000000000000000002A /* SharedVoiceComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedVoiceComponents.swift; sourceTree = "<group>"; };
+		BB000000000000000000002B /* BikeDiagnosticsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BikeDiagnosticsSheet.swift; sourceTree = "<group>"; };
 		BB0000000000000000000023 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		BB0000000000000000000024 /* two_cities.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = two_cities.wav; sourceTree = "<group>"; };
 		BB0000000000000000000025 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -247,8 +251,10 @@
 			isa = PBXGroup;
 			children = (
 				BB000000000000000000001E /* ContentView.swift */,
-				BB000000000000000000001F /* LiveBikeBarView.swift */,
-				BB0000000000000000000020 /* RidePipelineView.swift */,
+				BB000000000000000000001F /* LeanRideView.swift */,
+				BB0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift */,
+				BB000000000000000000002A /* SharedVoiceComponents.swift */,
+				BB000000000000000000002B /* BikeDiagnosticsSheet.swift */,
 				BB0000000000000000000021 /* BluetoothTelemetryView.swift */,
 				BB0000000000000000000022 /* ComponentLabView.swift */,
 			);
@@ -421,8 +427,10 @@
 				AA000000000000000000001C /* STTSession.swift in Sources */,
 				AA000000000000000000001D /* RideVoiceCoordinator.swift in Sources */,
 				AA000000000000000000001E /* ContentView.swift in Sources */,
-				AA000000000000000000001F /* LiveBikeBarView.swift in Sources */,
-				AA0000000000000000000020 /* RidePipelineView.swift in Sources */,
+				AA000000000000000000001F /* LeanRideView.swift in Sources */,
+				AA0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift in Sources */,
+				AA0000000000000000000029 /* SharedVoiceComponents.swift in Sources */,
+				AA000000000000000000002A /* BikeDiagnosticsSheet.swift in Sources */,
 				AA0000000000000000000021 /* BluetoothTelemetryView.swift in Sources */,
 				AA0000000000000000000022 /* ComponentLabView.swift in Sources */,
 			);
