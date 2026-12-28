@@ -179,7 +179,11 @@ enum BikePromptFormatter {
       }
       if let rate = l.fuelRateLh { parts.append(String(format: "fuel rate %.2f L/h", rate)) }
       if let kmpl = l.kmpl { parts.append(String(format: "instant economy %.1f km/L", kmpl)) }
-      parts.append("state \(l.ridingState.rawValue)")
+      if l.ridingState == .stopped && (l.rpm ?? 0) > 0 {
+        parts.append("engine idling")
+      } else {
+        parts.append("state \(l.ridingState.rawValue)")
+      }
     }
     parts.append(String(format: "fuel remaining %.1f L of %.0f L", snap.remainingFuelL, snap.tankCapacityL))
     if let range = snap.estRangeKm {

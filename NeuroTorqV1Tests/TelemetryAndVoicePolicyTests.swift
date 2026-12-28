@@ -563,4 +563,48 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertEqual(discovered[0].rowCount, 1)
     XCTAssertEqual(discovered[0].fileName, "ride_20261228_120000.csv")
   }
+
+  func testOutboundRideTranscriptRegressions() {
+    let idlingSample = TelemetrySample(
+      timestampMs: 1_700_000_000_000,
+      rpm: 1291, speedKmh: 0, mapKpa: 48, throttlePct: 9.8,
+      stftB1Pct: 0, iatC: 28, oilTempC: 62, fuelRateLh: 0.65, kmpl: nil, ridingState: .stopped)
+    let ridingSnap = LiveContextSnapshot(
+      connected: true, riding: true, fuelModel: .ols, latest: idlingSample,
+      remainingFuelL: 14.5, tankCapacityL: 15.0, estRangeKm: 212,
+      rideDistanceKm: 5.19, rideFuelUsedL: 0.26, rideDurationSec: 840,
+      rideAvgKmpl: 19.9, rideAvgRpm: 1685, rideMaxSpeedKmh: 64, rideAvgSpeedKmh: 21,
+      milOn: false, dtcCount: 0, milDistanceKm: 0, sweepHz: 6.2)
+
+    // Turn #10: "how much distance have I covered?" hits ride_distance AND is a bike query.
+    XCTAssertTrue(DeterministicIntentRouter.isBikeTelemetryQuery("Hi, how much distance have I covered?"))
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "Hi, how much distance have I covered?", snap: ridingSnap)?.text,
+      "You've covered 5.19 km in this ride.")
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "How far have I ridden so far?", snap: ridingSnap)?.intent,
+      "ride_distance")
+
+    // Turn #20: Oil temperature trend/rate question must NOT be hijacked by instant oil_temp.
+    XCTAssertNil(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "Is my engine oil temperature growing fast?", snap: ridingSnap))
+    XCTAssertNil(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "Is my oil temp rising?", snap: ridingSnap))
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my engine oil temperature?", snap: ridingSnap)?.text,
+      "Engine oil temperature is 62°C.")
+
+    // Turn #30: Shortened ride_summary (< 16 words) clarifies safe range.
+    let summary = DeterministicIntentRouter.tryDeterministicAnswer(query: "Summarize my current ride.", snap: ridingSnap)
+    XCTAssertEqual(summary?.intent, "ride_summary")
+    XCTAssertEqual(summary?.text, "5.2 km, 14 min, 19.9 km/L, oil 62°C, safe range ~212 km.")
+    let fuelAns = DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my range?", snap: ridingSnap)
+    XCTAssertEqual(fuelAns?.intent, "fuel")
+    XCTAssertTrue(fuelAns?.text.contains("reserve excluded") == true)
+
+    // Turn #3: Idling engine reports "engine idling" instead of "state stopped".
+    let promptBlock = BikePromptFormatter.formatLiveSnapshotForPrompt(ridingSnap)
+    XCTAssertTrue(promptBlock.contains("engine idling"))
+    XCTAssertFalse(promptBlock.contains("state stopped"))
+  }
 }

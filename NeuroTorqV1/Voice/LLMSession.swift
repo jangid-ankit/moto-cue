@@ -112,6 +112,8 @@ final class LLMSession: ObservableObject {
 
   private static let keySelectedBackend = "lab.llm.selectedBackend"
   private static let keySystemPrompt = "lab.llm.systemPrompt"
+  private static let keySystemPromptMigrationVersion = "lab.llm.systemPromptMigrationVersion"
+  private static let currentSystemPromptMigrationVersion = 1
   private static let keyUsePrefixCache = "lab.llm.usePrefixCache"
   private static let keyMaxTokens = "lab.llm.maxTokens"
   private static let keyNGpuLayers = "lab.llm.nGpuLayers"
@@ -122,7 +124,11 @@ final class LLMSession: ObservableObject {
     if let raw = d.string(forKey: Self.keySelectedBackend), let backend = LLMBackendKind(rawValue: raw) {
       selectedBackend = backend
     }
-    if let savedPrompt = d.string(forKey: Self.keySystemPrompt) {
+    if d.integer(forKey: Self.keySystemPromptMigrationVersion) < Self.currentSystemPromptMigrationVersion {
+      systemPrompt = LLMConfig.defaultSystemPrompt
+      d.set(LLMConfig.defaultSystemPrompt, forKey: Self.keySystemPrompt)
+      d.set(Self.currentSystemPromptMigrationVersion, forKey: Self.keySystemPromptMigrationVersion)
+    } else if let savedPrompt = d.string(forKey: Self.keySystemPrompt) {
       systemPrompt = savedPrompt
     }
     if d.object(forKey: Self.keyUsePrefixCache) != nil {

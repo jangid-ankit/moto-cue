@@ -1,5 +1,6 @@
 import CoreLocation
 import SwiftUI
+import UIKit
 
 struct NavigationLabView: View {
   @ObservedObject var navigation: NavigationStore
@@ -15,6 +16,8 @@ struct NavigationLabView: View {
 
   @Environment(\.colorScheme) private var colorScheme
   @State private var destinationInput: String = ""
+  @State private var suppressAutocompleteOnce: Bool = false
+  @FocusState private var isDestinationFocused: Bool
   @State private var showKeySheet = false
   @State private var draftAPIKey: String = ""
 
@@ -25,6 +28,9 @@ struct NavigationLabView: View {
       Form {
         if navigation.isNavigating {
           liveHudSection
+        }
+        if needsLocationPermissionBanner {
+          locationPermissionSection
         }
         if let err = navigation.lastError {
           Section {
@@ -43,9 +49,17 @@ struct NavigationLabView: View {
         setupSection
         cueLogSection
       }
+      .scrollDismissesKeyboard(.interactively)
       .navigationTitle("Navigation")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
+        ToolbarItemGroup(placement: .keyboard) {
+          Spacer()
+          Button("Done") {
+            isDestinationFocused = false
+          }
+          .bold()
+        }
         ToolbarItemGroup(placement: .topBarTrailing) {
           if let onOpenLiveConsole {
             Button {
@@ -185,14 +199,134 @@ struct NavigationLabView: View {
     }
   }
 
+  // MARK: - Location Permission Banner
+
+  private var needsLocationPermissionBanner: Bool {
+    switch navigation.locationAuthStatus {
+    case .notDetermined, .denied, .restricted:
+      return true
+    case .authorizedWhenInUse, .authorizedAlways:
+      return false
+    @unknown default:
+      return false
+    }
+  }
+
+  private var locationPermissionSection: some View {
+    let isDenied = navigation.locationAuthStatus == .denied || navigation.locationAuthStatus == .restricted
+    return Section {
+      VStack(alignment: .leading, spacing: 8) {
+        Label(
+          isDenied ? "Location Access Off" : "Location Needed for Routing",
+          systemImage: "location.slash.fill"
+        )
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(theme.warning)
+
+        Text(
+          isDenied
+            ? "Turn on Location in iOS Settings to route from your current position with the destination search bar."
+            : "Enable Location access so NeuroTorq can route from your current position when you pick a destination."
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+
+        Button(isDenied ? "Open Settings" : "Enable Location") {
+          isDestinationFocused = false
+          if isDenied, let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+          } else {
+            navigation.requestLocationPermission()
+          }
+        }
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispProminentButtonStyle(tint: theme.warning, compact: true, cornerRadius: 8))
+      }
+      .padding(.vertical, 2)
+    }
+  }
+
   // MARK: - Destination Input & Presets
 
   private var routeInputSection: some View {
     Section("Destination") {
-      TextField("lat,lng (e.g. 18.9438,72.8235) or address", text: $destinationInput)
-        .font(.callout)
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
+      HStack(spacing: 8) {
+        Image(systemName: "magnifyingglass")
+          .foregroundStyle(.secondary)
+          .font(.callout)
+        TextField("Search place or address", text: $destinationInput)
+          .font(.callout)
+          .textInputAutocapitalization(.words)
+          .autocorrectionDisabled()
+          .submitLabel(.search)
+          .focused($isDestinationFocused)
+          .onChange(of: destinationInput) { _, next in
+            if suppressAutocompleteOnce {
+              suppressAutocompleteOnce = false
+              return
+            }
+            navigation.searchPlaces(query: next)
+          }
+          .onSubmit {
+            isDestinationFocused = false
+            Task { await computeCustomDestination() }
+          }
+        if navigation.isSearchingPlaces {
+          ProgressView()
+            .controlSize(.mini)
+        } else if !destinationInput.isEmpty {
+          Button {
+            destinationInput = ""
+            navigation.clearPlaceSuggestions()
+          } label: {
+            Image(systemName: "xmark.circle.fill")
+              .foregroundStyle(.tertiary)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Clear destination")
+        }
+      }
+
+      if let err = navigation.placeSearchError {
+        Text(err)
+          .font(.caption2)
+          .foregroundStyle(theme.danger)
+      }
+
+      if !navigation.placeSuggestions.isEmpty {
+        ForEach(navigation.placeSuggestions.prefix(6)) { item in
+          Button {
+            suppressAutocompleteOnce = true
+            isDestinationFocused = false
+            destinationInput = item.primaryText
+            Task { await navigation.startNavigationToPlace(item) }
+          } label: {
+            HStack(alignment: .center, spacing: 8) {
+              Image(systemName: "mappin.and.ellipse")
+                .font(.caption)
+                .foregroundStyle(theme.accentBlue)
+              VStack(alignment: .leading, spacing: 1) {
+                Text(item.primaryText)
+                  .font(.subheadline.weight(.medium))
+                  .foregroundStyle(.primary)
+                  .lineLimit(1)
+                if !item.secondaryText.isEmpty {
+                  Text(item.secondaryText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+              }
+              Spacer()
+              Image(systemName: "arrow.up.left")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            }
+          }
+          .disabled(navigation.isFetchingRoute)
+        }
+      }
 
       HStack {
         Button {
@@ -232,6 +366,7 @@ struct NavigationLabView: View {
     Section("Mumbai Ride Presets") {
       ForEach(NavigationPresetRoute.mumbaiPresets) { preset in
         Button {
+          isDestinationFocused = false
           Task { await navigation.startPreset(preset) }
         } label: {
           HStack {
@@ -500,8 +635,10 @@ struct NavigationLabView: View {
   // MARK: - Helpers
 
   private func computeCustomDestination() async {
+    isDestinationFocused = false
     let raw = destinationInput.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !raw.isEmpty else { return }
+    navigation.clearPlaceSuggestions()
     let waypoint: RouteWaypoint
     let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
     if parts.count == 2, let lat = Double(parts[0]), let lng = Double(parts[1]),

@@ -7,6 +7,7 @@ struct BluetoothTelemetryView: View {
 
   @State private var showScanSheet = false
   @State private var showDiagnosticsSheet = false
+  @AppStorage(TelemetryStore.autoRecordRideKey) private var autoRecordRideCSV: Bool = false
 
   private var theme: AppTheme { AppTheme.make(for: colorScheme) }
 
@@ -140,6 +141,14 @@ struct BluetoothTelemetryView: View {
       LiveTankStatusView(telemetry: telemetry, displayClock: telemetry.displayClock, theme: theme)
 
       Toggle("Keep Screen Awake", isOn: $telemetry.keepScreenAwake)
+      Toggle(isOn: $autoRecordRideCSV) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Auto-Record Ride CSV")
+          Text("Starts on OBD2 connect or navigation start.")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+      }
 
       HStack(spacing: 10) {
         Button(telemetry.isRecording ? "Stop Ride CSV" : "Start Ride CSV") {

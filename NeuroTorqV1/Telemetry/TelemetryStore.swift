@@ -142,6 +142,7 @@ final class TelemetryStore: ObservableObject {
   private let manager: OBD2Manager
   private let storage = RideStorage()
 
+  static let autoRecordRideKey = "neurotorq.autoRecordRideCSV"
   private static let fuelModelKey = "neurotorq.fuelModelMode"
   private static let uiThrottleMs: Int64 = 200
 
@@ -294,6 +295,17 @@ final class TelemetryStore: ObservableObject {
       milOn: healthCheck?.milOn,
       dtcCount: healthCheck?.dtcCount,
       milDistanceKm: healthCheck?.milDistanceKm)
+  }
+
+  func autoStartRideRecordingIfEnabled(trigger: String) {
+    guard UserDefaults.standard.bool(forKey: Self.autoRecordRideKey),
+          connectedDeviceId != nil,
+          isPolling,
+          !isMockMode,
+          !isRecording
+    else { return }
+    print("TELEMETRY: auto-starting CSV ride recording (\(trigger))")
+    startRideRecording()
   }
 
   func stopRideRecording() {
@@ -459,6 +471,7 @@ final class TelemetryStore: ObservableObject {
   private func handleNativeState(_ state: OBD2StateSnapshot) {
     guard !isMockMode else { return }
     let prevConnected = connectedDeviceId
+    let wasPolling = isPolling
     let becameConnected = prevConnected == nil && state.connectedDeviceId != nil
     let becameDisconnected = prevConnected != nil && state.connectedDeviceId == nil
 
@@ -501,6 +514,9 @@ final class TelemetryStore: ObservableObject {
         let persisted = PersistedAppState(fuelTank: fuelTank, lastAdapter: saved)
         Task { await storage.saveAppState(persisted) }
       }
+    }
+    if !wasPolling && state.isPolling {
+      autoStartRideRecordingIfEnabled(trigger: "obd2_polling")
     }
     if becameConnected || becameDisconnected {
       displayClock.tick &+= 1

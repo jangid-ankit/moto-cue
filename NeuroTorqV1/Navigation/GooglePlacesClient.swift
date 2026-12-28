@@ -92,6 +92,81 @@ struct PlaceRoutingLeg: Codable, Equatable, Sendable {
   let distanceMeters: Int?
 }
 
+struct PlacesCircleBias: Codable, Equatable, Sendable {
+  let center: PlacesLatLng
+  let radius: Double
+}
+
+struct PlacesLocationBias: Codable, Equatable, Sendable {
+  let circle: PlacesCircleBias
+}
+
+struct PlacesAutocompleteRequest: Codable, Equatable, Sendable {
+  let input: String
+  let sessionToken: String
+  let languageCode: String
+  let includedRegionCodes: [String]
+  let locationBias: PlacesLocationBias?
+
+  static func make(
+    input: String,
+    sessionToken: String,
+    origin: RouteLatLng?,
+    biasRadiusMeters: Double = 50_000,
+    languageCode: String = "en-IN",
+    regionCodes: [String] = ["IN"]
+  ) -> PlacesAutocompleteRequest {
+    let bias = origin.map { o in
+      PlacesLocationBias(
+        circle: PlacesCircleBias(
+          center: PlacesLatLng(latitude: o.latitude, longitude: o.longitude),
+          radius: max(100, min(50_000, biasRadiusMeters))
+        )
+      )
+    }
+    return PlacesAutocompleteRequest(
+      input: input,
+      sessionToken: sessionToken,
+      languageCode: languageCode,
+      includedRegionCodes: regionCodes,
+      locationBias: bias
+    )
+  }
+}
+
+struct PlacesAutocompleteResponse: Codable, Equatable, Sendable {
+  let suggestions: [PlaceSuggestionItem]?
+}
+
+struct PlaceSuggestionItem: Codable, Equatable, Sendable {
+  let placePrediction: PlacePrediction?
+}
+
+struct PlacePrediction: Codable, Equatable, Sendable {
+  let placeId: String?
+  let text: PlaceLocalizedText?
+  let structuredFormat: PlaceStructuredFormat?
+}
+
+struct PlaceStructuredFormat: Codable, Equatable, Sendable {
+  let mainText: PlaceLocalizedText?
+  let secondaryText: PlaceLocalizedText?
+}
+
+struct PlaceAutocompleteSuggestion: Identifiable, Equatable, Sendable {
+  var id: String { placeId }
+  let placeId: String
+  let primaryText: String
+  let secondaryText: String
+  let fullText: String
+}
+
+struct ResolvedPlaceDestination: Equatable, Sendable {
+  let placeId: String
+  let name: String
+  let coordinate: RouteLatLng
+}
+
 // MARK: - Client Errors
 
 enum GooglePlacesError: LocalizedError, Equatable {
@@ -124,10 +199,14 @@ private struct PlacesAPIErrorEnvelope: Decodable {
 
 // MARK: - Pure URLSession Client
 
-/// Pure `URLSession` client for Google Places API (New) Search Along Route (`places:searchText`).
+/// Pure `URLSession` client for Google Places API (New):
+/// - Search Along Route (`places:searchText`)
+/// - Destination Autocomplete (`places:autocomplete`) + Place Details (`places/{id}`)
 /// Reuses `NavigationAPIKeyProvider` and sends `X-Ios-Bundle-Identifier` for iOS-restricted keys.
 final class GooglePlacesClient: Sendable {
   static let endpoint = URL(string: "https://places.googleapis.com/v1/places:searchText")!
+  static let autocompleteEndpoint = URL(string: "https://places.googleapis.com/v1/places:autocomplete")!
+  static let placeDetailsBaseURL = "https://places.googleapis.com/v1/places/"
 
   /// Minimal Enterprise field mask (includes live open status and rating, no spaces, never `*`).
   static let enterpriseFieldMask =
@@ -136,6 +215,11 @@ final class GooglePlacesClient: Sendable {
   /// Cheaper Pro field mask (omits `currentOpeningHours.openNow` and `rating`).
   static let proFieldMask =
     "places.id,places.displayName,places.location,places.primaryType,places.businessStatus,routingSummaries.legs.distanceMeters,routingSummaries.legs.duration"
+
+  static let autocompleteFieldMask =
+    "suggestions.placePrediction.placeId,suggestions.placePrediction.text.text,suggestions.placePrediction.structuredFormat.mainText.text,suggestions.placePrediction.structuredFormat.secondaryText.text"
+
+  static let placeDetailsFieldMask = "id,displayName,location"
 
   typealias DataLoader = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
@@ -291,5 +375,155 @@ final class GooglePlacesClient: Sendable {
     }
 
     return results
+  }
+
+  func buildAutocompleteURLRequest(
+    for body: PlacesAutocompleteRequest,
+    apiKey: String
+  ) throws -> URLRequest {
+    var request = URLRequest(url: Self.autocompleteEndpoint)
+    request.httpMethod = "POST"
+    request.timeoutInterval = 10
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue(apiKey, forHTTPHeaderField: "X-Goog-Api-Key")
+    request.setValue(Self.autocompleteFieldMask, forHTTPHeaderField: "X-Goog-FieldMask")
+    if let bundleIdentifier, !bundleIdentifier.isEmpty {
+      request.setValue(bundleIdentifier, forHTTPHeaderField: "X-Ios-Bundle-Identifier")
+    }
+    request.httpBody = try JSONEncoder().encode(body)
+    return request
+  }
+
+  func buildPlaceDetailsURLRequest(
+    placeId: String,
+    sessionToken: String,
+    apiKey: String
+  ) throws -> URLRequest {
+    let encodedId = placeId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? placeId
+    var comps = URLComponents(string: Self.placeDetailsBaseURL + encodedId)
+    comps?.queryItems = [
+      URLQueryItem(name: "sessionToken", value: sessionToken),
+      URLQueryItem(name: "languageCode", value: "en-IN"),
+    ]
+    guard let url = comps?.url else {
+      throw GooglePlacesError.decodingFailed("Invalid place details URL")
+    }
+    var request = URLRequest(url: url)
+    request.httpMethod = "GET"
+    request.timeoutInterval = 10
+    request.setValue(apiKey, forHTTPHeaderField: "X-Goog-Api-Key")
+    request.setValue(Self.placeDetailsFieldMask, forHTTPHeaderField: "X-Goog-FieldMask")
+    if let bundleIdentifier, !bundleIdentifier.isEmpty {
+      request.setValue(bundleIdentifier, forHTTPHeaderField: "X-Ios-Bundle-Identifier")
+    }
+    return request
+  }
+
+  func autocompletePlaces(
+    query: String,
+    locationBias: RouteLatLng?,
+    sessionToken: String
+  ) async throws -> [PlaceAutocompleteSuggestion] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 2 else { return [] }
+    let apiKey = try resolveAPIKey()
+    let payload = PlacesAutocompleteRequest.make(
+      input: trimmed,
+      sessionToken: sessionToken,
+      origin: locationBias
+    )
+    let request = try buildAutocompleteURLRequest(for: payload, apiKey: apiKey)
+    let (data, response) = try await dataLoader(request)
+    try validateHTTPResponse(response, data: data, apiKey: apiKey)
+
+    let decoded: PlacesAutocompleteResponse
+    do {
+      decoded = try JSONDecoder().decode(PlacesAutocompleteResponse.self, from: data)
+    } catch {
+      throw GooglePlacesError.decodingFailed(error.localizedDescription)
+    }
+
+    return (decoded.suggestions ?? []).compactMap { item in
+      guard let pred = item.placePrediction,
+            let placeId = pred.placeId?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !placeId.isEmpty
+      else { return nil }
+      let full = pred.text?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let main = pred.structuredFormat?.mainText?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let secondary = pred.structuredFormat?.secondaryText?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let primary = !main.isEmpty ? main : full
+      guard !primary.isEmpty else { return nil }
+      return PlaceAutocompleteSuggestion(
+        placeId: placeId,
+        primaryText: primary,
+        secondaryText: secondary,
+        fullText: !full.isEmpty ? full : (secondary.isEmpty ? primary : "\(primary), \(secondary)")
+      )
+    }
+  }
+
+  func fetchPlaceDetails(
+    placeId: String,
+    sessionToken: String
+  ) async throws -> ResolvedPlaceDestination {
+    let apiKey = try resolveAPIKey()
+    let request = try buildPlaceDetailsURLRequest(
+      placeId: placeId,
+      sessionToken: sessionToken,
+      apiKey: apiKey
+    )
+    let (data, response) = try await dataLoader(request)
+    try validateHTTPResponse(response, data: data, apiKey: apiKey)
+
+    let decoded: PlaceItem
+    do {
+      decoded = try JSONDecoder().decode(PlaceItem.self, from: data)
+    } catch {
+      throw GooglePlacesError.decodingFailed(error.localizedDescription)
+    }
+    guard let loc = decoded.location,
+          loc.latitude.isFinite,
+          loc.longitude.isFinite
+    else {
+      throw GooglePlacesError.decodingFailed("Place details missing coordinates")
+    }
+    let name = decoded.displayName?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+    return ResolvedPlaceDestination(
+      placeId: decoded.id ?? placeId,
+      name: (name?.isEmpty == false ? name! : placeId),
+      coordinate: RouteLatLng(latitude: loc.latitude, longitude: loc.longitude)
+    )
+  }
+
+  private func resolveAPIKey() throws -> String {
+    guard let rawKey = apiKeyLoader() else {
+      throw GooglePlacesError.missingAPIKey
+    }
+    let apiKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !apiKey.isEmpty else {
+      throw GooglePlacesError.missingAPIKey
+    }
+    return apiKey
+  }
+
+  private func validateHTTPResponse(_ response: URLResponse, data: Data, apiKey: String) throws {
+    guard let http = response as? HTTPURLResponse else {
+      throw GooglePlacesError.httpError(statusCode: 0, message: "Invalid HTTP response")
+    }
+    guard !(200...299).contains(http.statusCode) else { return }
+    let detail = (try? JSONDecoder().decode(PlacesAPIErrorEnvelope.self, from: data))?.error
+    let rawMsg: String
+    if let apiMsg = detail?.message, let status = detail?.status, !status.isEmpty {
+      rawMsg = "\(status): \(apiMsg)"
+    } else {
+      rawMsg = detail?.message ?? String(data: data, encoding: .utf8) ?? "Request failed"
+    }
+    let redacted = apiKey.count >= 8
+      ? rawMsg.replacingOccurrences(of: apiKey, with: "[REDACTED]")
+      : rawMsg
+    throw GooglePlacesError.httpError(
+      statusCode: http.statusCode,
+      message: String(redacted.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
+    )
   }
 }

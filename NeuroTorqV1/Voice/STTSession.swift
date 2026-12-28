@@ -87,8 +87,11 @@ final class STTSession: ObservableObject {
     }
   }
 
-  static let bikeKeytermsPreset =
+  private static let legacyBikeKeytermsPreset =
     "RPM, oil temperature, coolant, fuel economy, range, last ride, toll, BP, HP, BPCL, Highway Dhaba, Nandi Hills, Sadahalli, mechanic, Starbucks, Rani Cross"
+
+  static let bikeKeytermsPreset =
+    "RPM, speed, throttle, throttle position, oil temperature, engine, running, distance, current ride, summarize, fuel economy, range, last ride, toll, BP, HP, petrol, mechanic"
 
   /// Appended dynamically via `setKeyterms` ONLY while navigation is active.
   static let navigationKeyterms: [String] = [
@@ -124,7 +127,12 @@ final class STTSession: ObservableObject {
       if interval > 0 { updateInterval = interval }
     }
     if let terms = d.string(forKey: Self.keyKeytermsText) {
-      keytermsText = terms
+      if terms == Self.legacyBikeKeytermsPreset {
+        keytermsText = Self.bikeKeytermsPreset
+        d.set(Self.bikeKeytermsPreset, forKey: Self.keyKeytermsText)
+      } else {
+        keytermsText = terms
+      }
     }
     if let boost = d.string(forKey: Self.keyKeytermBoost) {
       keytermBoost = boost

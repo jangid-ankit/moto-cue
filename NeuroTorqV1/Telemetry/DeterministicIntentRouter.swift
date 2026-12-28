@@ -24,7 +24,7 @@ enum DeterministicIntentRouter {
   )
 
   private static let bikeQueryRegex = try! NSRegularExpression(
-    pattern: "\\b(rpm|revs?|speed|fast|slow|throttle|tps|gear|shift|oil|engine|temp|temperature|hot|cold|coolant|iat|intake|map|manifold|pressure|stft|trim|fuel|tank|range|mileage|kmpl|km/l|economy|efficiency|fault|codes?|dtc|dtcs|mil|check engine|diagnostic|diagnostics|obd|ble|ride|riding|trip|cruise|cb350|bike|motorcycle|refuel|refueling)\\b"
+    pattern: "\\b(rpm|revs?|speed|fast|slow|throttle|tps|gear|shift|oil|engine|temp|temperature|hot|cold|coolant|iat|intake|map|manifold|pressure|stft|trim|fuel|tank|range|mileage|kmpl|km/l|economy|efficiency|fault|codes?|dtc|dtcs|mil|check engine|diagnostic|diagnostics|obd|ble|ride|riding|trip|distance|covered|ridden|traveled|travelled|cruise|cb350|bike|motorcycle|refuel|refueling)\\b"
   )
 
   private static let navigationQueryRegex = try! NSRegularExpression(
@@ -393,7 +393,7 @@ enum DeterministicIntentRouter {
     if parseRequestedWindowSeconds(q) == nil,
        words <= 14,
        !matches("\\b(why|compare|trend|explain|last ride|past|left|remaining|away|destination)\\b", in: q),
-       matches("\\b(how many (?:km|kilometers?|kilometres?) have i (?:covered|ridden|traveled|travelled|done|gone)|(?:ride|trip) distance|distance (?:covered|ridden) (?:so far|in this ride|this ride))\\b", in: q)
+       matches("\\b(how many (?:km|kilometers?|kilometres?) have i (?:covered|ridden|traveled|travelled|done|gone)|how much distance (?:have i )?(?:covered|ridden|traveled|travelled|done|gone)|how far have i (?:covered|ridden|traveled|travelled|gone)|(?:ride|trip) distance|distance (?:covered|ridden|traveled|travelled)(?: so far| in this ride| this ride)?)\\b", in: q)
     {
       let text: String
       if snap.riding {
@@ -420,36 +420,35 @@ enum DeterministicIntentRouter {
         return DeterministicAnswer(
           intent: "ride_summary",
           text: String(
-            format: "No active ride recording right now. Estimated fuel remaining is %.1f L of %.0f L.",
+            format: "No active ride. Fuel %.1f of %.0f L.",
             snap.remainingFuelL, snap.tankCapacityL))
       }
-      let min = max(0, Int((snap.rideDurationSec / 60).rounded()))
-      let avgPart = snap.rideAvgKmpl.map { String(format: ", averaging %.1f km/L", $0) } ?? ""
-      let oilPart = l?.oilTempC.map { String(format: " Oil is %.0f°C.", $0) } ?? ""
-      let rangePart = snap.estRangeKm.map { " (~\($0) km range)" } ?? ""
-      let fuelPart = String(
-        format: " Fuel remaining is %.1f L of %.0f L%@.",
-        snap.remainingFuelL, snap.tankCapacityL, rangePart)
+      let mins = max(0, Int((snap.rideDurationSec / 60).rounded()))
+      let avgPart = snap.rideAvgKmpl.map { String(format: ", %.1f km/L", $0) } ?? ""
+      let oilPart = l?.oilTempC.map { String(format: ", oil %.0f°C", $0) } ?? ""
+      let rangePart = snap.estRangeKm.map { ", safe range ~\($0) km" } ?? ""
       let milPart: String
-      if let milOn = snap.milOn {
-        milPart = milOn ? " Check engine light is on (\(snap.dtcCount ?? 0) codes)." : " No fault codes."
+      if let milOn = snap.milOn, milOn {
+        milPart = " Warning: \(snap.dtcCount ?? 0) fault codes."
       } else {
         milPart = ""
       }
       if snap.riding {
+        let distFormat = snap.rideDistanceKm < 1.0 ? "%.2f km" : "%.1f km"
+        let distText = String(format: distFormat, snap.rideDistanceKm)
         return DeterministicAnswer(
           intent: "ride_summary",
-          text: String(
-            format: "Ride so far: %.2f km in %d min%@.%@%@%@",
-            snap.rideDistanceKm, min, avgPart, oilPart, fuelPart, milPart))
+          text: "\(distText), \(mins) min\(avgPart)\(oilPart)\(rangePart).\(milPart)")
       }
       let livePart: String
       if let spd = l?.speedKmh, let rpm = l?.rpm {
-        livePart = "Currently \(Int(spd.rounded())) km/h at \(Int(rpm.rounded())) RPM."
+        livePart = "\(Int(spd.rounded())) km/h, \(Int(rpm.rounded())) RPM"
       } else {
-        livePart = "Connected to OBD2, not currently recording."
+        livePart = "OBD2 connected, not recording"
       }
-      return DeterministicAnswer(intent: "ride_summary", text: "\(livePart)\(oilPart)\(fuelPart)\(milPart)")
+      return DeterministicAnswer(
+        intent: "ride_summary",
+        text: "\(livePart)\(oilPart)\(rangePart).\(milPart)")
     }
 
     let metricTopicCount = [
@@ -504,7 +503,10 @@ enum DeterministicIntentRouter {
       return DeterministicAnswer(intent: "throttle", text: text)
     }
 
-    if matches("\\b(oil temp|oil temperature|engine temp|engine temperature|how hot)\\b", in: q) && words <= 10 {
+    if matches("\\b(oil temp|oil temperature|engine temp|engine temperature|how hot)\\b", in: q),
+       words <= 10,
+       !matches("\\b(growing|rising|falling|dropping|warming|heating|cooling|increasing|decreasing|spiking|climbing|getting hotter|getting colder|going up|going down|fast|slow|rate|change|changing)\\b", in: q)
+    {
       let text: String
       if snap.connected, let oil = l?.oilTempC {
         text = String(format: "Engine oil temperature is %.0f°C.", oil)
@@ -535,11 +537,11 @@ enum DeterministicIntentRouter {
     }
 
     if matches("\\b(range|fuel left|fuel remaining|tank|how much fuel)\\b", in: q) && words <= 10 {
-      let rangePart = snap.estRangeKm.map { " Estimated safe range is \($0) km." } ?? ""
+      let rangePart = snap.estRangeKm.map { " Conservative range ~\($0) km (reserve excluded)." } ?? ""
       return DeterministicAnswer(
         intent: "fuel",
         text: String(
-          format: "Estimated fuel remaining is %.1f L of %.0f L.%@",
+          format: "Fuel left: %.1f of %.0f L.%@",
           snap.remainingFuelL, snap.tankCapacityL, rangePart))
     }
 

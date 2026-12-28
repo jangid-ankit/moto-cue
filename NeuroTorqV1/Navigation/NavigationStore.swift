@@ -138,6 +138,9 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   @Published private(set) var poiError: String?
   @Published private(set) var placesFetchCount = 0
   @Published private(set) var classifiedPOIs: ClassifiedPOISet?
+  @Published private(set) var placeSuggestions: [PlaceAutocompleteSuggestion] = []
+  @Published private(set) var isSearchingPlaces = false
+  @Published private(set) var placeSearchError: String?
 
   /// Returns `false` while user speech, LLM generation, or TTS output is active.
   var isSpeechAllowed: (() -> Bool)?
@@ -157,6 +160,8 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   private var engine = NavigationEngine()
   private var poiCache: [String: (fetchedAt: Date, pois: [RoutePOI])] = [:]
   private var activeBrandFilter: String?
+  private var placeSearchTask: Task<Void, Never>?
+  private var placeSessionToken: String = UUID().uuidString
   private var routeGeneration: Int = 0
   private var routeTask: Task<Void, Never>?
   private var trafficRefreshTask: Task<Void, Never>?
@@ -164,6 +169,9 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   private var currentOrigin: RouteWaypoint?
   private var currentDestination: RouteWaypoint?
   private var lastLocation: CLLocation?
+  private var pendingOriginFixContinuation: CheckedContinuation<CLLocation?, Never>?
+  private var originFixTimeoutTask: Task<Void, Never>?
+  private var pendingDestinationRequest: (destination: RouteWaypoint, label: String?)?
   private var lastUiUpdateAt: Date = .distantPast
   private var lastTrafficRefreshAt: Date?
   private var deferredCueSlot = DeferredNavigationCueSlot()
@@ -212,6 +220,10 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   deinit {
     simTimer?.invalidate()
     watchdogTimer?.invalidate()
+    placeSearchTask?.cancel()
+    originFixTimeoutTask?.cancel()
+    pendingOriginFixContinuation?.resume(returning: nil)
+    pendingOriginFixContinuation = nil
     routeTask?.cancel()
     trafficRefreshTask?.cancel()
     locationManager.stopUpdatingLocation()
@@ -224,9 +236,29 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   func setNavTabVisible(_ visible: Bool) {
     guard isNavTabVisible != visible else { return }
     isNavTabVisible = visible
-    if isNavigationUIVisible {
-      flushPendingUiUpdate()
+    if visible {
+      warmOriginLocationIfNeeded()
+      if isNavigationUIVisible {
+        flushPendingUiUpdate()
+      }
     }
+  }
+
+  private func warmOriginLocationIfNeeded() {
+    guard !isNavigating, !isSimulating else { return }
+    let status = locationManager.authorizationStatus
+    guard status == .authorizedWhenInUse || status == .authorizedAlways else { return }
+    if let loc = lastLocation, loc.horizontalAccuracy >= 0, abs(loc.timestamp.timeIntervalSinceNow) <= 120 {
+      return
+    }
+    if let cached = locationManager.location,
+       cached.horizontalAccuracy >= 0,
+       abs(cached.timestamp.timeIntervalSinceNow) <= 120
+    {
+      lastLocation = cached
+      return
+    }
+    locationManager.requestLocation()
   }
 
   func setConsoleNavVisible(_ visible: Bool) {
@@ -295,6 +327,86 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
   }
 
+  // MARK: - Destination Autocomplete (Google Places API New)
+
+  func searchPlaces(query: String) {
+    placeSearchTask?.cancel()
+    placeSearchError = nil
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 2, !Self.looksLikeCoordinatePair(trimmed) else {
+      isSearchingPlaces = false
+      placeSuggestions = []
+      return
+    }
+    let token = placeSessionToken
+    let bias: RouteLatLng?
+    if let loc = lastLocation, loc.horizontalAccuracy >= 0, abs(loc.timestamp.timeIntervalSinceNow) <= 300 {
+      bias = RouteLatLng(loc.coordinate)
+    } else {
+      bias = nil
+    }
+    isSearchingPlaces = true
+    placeSearchTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 300_000_000)
+      guard let self, !Task.isCancelled else { return }
+      do {
+        let items = try await self.placesClient.autocompletePlaces(
+          query: trimmed,
+          locationBias: bias,
+          sessionToken: token
+        )
+        guard !Task.isCancelled else { return }
+        self.placeSuggestions = items
+        self.isSearchingPlaces = false
+      } catch {
+        guard !Task.isCancelled else { return }
+        self.placeSuggestions = []
+        self.placeSearchError = error.localizedDescription
+        self.isSearchingPlaces = false
+      }
+    }
+  }
+
+  func clearPlaceSuggestions() {
+    placeSearchTask?.cancel()
+    placeSearchTask = nil
+    placeSuggestions = []
+    placeSearchError = nil
+    isSearchingPlaces = false
+    placeSessionToken = UUID().uuidString
+  }
+
+  func startNavigationToPlace(_ suggestion: PlaceAutocompleteSuggestion) async {
+    placeSearchTask?.cancel()
+    placeSearchError = nil
+    isSearchingPlaces = true
+    let token = placeSessionToken
+    do {
+      let resolved = try await placesClient.fetchPlaceDetails(
+        placeId: suggestion.placeId,
+        sessionToken: token
+      )
+      clearPlaceSuggestions()
+      await startNavigation(
+        origin: nil,
+        destination: .coordinate(resolved.coordinate.coordinate),
+        label: resolved.name
+      )
+    } catch {
+      isSearchingPlaces = false
+      placeSearchError = error.localizedDescription
+    }
+  }
+
+  private static func looksLikeCoordinatePair(_ raw: String) -> Bool {
+    let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+    guard parts.count == 2,
+          let lat = Double(parts[0]),
+          let lng = Double(parts[1])
+    else { return false }
+    return (-90...90).contains(lat) && (-180...180).contains(lng)
+  }
+
   // MARK: - Route Lifecycle
 
   func startPreset(_ preset: NavigationPresetRoute) async {
@@ -319,22 +431,35 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     let resolvedOrigin: RouteWaypoint
     if let origin {
       resolvedOrigin = origin
-    } else if let lastLocation,
-              lastLocation.horizontalAccuracy >= 0,
-              abs(lastLocation.timestamp.timeIntervalSinceNow) <= 120
-    {
-      resolvedOrigin = .coordinate(lastLocation.coordinate)
+    } else if let fresh = freshOriginLocation() {
+      resolvedOrigin = .coordinate(fresh.coordinate)
     } else {
-      if locationManager.authorizationStatus == .notDetermined {
-        locationManager.requestWhenInUseAuthorization()
-      } else if locationManager.authorizationStatus == .authorizedWhenInUse
-        || locationManager.authorizationStatus == .authorizedAlways
-      {
-        locationManager.requestLocation()
+      let status = locationManager.authorizationStatus
+      if status == .denied || status == .restricted {
+        pendingDestinationRequest = nil
+        lastError = "Location permission off — enable it in iOS Settings or select a Mumbai preset."
+        return
       }
-      lastError = "No fresh origin GPS fix yet. Enable location or select a Mumbai preset."
-      return
+      if status == .notDetermined {
+        pendingDestinationRequest = (destination: destination, label: label)
+        locationManager.requestWhenInUseAuthorization()
+        lastError = "Allow Location access when prompted — routing will start automatically."
+        return
+      }
+      pendingDestinationRequest = nil
+      isFetchingRoute = true
+      let waited = await awaitFreshOriginFix(timeoutSeconds: 8.0)
+      isFetchingRoute = false
+      guard let waited else {
+        if lastError == nil {
+          lastError = "Could not get a GPS fix yet. Move outdoors or retry in a moment."
+        }
+        return
+      }
+      resolvedOrigin = .coordinate(waited.coordinate)
     }
+
+    pendingDestinationRequest = nil
 
     routeGeneration &+= 1
     let gen = routeGeneration
@@ -363,6 +488,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     destinationLabel = resolvedLabel
 
     activateRoute(primary, alternates: Array(routes.dropFirst()), resetCooldown: true)
+    telemetry.autoStartRideRecordingIfEnabled(trigger: "navigation")
     beginTrackingLoops()
     if !isSimulating {
       startRealLocationUpdatesIfAuthorized()
@@ -706,14 +832,23 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     Task { @MainActor [weak self] in
       guard let self else { return }
       self.locationAuthStatus = status
-      if (status == .authorizedWhenInUse || status == .authorizedAlways)
-        && self.isNavigating && !self.isSimulating
-      {
+      if status == .denied || status == .restricted {
+        self.pendingDestinationRequest = nil
+        return
+      }
+      guard status == .authorizedWhenInUse || status == .authorizedAlways else { return }
+      if self.lastError?.hasPrefix("Location ") == true || self.lastError?.hasPrefix("Allow Location") == true {
+        self.lastError = nil
+      }
+      guard !self.isSimulating else { return }
+      if let pending = self.pendingDestinationRequest, !self.isNavigating {
+        self.pendingDestinationRequest = nil
+        await self.startNavigation(origin: nil, destination: pending.destination, label: pending.label)
+      } else if self.isNavigating {
         self.enableBackgroundLocationIfSupported()
         self.locationManager.startUpdatingLocation()
-        if self.lastError?.hasPrefix("Location ") == true {
-          self.lastError = nil
-        }
+      } else if self.isNavTabVisible {
+        self.warmOriginLocationIfNeeded()
       }
     }
   }
@@ -728,6 +863,12 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     Task { @MainActor [weak self] in
       guard let self else { return }
       self.lastLocation = latest
+      if let cont = self.pendingOriginFixContinuation {
+        self.originFixTimeoutTask?.cancel()
+        self.originFixTimeoutTask = nil
+        self.pendingOriginFixContinuation = nil
+        cont.resume(returning: latest)
+      }
       guard self.isNavigating && !self.isSimulating else { return }
       self.applyLocationFix(NavigationLocationInput(
         coordinate: latest.coordinate,
@@ -744,13 +885,62 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       guard let self else { return }
       // Ignore CoreLocation errors while using desk simulation.
       guard !self.isSimulating else { return }
-      if let clErr = error as? CLError, clErr.code == .denied {
-        self.lastError = "Location permission off — enable in iOS Settings or tap Simulate for desk testing."
-        self.locationManager.stopUpdatingLocation()
-        return
+      if let clErr = error as? CLError {
+        if clErr.code == .denied {
+          self.lastError = "Location permission off — enable in iOS Settings or tap Simulate for desk testing."
+          self.locationManager.stopUpdatingLocation()
+          self.resolvePendingOriginFix(with: nil)
+          return
+        }
+        // `locationUnknown` is transient while GPS is still acquiring a fix.
+        if clErr.code == .locationUnknown && self.pendingOriginFixContinuation != nil {
+          return
+        }
       }
       self.lastError = "Location error: \(error.localizedDescription)"
+      self.resolvePendingOriginFix(with: nil)
     }
+  }
+
+  private func freshOriginLocation() -> CLLocation? {
+    if let lastLocation,
+       lastLocation.horizontalAccuracy >= 0,
+       abs(lastLocation.timestamp.timeIntervalSinceNow) <= 120
+    {
+      return lastLocation
+    }
+    if let cached = locationManager.location,
+       cached.horizontalAccuracy >= 0,
+       abs(cached.timestamp.timeIntervalSinceNow) <= 120
+    {
+      lastLocation = cached
+      return cached
+    }
+    return nil
+  }
+
+  private func awaitFreshOriginFix(timeoutSeconds: TimeInterval) async -> CLLocation? {
+    if let fresh = freshOriginLocation() {
+      return fresh
+    }
+    resolvePendingOriginFix(with: nil)
+    return await withCheckedContinuation { continuation in
+      pendingOriginFixContinuation = continuation
+      originFixTimeoutTask = Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+        guard !Task.isCancelled else { return }
+        self?.resolvePendingOriginFix(with: nil)
+      }
+      locationManager.requestLocation()
+    }
+  }
+
+  private func resolvePendingOriginFix(with location: CLLocation?) {
+    originFixTimeoutTask?.cancel()
+    originFixTimeoutTask = nil
+    let cont = pendingOriginFixContinuation
+    pendingOriginFixContinuation = nil
+    cont?.resume(returning: location)
   }
 
   // MARK: - Private Internals

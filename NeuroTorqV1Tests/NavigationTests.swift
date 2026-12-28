@@ -657,4 +657,105 @@ final class NavigationTests: XCTestCase {
     XCTAssertEqual(NavigationEngine.roundMetersForSpeech(0), 0)
     XCTAssertEqual(NavigationEngine.roundMetersForSpeech(999), 950)
   }
+
+  func testGooglePlacesAutocompleteAndPlaceDetailsRequestsAndParsing() async throws {
+    let seenURLs = LockBox<[URL]>([])
+    let client = GooglePlacesClient(
+      apiKeyLoader: { "test-places-key" },
+      bundleIdentifier: "com.ankit.neurotorq",
+      dataLoader: { request in
+        guard let url = request.url else { throw URLError(.badURL) }
+        seenURLs.withLock { $0.append(url) }
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Goog-Api-Key"), "test-places-key")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"), "com.ankit.neurotorq")
+
+        if url == GooglePlacesClient.autocompleteEndpoint {
+          XCTAssertEqual(request.httpMethod, "POST")
+          XCTAssertEqual(request.value(forHTTPHeaderField: "X-Goog-FieldMask"), GooglePlacesClient.autocompleteFieldMask)
+          let body = try JSONDecoder().decode(PlacesAutocompleteRequest.self, from: request.httpBody!)
+          XCTAssertEqual(body.input, "Nandi Hills")
+          XCTAssertEqual(body.languageCode, "en-IN")
+          XCTAssertEqual(body.includedRegionCodes, ["IN"])
+          XCTAssertEqual(body.sessionToken, "sess-123")
+          XCTAssertEqual(body.locationBias?.circle.center.latitude, 13.0)
+
+          let json = """
+          {
+            "suggestions": [
+              {
+                "placePrediction": {
+                  "placeId": "ChIJNandi123",
+                  "text": { "text": "Nandi Hills, Karnataka, India" },
+                  "structuredFormat": {
+                    "mainText": { "text": "Nandi Hills" },
+                    "secondaryText": { "text": "Karnataka, India" }
+                  }
+                }
+              },
+              {
+                "placePrediction": {
+                  "placeId": "",
+                  "text": { "text": "Invalid empty id" }
+                }
+              }
+            ]
+          }
+          """
+          let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+          return (Data(json.utf8), resp)
+        } else {
+          XCTAssertEqual(request.httpMethod, "GET")
+          XCTAssertEqual(request.value(forHTTPHeaderField: "X-Goog-FieldMask"), GooglePlacesClient.placeDetailsFieldMask)
+          XCTAssertTrue(url.absoluteString.contains("ChIJNandi123"))
+          XCTAssertTrue(url.absoluteString.contains("sessionToken=sess-123"))
+          XCTAssertTrue(url.absoluteString.contains("languageCode=en-IN"))
+
+          let json = """
+          {
+            "id": "ChIJNandi123",
+            "displayName": { "text": "Nandi Hills" },
+            "location": { "latitude": 13.3702, "longitude": 77.6835 }
+          }
+          """
+          let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+          return (Data(json.utf8), resp)
+        }
+      }
+    )
+
+    let suggestions = try await client.autocompletePlaces(
+      query: "Nandi Hills",
+      locationBias: RouteLatLng(latitude: 13.0, longitude: 77.6),
+      sessionToken: "sess-123"
+    )
+    XCTAssertEqual(suggestions.count, 1)
+    XCTAssertEqual(suggestions[0].placeId, "ChIJNandi123")
+    XCTAssertEqual(suggestions[0].primaryText, "Nandi Hills")
+    XCTAssertEqual(suggestions[0].secondaryText, "Karnataka, India")
+
+    let details = try await client.fetchPlaceDetails(
+      placeId: "ChIJNandi123",
+      sessionToken: "sess-123"
+    )
+    XCTAssertEqual(details.name, "Nandi Hills")
+    XCTAssertEqual(details.coordinate.latitude, 13.3702, accuracy: 0.0001)
+    XCTAssertEqual(details.coordinate.longitude, 77.6835, accuracy: 0.0001)
+    XCTAssertEqual(seenURLs.value.count, 2)
+  }
+}
+
+private final class LockBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var storage: Value
+  init(_ value: Value) { self.storage = value }
+  func withLock<R>(_ body: (inout Value) -> R) -> R {
+    lock.lock()
+    defer { lock.unlock() }
+    return body(&storage)
+  }
+  var value: Value {
+    lock.lock()
+    defer { lock.unlock() }
+    return storage
+  }
 }

@@ -11,6 +11,7 @@ struct VoiceAndComputeSettingsSheet: View {
   @Environment(\.colorScheme) private var colorScheme
   @State private var pendingSwitchToMetal = false
   @AppStorage("lab.pipeline.autoLoadOnLaunch") private var autoLoadOnLaunch: Bool = false
+  @AppStorage(TelemetryStore.autoRecordRideKey) private var autoRecordRideCSV: Bool = false
   @AppStorage("ui.showTimingDetails") private var showTimingDetails: Bool = false
   @AppStorage("ui.developerLabEnabled") private var developerLabEnabled: Bool = false
   @AppStorage(AppAppearance.storageKey) private var appearanceRaw: String = AppAppearance.system.rawValue
@@ -150,6 +151,15 @@ struct VoiceAndComputeSettingsSheet: View {
       }
 
       Toggle("Auto-Load on Launch", isOn: $autoLoadOnLaunch)
+      Toggle(isOn: $autoRecordRideCSV) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Auto-Record Ride CSV")
+          Text("Starts logging automatically when OBD2 begins polling or navigation starts.")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
     }
   }
 
