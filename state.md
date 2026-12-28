@@ -1,6 +1,6 @@
 # Project State — `neurotorq-ai-v1`
 
-Last updated: **2026-12-28** (branch `feature/navigation`, commit `c368fff` + efficiency/power profiling plan)
+Last updated: **2026-12-28** (branch `main`, merged from `feature/navigation` after P0/P1 perf fixes `0c1de99`, 42/42 XCTests passing)
 
 ## 1. Goal & Scope
 **Pure-Swift iOS motorcycle riding voice assistant** combining:
@@ -217,7 +217,30 @@ Saved under `/Users/Ankit/.gemini/antigravity/brain/9ce83925-a25d-4914-948c-2943
 
 ---
 
-## 6. Critical Technical Gotchas (Do Not Regress)
+## 6. Planned Next — Live Ride with Navigation (Transcript + CSV Evaluation)
+
+The user has recorded a **real live motorcycle ride with navigation enabled**, producing two files to be provided in the next AI session:
+- **Conversation transcript (`.md`)** — voice turns, STT transcripts, Fast-Path vs LLM routing, latencies, TTS/nav cues, errors/filler fragments.
+- **Ride telemetry log (`.csv`)** — live OBD2 ride recording from `OBD2RideLogger` (timestamps, RPM, speed, MAP, TPS, oil temp, fuel metrics, errors/gaps).
+
+### What to Audit & Test in the Next Session
+1. **Transcript Review (`.md`)**:
+   - Check **STT accuracy** (especially bike/nav terms, road/destination names, noise robustness, and dynamic keyterms).
+   - Verify **`DeterministicIntentRouter` Fast-Path coverage** vs unnecessary LLM fallbacks (check misrouted intents, false positives, filler fragments, and `current_time` / `nav_*` / `ride_*` / POI queries).
+   - Inspect **proactive navigation cue behavior** (turn timing, curve alerts / double-announcements near intersections, flyover/jam alerts, `DeferredNavigationCueSlot` arbitration, preemptions, mute handling).
+   - Check **response quality, conciseness, latency (`TTFA` / `STT` / `TTFT` / `tok/s`), RAM, thermal state**, and any compute switches (`GPU↔CPU`) or errors/raw HTTP leaks.
+2. **Telemetry Log Review (`.csv`)**:
+   - Check polling rate stability (`sweepHz`), sample gaps/dropouts/BLE reconnects, error counts, and `OBD2RideLogger` timestamp monotonicity.
+   - Cross-reference **CSV telemetry vs spoken answers** in the `.md` transcript at matching timestamps (RPM, speed, avg/max speed, distance, oil temp, fuel/range estimates) to verify `TelemetryRingBuffer`, `TripStatsAccumulator`, and `BikePromptFormatter` accuracy.
+   - Check for anomalies (negative/spike values, stale speed vs GPS, fuel model sanity).
+3. **Output & Next Fixes**:
+   - Summarize defects ranked by impact, add regression XCTests for any router/formatter/nav/telemetry bugs found, apply targeted fixes, and verify on unlocked `A18`.
+
+> **Build note:** The last command run on `A18` was `xcodebuild test` (which installs the **Debug** build). Reinstall the **Release** build before the next live ride or battery soak.
+
+---
+
+## 7. Critical Technical Gotchas (Do Not Regress)
 1. **Keep `systemPrompt` static for prefix caching**: Never inject live OBD2 or navigation values into `LLMConfig.systemPrompt` (that busts `LlamaLFM3Backend`'s `cachedStateBytes` and forces a ~1.5–2 s re-prefill). Always inject `LIVE BIKE STATUS` / `NAVIGATION_JSON` / `POIS_*` / `LAST Xs STATS` / `RECENT SAVED RIDES` ephemerally via `turnContext`.
 2. **Metal `Error 6` lock safety**: Never invoke `LlamaLFM3Backend` with `n_gpu > 0` while backgrounded/locked. Always quiesce via `unload()` + `llama_synchronize` before suspending or switching to `n_gpu = 0`. Acquire `LLMSession`'s single shared `BackgroundTaskLease` synchronously on real background/lock notifications (`didEnterBackground`, `protectedDataWillBecomeUnavailable`, `scenePhase == .background`) and keep it held until `isLoading == false && isSwitchingCompute == false && pendingRuntimeAction == nil`. Check `pendingRuntimeAction` before `prewarm()` so locking mid-load skips Metal prefill.
 3. **CallKit vs `StreamingAudioPlayer` ownership**: In `ENT On-Demand`, `VoiceSessionCoordinator` owns `AVAudioSession` activation/deactivation; pass `configureAudioSession: false` into `STTSession.startRecording` and `TTSSession.openLiveStream`. Idle proactive nav cues briefly activate `.playback` / `.spokenAudio` with `[.duckOthers]` (never CallKit) and deactivate afterward. Always wait `~250 ms` acoustic tail after `player.waitUntilDrained()` before reopening mic.
