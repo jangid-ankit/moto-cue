@@ -1,6 +1,6 @@
 # Project State — `neurotorq-ai-v1`
 
-Last updated: **2026-12-28** (branch `feature/navigation`, full UI consistency & code audit fix batch on top of `3eed01d`)
+Last updated: **2026-12-28** (branch `feature/navigation`, commit `c368fff` + efficiency/power profiling plan)
 
 ## 1. Goal & Scope
 **Pure-Swift iOS motorcycle riding voice assistant** combining:
@@ -167,20 +167,40 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 
 ---
 
-## 5. Planned Next — Run Tests, Commit Audit Batch & On-Device Checks
+## 5. Planned Next — Efficiency, Power & Resource Profiling (Mock-Only)
 
-1. **Open On-Device Checks & Deferred Cleanup**:
-   - Run the open on-device checks below on the newly installed Release build.
-   - Optional: replace pre-existing invalid SF Symbol `"figure.motorcycling"` in `LeanRideView.swift` (flagged in runtime log).
-2. **Deferred Low-Risk Cleanup (Optional)**:
-   - Migrate `lock()`/`unlock()` → `withLock` in `MoonshineTTSBackend.swift` and `PhononTTSBackend.swift` (last remaining Swift 6 async-locking warnings in Release build).
-   - Extract shared HTTP helper between `GoogleRoutesClient` & `GooglePlacesClient`; cap unbounded session history arrays (`STTSession.lines`, `LLMSession.results`, `pipelineTurns`, `TTSSession.results`); streaming tail-read in `RideStorage.inspectRideCsvTail`; ring-buffer `MicAudioPump` pre-roll; check curve suppression near intersection turns if live rides double-announce `TURN_RIGHT` + `curve`.
+Goal: Profile **CPU, RAM, leaks, SwiftUI redraws, audio/GPU/ANE rails, thermal, and power consumption** using **OBD2 Mock Ride + Simulated GPS Nav** (no bike needed) to identify concrete optimization targets.
 
-### Open On-Device Checks Pending
-- **Mic Only Lock → Unlock → Lock Re-Test (Release build)**: Confirm 5 s floating Metal prompt, `Fast Metal` outlined-amber + `CPU (pref: M)` when ignored, and voice recognition on Lock #2 (if voice still doesn't register, capture **`Voice & Compute → Runtime Status → Mic`** and **`Switch History`** lines).
-- **Zero-GPU → Fast Metal & Disabled Contrast (Release build)**: Confirm no `"Running on CPU…"` flash/shift during switch, and inspect disabled button legibility in both Light and Dark modes.
-- **Selective Load & Idle-BG Unload**: Load `LFM3` in **Lab** → tap **Load All** (confirm LLM stays resident); flip `fp16` ↔ `fp32` (confirm only TTS reloads); test Control Center swipe (0 switches) and idle lock (`Unloaded · Entered Background`, then lazy reload via **Mic Only** or **Start Ride Voice**).
-- **Places API (New) Search Along Route**: Verify live `"shopping mall"` and `"bathroom"` queries after `travelMode: "DRIVE"` fix in `bc57274` (confirm `places.googleapis.com` is enabled on the Google Cloud API key).
+### Automation Split (`xcrun xctrace` Confirmed Available)
+- **Automated by agent (CLI)**: `xcrun xctrace record` against `A18 (27.3.1)` (`00008140-0011395E3430801C`) — available templates include `Power Profiler`, `Time Profiler`, `SwiftUI`, `Animation Hitches`, `Allocations`, `Leaks`, `Audio System Trace`, `Metal System Trace`, `Core ML`, `Activity Monitor`, and `System Trace`. Agent can start/stop timed recordings, export `.trace` tables via `xcrun xctrace export`, and summarize top hotspots, wakeups, SwiftUI body counts, memory growth, and power rails.
+- **Manual by user**: Driving app UI/scenarios during each 60–90 s window (Mock Ride, Load All, Start Ride Voice, speaking turns, screen lock/unlock, mode switches), and unplugging USB for any true battery-%/thermal soak (charging masks battery drain and adds heat).
+- **Workflow**: User says *"Ready for Sx"* → agent starts `xctrace` → user performs scenario → agent stops, exports, and reports optimization findings.
+
+### Test Scenarios (60–90 s steady-state windows each)
+1. **S1 — Cold Idle Baseline**: Launch app, leave on `Ride` tab with models unloaded and nothing running (verifies ~0% idle CPU, flat RAM, zero stray timers).
+2. **S2 — Mock OBD2 + Simulated Nav (Voice Off)**: Run `Mock Ride` (~5 Hz) + Mumbai preset `Simulate` (~5 Hz); capture `Ride` tab, `Nav` tab, and landscape `LiveConsoleView` (OLED Dark vs Light) to measure `uiTick` throttling, sim loop overhead, and SwiftUI diffs.
+3. **S3 — Always-On Gated Listening (Silent Room + Mock + Nav Sim)**: Capture unlocked (90 s) and screen-locked (90 s) to isolate continuous `AVAudioEngine` duplex tap, converter allocations, RMS gate, and `MoonshineVoice` 1T ORT idle cost.
+4. **S4 — ENT On-Demand Idle vs Active Turns (Mock + Nav Sim)**: Capture armed idle (`ENT Ready`, mic off, 90 s), then 3–5 mixed Fast-Path + LLM turns comparing **Zero-GPU (CPU)** vs **Fast Metal (GPU)** with `Phonon 31m` ANE `fp16` (measures idle savings and energy-per-turn / RAM / thermal).
+5. **S5 — Lock/Unlock & Load/Unload Churn**: 2× idle lock/unlock (`Unloaded · Entered Background` → lazy reload) + 2× `Mic Only` lock→unlock→lock to verify leak-free teardown, zero GPU errors, and flat post-churn RAM.
+6. **S6 — Unplugged Thermal & Battery Soak (15–30 min, optional)**: Unplugged mock ride + nav sim locked (comparing Always-On vs ENT On-Demand) for real battery % drain & thermal behavior without USB charging noise.
+
+### Trace Passes (Keep Overhead Isolated)
+- **Pass A (Power & CPU)**: `Power Profiler` (standalone first for clean rails), then `Time Profiler` + `Activity Monitor` across S1–S4.
+- **Pass B (UI Efficiency)**: `SwiftUI` + `Animation Hitches` on S2 (catch unnecessary body evaluations on `Ride`, `Nav`, and `LiveConsoleView`).
+- **Pass C (Memory & Leaks)**: `Allocations` + `Leaks` across S4–S5 (check history arrays, pre-roll/audio buffers, retain cycles).
+- **Pass D (Audio / GPU / ANE)**: `Audio System Trace` on S3; `Metal System Trace` / `Core ML` on S4 (Fast Metal vs Zero-GPU + Phonon ANE).
+
+### Key Metrics & Optimization Triggers
+- **S1 Idle**: Target `< 2%` CPU, flat RAM, minimal wakeups.
+- **S2 Mock + Nav**: Target `< 10%` avg CPU; no root-view SwiftUI diff storms at 5 Hz.
+- **S3 vs S4 Idle**: Quantify exact CPU % / power rail savings of `ENT On-Demand` vs `Always-On Gated` (plus tap buffer reuse opportunity).
+- **S4 Turns**: Energy/CPU/RAM/thermal comparison of **Zero-GPU** vs **Fast Metal** per spoken turn.
+- **S5 Churn**: 0 leaks; RAM returns near baseline after unload.
+
+### Deferred Low-Risk Cleanup (Optional, Post-Profiling)
+- Replace pre-existing invalid SF Symbol `"figure.motorcycling"` in `LeanRideView.swift` (flagged in runtime log).
+- Migrate `lock()`/`unlock()` → `withLock` in `MoonshineTTSBackend.swift` and `PhononTTSBackend.swift` (last remaining Swift 6 async-locking warnings in Release build).
+- Extract shared HTTP helper between `GoogleRoutesClient` & `GooglePlacesClient`; cap unbounded session history arrays (`STTSession.lines`, `LLMSession.results`, `pipelineTurns`, `TTSSession.results`); streaming tail-read in `RideStorage.inspectRideCsvTail`; ring-buffer `MicAudioPump` pre-roll; check curve suppression near intersection turns if live rides double-announce `TURN_RIGHT` + `curve`.
 
 ---
 
