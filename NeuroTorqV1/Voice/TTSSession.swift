@@ -33,6 +33,7 @@ final class TTSSession: ObservableObject {
   }
 
   @Published private(set) var loadedBackend: TTSBackendKind?
+  @Published private(set) var loadedPhononMimiMode: PhononMimiMode?
   @Published private(set) var isLoading: Bool = false
   @Published private(set) var isSpeaking: Bool = false
   @Published private(set) var isSweeping: Bool = false
@@ -81,6 +82,7 @@ final class TTSSession: ObservableObject {
       }
       backend = instance
       loadedBackend = kind
+      loadedPhononMimiMode = kind == .phonon31mANE ? phononMimiMode : nil
       availableVoices = loaded.voices
       if !loaded.voices.contains(selectedVoice), let first = loaded.voices.first {
         selectedVoice = first
@@ -108,6 +110,7 @@ final class TTSSession: ObservableObject {
     }
     backend = nil
     loadedBackend = nil
+    loadedPhononMimiMode = nil
     currentMemoryMB = MemorySampler.currentFootprintMB()
   }
 

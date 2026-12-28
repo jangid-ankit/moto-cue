@@ -357,4 +357,148 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertEqual(SystemPromptPreset.matching(SystemPromptPreset.generalAssistantPrompt), .general)
     XCTAssertEqual(SystemPromptPreset.matching("Custom prompt text"), .custom)
   }
+
+  func testStackLoadPlanSelectiveReloadAndDrift() {
+    // Only LFM3 loaded from Lab -> Load All skips LLM and loads only STT + TTS
+    let llmAlreadyLoaded = StackLoadPlan.compute(
+      forceReload: false,
+      sttReady: false, sttLoadedModel: nil, sttSelectedModel: .smallStreaming,
+      sttLoadedSingleThreadORT: false, sttSingleThreadORT: true,
+      llmReady: true, llmLoadedBackend: .llamaLFM3Q4_0, llmSelectedBackend: .llamaLFM3Q4_0,
+      llmActiveGpuLayers: 99, llmTargetGpuLayers: 99,
+      llmLoadedCpuThreads: 4, llmCpuThreads: 4,
+      ttsReady: false, ttsLoadedBackend: nil, ttsSelectedBackend: .phonon31mANE,
+      ttsLoadedPhononMimiMode: nil, ttsPhononMimiMode: .fp16Fused
+    )
+    XCTAssertEqual(llmAlreadyLoaded, StackLoadPlan(stt: .load, llm: .skip, tts: .load))
+    XCTAssertTrue(llmAlreadyLoaded.needsAnyAction)
+
+    // Everything ready and matching -> no action needed (button reads Reload)
+    let allReady = StackLoadPlan.compute(
+      forceReload: false,
+      sttReady: true, sttLoadedModel: .smallStreaming, sttSelectedModel: .smallStreaming,
+      sttLoadedSingleThreadORT: true, sttSingleThreadORT: true,
+      llmReady: true, llmLoadedBackend: .llamaLFM3Q4_0, llmSelectedBackend: .llamaLFM3Q4_0,
+      llmActiveGpuLayers: 99, llmTargetGpuLayers: 99,
+      llmLoadedCpuThreads: 4, llmCpuThreads: 4,
+      ttsReady: true, ttsLoadedBackend: .phonon31mANE, ttsSelectedBackend: .phonon31mANE,
+      ttsLoadedPhononMimiMode: .fp16Fused, ttsPhononMimiMode: .fp16Fused
+    )
+    XCTAssertEqual(allReady, StackLoadPlan(stt: .skip, llm: .skip, tts: .skip))
+    XCTAssertFalse(allReady.needsAnyAction)
+
+    // Only n_gpu differs -> hot-switch LLM without touching STT or TTS
+    let gpuDrift = StackLoadPlan.compute(
+      forceReload: false,
+      sttReady: true, sttLoadedModel: .smallStreaming, sttSelectedModel: .smallStreaming,
+      sttLoadedSingleThreadORT: true, sttSingleThreadORT: true,
+      llmReady: true, llmLoadedBackend: .llamaLFM3Q4_0, llmSelectedBackend: .llamaLFM3Q4_0,
+      llmActiveGpuLayers: 99, llmTargetGpuLayers: 0,
+      llmLoadedCpuThreads: 4, llmCpuThreads: 4,
+      ttsReady: true, ttsLoadedBackend: .phonon31mANE, ttsSelectedBackend: .phonon31mANE,
+      ttsLoadedPhononMimiMode: .fp16Fused, ttsPhononMimiMode: .fp16Fused
+    )
+    XCTAssertEqual(gpuDrift, StackLoadPlan(stt: .skip, llm: .switchGpuLayers(0), tts: .skip))
+
+    // Phonon mimi precision drift -> reload TTS only
+    let mimiDrift = StackLoadPlan.compute(
+      forceReload: false,
+      sttReady: true, sttLoadedModel: .smallStreaming, sttSelectedModel: .smallStreaming,
+      sttLoadedSingleThreadORT: true, sttSingleThreadORT: true,
+      llmReady: true, llmLoadedBackend: .llamaLFM3Q4_0, llmSelectedBackend: .llamaLFM3Q4_0,
+      llmActiveGpuLayers: 99, llmTargetGpuLayers: 99,
+      llmLoadedCpuThreads: 4, llmCpuThreads: 4,
+      ttsReady: true, ttsLoadedBackend: .phonon31mANE, ttsSelectedBackend: .phonon31mANE,
+      ttsLoadedPhononMimiMode: .fp16Fused, ttsPhononMimiMode: .fp32
+    )
+    XCTAssertEqual(mimiDrift, StackLoadPlan(stt: .skip, llm: .skip, tts: .load))
+
+    // cpuThreads drift -> reload LLM only; ORT drift -> reload STT only
+    let threadAndOrtDrift = StackLoadPlan.compute(
+      forceReload: false,
+      sttReady: true, sttLoadedModel: .smallStreaming, sttSelectedModel: .smallStreaming,
+      sttLoadedSingleThreadORT: true, sttSingleThreadORT: false,
+      llmReady: true, llmLoadedBackend: .llamaLFM3Q4_0, llmSelectedBackend: .llamaLFM3Q4_0,
+      llmActiveGpuLayers: 0, llmTargetGpuLayers: 0,
+      llmLoadedCpuThreads: 4, llmCpuThreads: 6,
+      ttsReady: true, ttsLoadedBackend: .phonon31mANE, ttsSelectedBackend: .phonon31mANE,
+      ttsLoadedPhononMimiMode: .fp16Fused, ttsPhononMimiMode: .fp16Fused
+    )
+    XCTAssertEqual(threadAndOrtDrift, StackLoadPlan(stt: .load, llm: .load(0), tts: .skip))
+
+    // forceReload -> reloads all 3
+    let forced = StackLoadPlan.compute(
+      forceReload: true,
+      sttReady: true, sttLoadedModel: .smallStreaming, sttSelectedModel: .smallStreaming,
+      sttLoadedSingleThreadORT: true, sttSingleThreadORT: true,
+      llmReady: true, llmLoadedBackend: .llamaLFM3Q4_0, llmSelectedBackend: .llamaLFM3Q4_0,
+      llmActiveGpuLayers: 99, llmTargetGpuLayers: 99,
+      llmLoadedCpuThreads: 4, llmCpuThreads: 4,
+      ttsReady: true, ttsLoadedBackend: .phonon31mANE, ttsSelectedBackend: .phonon31mANE,
+      ttsLoadedPhononMimiMode: .fp16Fused, ttsPhononMimiMode: .fp16Fused
+    )
+    XCTAssertEqual(forced, StackLoadPlan(stt: .load, llm: .load(99), tts: .load))
+  }
+
+  func testBackgroundLLMActionAndUnlockMetalPromptPolicy() {
+    // Idle background with Metal resident -> unload instead of reloading CPU
+    XCTAssertEqual(
+      RideVoicePolicy.backgroundLLMAction(
+        hasOrLoadingGGUF: true, activeRuntimeGpuLayers: 99, savedGpuLayers: 99,
+        isLoadingOrSwitching: false, isRideArmed: false, isMicRecording: false,
+        autoSwitchOnBackground: true),
+      .unloadIdle)
+
+    // Idle background already on CPU (Zero-GPU user) -> do nothing
+    XCTAssertEqual(
+      RideVoicePolicy.backgroundLLMAction(
+        hasOrLoadingGGUF: true, activeRuntimeGpuLayers: 0, savedGpuLayers: 0,
+        isLoadingOrSwitching: false, isRideArmed: false, isMicRecording: false,
+        autoSwitchOnBackground: true),
+      .none)
+
+    // Active ride or Mic Only with Metal resident -> switch to CPU
+    XCTAssertEqual(
+      RideVoicePolicy.backgroundLLMAction(
+        hasOrLoadingGGUF: true, activeRuntimeGpuLayers: 99, savedGpuLayers: 99,
+        isLoadingOrSwitching: false, isRideArmed: true, isMicRecording: false,
+        autoSwitchOnBackground: true),
+      .switchToCPU)
+    XCTAssertEqual(
+      RideVoicePolicy.backgroundLLMAction(
+        hasOrLoadingGGUF: true, activeRuntimeGpuLayers: 99, savedGpuLayers: 99,
+        isLoadingOrSwitching: false, isRideArmed: false, isMicRecording: true,
+        autoSwitchOnBackground: true),
+      .switchToCPU)
+
+    // Mid-load while idle with Metal preference -> unloadIdle so Metal prewarm is skipped
+    XCTAssertEqual(
+      RideVoicePolicy.backgroundLLMAction(
+        hasOrLoadingGGUF: true, activeRuntimeGpuLayers: 99, savedGpuLayers: 99,
+        isLoadingOrSwitching: true, isRideArmed: false, isMicRecording: false,
+        autoSwitchOnBackground: true),
+      .unloadIdle)
+
+    // Unlock prompt shown only when Auto-Switch ON, saved Metal, resident GGUF currently on CPU
+    XCTAssertTrue(
+      RideVoicePolicy.shouldOfferMetalSwitchOnUnlock(
+        autoSwitchOnBackground: true, savedGpuLayers: 99, hasLoadedGGUF: true,
+        activeRuntimeGpuLayers: 0, isLoadingOrSwitching: false, isGenerating: false))
+    XCTAssertFalse(
+      RideVoicePolicy.shouldOfferMetalSwitchOnUnlock(
+        autoSwitchOnBackground: true, savedGpuLayers: 99, hasLoadedGGUF: false,
+        activeRuntimeGpuLayers: 0, isLoadingOrSwitching: false, isGenerating: false))
+    XCTAssertFalse(
+      RideVoicePolicy.shouldOfferMetalSwitchOnUnlock(
+        autoSwitchOnBackground: false, savedGpuLayers: 99, hasLoadedGGUF: true,
+        activeRuntimeGpuLayers: 0, isLoadingOrSwitching: false, isGenerating: false))
+    XCTAssertFalse(
+      RideVoicePolicy.shouldOfferMetalSwitchOnUnlock(
+        autoSwitchOnBackground: true, savedGpuLayers: 0, hasLoadedGGUF: true,
+        activeRuntimeGpuLayers: 0, isLoadingOrSwitching: false, isGenerating: false))
+    XCTAssertFalse(
+      RideVoicePolicy.shouldOfferMetalSwitchOnUnlock(
+        autoSwitchOnBackground: true, savedGpuLayers: 99, hasLoadedGGUF: true,
+        activeRuntimeGpuLayers: 99, isLoadingOrSwitching: false, isGenerating: false))
+  }
 }

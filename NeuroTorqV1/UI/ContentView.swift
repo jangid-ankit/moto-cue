@@ -96,6 +96,11 @@ struct ContentView: View {
       )
       .preferredColorScheme(consoleAlwaysDark ? .dark : selectedAppearance.colorScheme)
     }
+    .overlay(alignment: .top) {
+      MetalSwitchPromptBanner(rideVoice: app.rideVoice)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+    }
     .preferredColorScheme(selectedAppearance.colorScheme)
   }
 }

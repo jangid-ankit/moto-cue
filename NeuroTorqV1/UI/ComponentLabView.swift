@@ -209,7 +209,8 @@ private struct LLMLabPane: View {
           Button("Send") {
             Task { await llm.sendCustomPrompt(telemetry: telemetry) }
           }
-          .buttonStyle(.borderedProminent)
+          .font(.subheadline.weight(.semibold))
+          .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
           .disabled(!llm.isReady || llm.isGenerating)
         }
         if !llm.streamingText.isEmpty {

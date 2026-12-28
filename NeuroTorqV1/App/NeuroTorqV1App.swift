@@ -45,6 +45,34 @@ final class AppContainer: ObservableObject {
     stt.isReadyForMic && llm.isReady && tts.isReady
   }
 
+  func stackLoadPlan(forceReload: Bool = false) -> StackLoadPlan {
+    let layers = RideVoicePolicy.effectiveGpuLayers(
+      savedGpuLayers: llm.nGpuLayers,
+      isRideArmed: rideVoice.isRideVoiceArmed,
+      autoSwitchOnBackground: rideVoice.autoSwitchComputeOnBackground,
+      isAppActive: UIApplication.shared.applicationState == .active)
+    return StackLoadPlan.compute(
+      forceReload: forceReload,
+      sttReady: stt.isReadyForMic,
+      sttLoadedModel: stt.loadedModel,
+      sttSelectedModel: stt.selectedModel,
+      sttLoadedSingleThreadORT: stt.loadedSingleThreadORT,
+      sttSingleThreadORT: stt.singleThreadORT,
+      llmReady: llm.isReady,
+      llmLoadedBackend: llm.loadedBackend,
+      llmSelectedBackend: llm.selectedBackend,
+      llmActiveGpuLayers: llm.activeRuntimeGpuLayers,
+      llmTargetGpuLayers: layers,
+      llmLoadedCpuThreads: llm.loadedCpuThreads,
+      llmCpuThreads: llm.cpuThreads,
+      ttsReady: tts.isReady,
+      ttsLoadedBackend: tts.loadedBackend,
+      ttsSelectedBackend: tts.selectedBackend,
+      ttsLoadedPhononMimiMode: tts.loadedPhononMimiMode,
+      ttsPhononMimiMode: tts.phononMimiMode
+    )
+  }
+
   var hasMissingRequiredAssets: Bool {
     guard hasCheckedAssets else { return false }
     let sttMissing = !stt.cachedModels.contains(stt.selectedModel)
@@ -72,22 +100,20 @@ final class AppContainer: ObservableObject {
     hasCheckedAssets = true
   }
 
-  func loadAllModels() async {
+  func loadAllModels(forceReload: Bool = false) async {
     guard !isAnyLoading else { return }
     prepareError = nil
-    let layers = RideVoicePolicy.effectiveGpuLayers(
-      savedGpuLayers: llm.nGpuLayers,
-      isRideArmed: rideVoice.isRideVoiceArmed,
-      autoSwitchOnBackground: rideVoice.autoSwitchComputeOnBackground,
-      isAppActive: UIApplication.shared.applicationState == .active)
-    async let sttTask: Void = stt.loadSelectedModel()
-    async let llmTask: Void = llm.loadSelectedBackend(runtimeGpuLayersOverride: layers)
-    async let ttsTask: Void = tts.loadSelectedBackend()
+    let plan = stackLoadPlan(forceReload: forceReload)
+    guard plan.needsAnyAction else { return }
+
+    async let sttTask: Void = runSTTPlan(plan.stt)
+    async let llmTask: Void = runLLMPlan(plan.llm)
+    async let ttsTask: Void = runTTSPlan(plan.tts)
     _ = await (sttTask, llmTask, ttsTask)
   }
 
   func downloadAndPrepareAll() async {
-    guard !isPreparingStack else { return }
+    guard !isPreparingStack && !isAnyLoading else { return }
     isPreparingStack = true
     prepareError = nil
     prepareStatus = "Downloading & preparing voice stack…"
@@ -96,16 +122,16 @@ final class AppContainer: ObservableObject {
       refreshAssetStatus()
     }
 
-    let layers = RideVoicePolicy.effectiveGpuLayers(
-      savedGpuLayers: llm.nGpuLayers,
-      isRideArmed: rideVoice.isRideVoiceArmed,
-      autoSwitchOnBackground: rideVoice.autoSwitchComputeOnBackground,
-      isAppActive: UIApplication.shared.applicationState == .active)
+    let plan = stackLoadPlan(forceReload: false)
+    guard plan.needsAnyAction else {
+      prepareStatus = "Voice stack ready."
+      return
+    }
 
-    // Download & load STT, TTS, and (GGUF download -> LLM load) concurrently.
-    async let sttTask: Void = stt.loadSelectedModel()
-    async let ttsTask: Void = tts.loadSelectedBackend()
-    let llmOk = await downloadAndLoadLLM(runtimeGpuLayers: layers)
+    // Download & load only missing or drifted STT, TTS, and LLM components concurrently.
+    async let sttTask: Void = runSTTPlan(plan.stt)
+    async let ttsTask: Void = runTTSPlan(plan.tts)
+    let llmOk = await runDownloadAndLLMPlan(plan.llm)
     _ = await (sttTask, ttsTask)
 
     refreshAssetStatus()
@@ -120,6 +146,41 @@ final class AppContainer: ObservableObject {
       prepareStatus = ""
     } else {
       prepareStatus = "Voice stack ready."
+    }
+  }
+
+  private func runSTTPlan(_ action: StackComponentAction) async {
+    if action == .load {
+      await stt.loadSelectedModel()
+    }
+  }
+
+  private func runTTSPlan(_ action: StackComponentAction) async {
+    if action == .load {
+      await tts.loadSelectedBackend()
+    }
+  }
+
+  private func runLLMPlan(_ action: LLMStackLoadAction) async {
+    switch action {
+    case .skip:
+      break
+    case .switchGpuLayers(let layers):
+      await llm.switchRuntimeGpuLayers(layers, reason: "Load All sync")
+    case .load(let layers):
+      await llm.loadSelectedBackend(runtimeGpuLayersOverride: layers)
+    }
+  }
+
+  private func runDownloadAndLLMPlan(_ action: LLMStackLoadAction) async -> Bool {
+    switch action {
+    case .skip:
+      return llm.isReady
+    case .switchGpuLayers(let layers):
+      await llm.switchRuntimeGpuLayers(layers, reason: "Load All sync")
+      return llm.isReady
+    case .load(let layers):
+      return await downloadAndLoadLLM(runtimeGpuLayers: layers)
     }
   }
 
@@ -146,17 +207,27 @@ struct NeuroTorqV1App: App {
       ContentView(app: app)
         .onChange(of: scenePhase) { _, newPhase in
           app.rideVoice.handleScenePhaseChange(newPhase)
+          if newPhase == .active {
+            Task { await runAutoLoadIfNeeded(phase: newPhase) }
+          }
         }
         .task {
           app.refreshAssetStatus()
-
-          guard autoLoadOnLaunch && !didAutoLoad else { return }
-          didAutoLoad = true
-          let llmPresent = !app.llm.selectedBackend.requiresDownload
-            || app.llm.downloader.isPresent(app.llm.selectedBackend)
-          guard llmPresent else { return }
-          await app.loadAllModels()
+          await runAutoLoadIfNeeded(phase: scenePhase)
         }
     }
+  }
+
+  @MainActor
+  private func runAutoLoadIfNeeded(phase: ScenePhase) async {
+    // Only auto-load once the scene is actually active so background BLE wakes
+    // never load ~500+ MB models and cold launches don't thrash CPU -> Metal.
+    guard autoLoadOnLaunch, !didAutoLoad, phase == .active else { return }
+    didAutoLoad = true
+    app.refreshAssetStatus()
+    let llmPresent = !app.llm.selectedBackend.requiresDownload
+      || app.llm.downloader.isPresent(app.llm.selectedBackend)
+    guard llmPresent else { return }
+    await app.loadAllModels(forceReload: false)
   }
 }

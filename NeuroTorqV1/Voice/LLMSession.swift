@@ -23,6 +23,53 @@ struct PipelineTurnRecord: Identifiable, Sendable {
 }
 
 @MainActor
+final class BackgroundTaskLease {
+  private var taskId: UIBackgroundTaskIdentifier
+  private let onExpire: (() -> Void)?
+
+  private init(taskId: UIBackgroundTaskIdentifier, onExpire: (() -> Void)?) {
+    self.taskId = taskId
+    self.onExpire = onExpire
+  }
+
+  static func begin(name: String, onExpire: (() -> Void)? = nil) -> BackgroundTaskLease {
+    var leaseRef: BackgroundTaskLease?
+    let id = UIApplication.shared.beginBackgroundTask(withName: name) {
+      Task { @MainActor in
+        leaseRef?.expire()
+      }
+    }
+    let lease = BackgroundTaskLease(taskId: id, onExpire: onExpire)
+    leaseRef = lease
+    return lease
+  }
+
+  var isActive: Bool {
+    taskId != .invalid
+  }
+
+  private func expire() {
+    guard taskId != .invalid else { return }
+    let expiredId = taskId
+    taskId = .invalid
+    onExpire?()
+    UIApplication.shared.endBackgroundTask(expiredId)
+  }
+
+  func end() {
+    guard taskId != .invalid else { return }
+    let endedId = taskId
+    taskId = .invalid
+    UIApplication.shared.endBackgroundTask(endedId)
+  }
+}
+
+private enum PendingRuntimeAction: Equatable, Sendable {
+  case switchGpuLayers(Int32, reason: String)
+  case unloadIdle(reason: String)
+}
+
+@MainActor
 final class LLMSession: ObservableObject {
   @Published var selectedBackend: LLMBackendKind = .llamaLFM3Q4_0 {
     didSet { UserDefaults.standard.set(selectedBackend.rawValue, forKey: Self.keySelectedBackend) }
@@ -78,6 +125,7 @@ final class LLMSession: ObservableObject {
   }
 
   @Published private(set) var loadedBackend: LLMBackendKind?
+  @Published private(set) var loadedCpuThreads: Int32?
   @Published private(set) var activeRuntimeGpuLayers: Int32 = 99
   @Published private(set) var lastComputeSwitch: String = "—"
   @Published private(set) var computeSwitchLog: [String] = []
@@ -97,9 +145,29 @@ final class LLMSession: ObservableObject {
 
   let downloader = GGUFDownloader()
   private var backend: (any LLMGenerating)?
-  private var pendingRuntimeSwitch: (layers: Int32, reason: String)?
+  private var pendingRuntimeAction: PendingRuntimeAction?
+  private var backgroundLease: BackgroundTaskLease?
   private var currentTurnAccumulatedText: String = ""
   private var isAppActive: Bool { UIApplication.shared.applicationState == .active }
+
+  var hasOrLoadingGGUF: Bool {
+    loadedBackend?.requiresDownload == true
+      || ((isLoading || isSwitchingCompute) && selectedBackend.requiresDownload)
+  }
+
+  func beginBackgroundLeaseIfNeeded(name: String) {
+    guard hasOrLoadingGGUF || backgroundLease?.isActive == true else { return }
+    guard backgroundLease?.isActive != true else { return }
+    backgroundLease = BackgroundTaskLease.begin(name: name) { [weak self] in
+      self?.backgroundLease = nil
+    }
+  }
+
+  func releaseBackgroundLeaseIfIdle() {
+    guard !isLoading && !isSwitchingCompute && pendingRuntimeAction == nil else { return }
+    backgroundLease?.end()
+    backgroundLease = nil
+  }
 
   nonisolated static func normalizedComputeTag(from computeLabel: String, fallback: String) -> String {
     if computeLabel.hasPrefix("CPU") { return "CPU" }
@@ -144,6 +212,7 @@ final class LLMSession: ObservableObject {
     }
 
     let targetLayers = runtimeGpuLayersOverride ?? nGpuLayers
+    let requestedThreads = cpuThreads
     await unloadCurrent()
     isLoading = true
     let loadComputeLabel = kind.requiresDownload ? (targetLayers == 0 ? "CPU" : "Metal GPU") : kind.computeTag
@@ -157,118 +226,223 @@ final class LLMSession: ObservableObject {
       instance = FoundationModelsBackend()
     }
 
+    var followUpAction: PendingRuntimeAction?
+
     do {
       let modelPath = downloader.fileURL(for: kind)?.path
       let loaded = try await instance.load(modelPath: modelPath, config: makeConfig(nGpuLayers: targetLayers))
-      backend = instance
-      loadedBackend = kind
-      activeRuntimeGpuLayers = targetLayers
-      lastLoadMs = loaded.loadMs
-      modelMemoryDeltaMB = loaded.memDeltaMB
-      currentMemoryMB = loaded.totalMemMB
 
-      if usePrefixCache && kind != .appleFoundationModels {
-        status = "Prewarming KV cache prefix…"
-        let warm = try await instance.prewarm(systemPrompt: systemPrompt)
-        lastPrewarmMs = warm.prefillMs
-        status = String(
-          format: "Ready: %@ %@ (load %.0f ms, prefix %d tok / %.0f ms, +%.0f MB)",
-          kind.shortName, loadComputeLabel, loaded.loadMs, warm.prefillTokens, warm.prefillMs, loaded.memDeltaMB
-        )
-      } else {
-        lastPrewarmMs = nil
-        status = String(
-          format: "Ready: %@ %@ (load %.0f ms, +%.0f MB)",
-          kind.shortName, loadComputeLabel, loaded.loadMs, loaded.memDeltaMB
-        )
+      // If the device entered background/lock mid-load, skip Metal prewarm entirely
+      // to avoid GPU background command errors (Error 6) and wasted prefill work.
+      if let pending = pendingRuntimeAction {
+        switch pending {
+        case .unloadIdle(let reason):
+          pendingRuntimeAction = nil
+          instance.requestCancel()
+          await instance.unload()
+          backend = nil
+          loadedBackend = nil
+          loadedCpuThreads = nil
+          lastPrewarmMs = nil
+          currentMemoryMB = MemorySampler.currentFootprintMB()
+          recordComputeSwitch("Unloaded · \(reason)")
+          status = "LLM unloaded (\(reason))"
+          isLoading = false
+          releaseBackgroundLeaseIfIdle()
+          return
+        case .switchGpuLayers(let pendingLayers, _):
+          if kind.requiresDownload && pendingLayers != targetLayers {
+            pendingRuntimeAction = nil
+            followUpAction = pending
+            backend = instance
+            loadedBackend = kind
+            loadedCpuThreads = requestedThreads
+            activeRuntimeGpuLayers = targetLayers
+            lastLoadMs = loaded.loadMs
+            modelMemoryDeltaMB = loaded.memDeltaMB
+            currentMemoryMB = loaded.totalMemMB
+            isLoading = false
+          }
+        }
+      }
+
+      if followUpAction == nil {
+        backend = instance
+        loadedBackend = kind
+        loadedCpuThreads = kind.requiresDownload ? requestedThreads : nil
+        activeRuntimeGpuLayers = targetLayers
+        lastLoadMs = loaded.loadMs
+        modelMemoryDeltaMB = loaded.memDeltaMB
+        currentMemoryMB = loaded.totalMemMB
+
+        if usePrefixCache && kind != .appleFoundationModels {
+          status = "Prewarming KV cache prefix…"
+          let warm = try await instance.prewarm(systemPrompt: systemPrompt)
+          lastPrewarmMs = warm.prefillMs
+          status = String(
+            format: "Ready: %@ %@ (load %.0f ms, prefix %d tok / %.0f ms, +%.0f MB)",
+            kind.shortName, loadComputeLabel, loaded.loadMs, warm.prefillTokens, warm.prefillMs, loaded.memDeltaMB
+          )
+        } else {
+          lastPrewarmMs = nil
+          status = String(
+            format: "Ready: %@ %@ (load %.0f ms, +%.0f MB)",
+            kind.shortName, loadComputeLabel, loaded.loadMs, loaded.memDeltaMB
+          )
+        }
       }
     } catch {
       loadedBackend = nil
+      loadedCpuThreads = nil
       backend = nil
+      pendingRuntimeAction = nil
       status = "Load failed: \(error.localizedDescription)"
     }
+
     isLoading = false
-    if let pending = pendingRuntimeSwitch {
-      pendingRuntimeSwitch = nil
-      await switchRuntimeGpuLayers(pending.layers, reason: pending.reason)
+    let nextAction = followUpAction ?? pendingRuntimeAction
+    pendingRuntimeAction = nil
+    if let nextAction {
+      await performRuntimeAction(nextAction)
+    } else {
+      releaseBackgroundLeaseIfIdle()
     }
   }
 
   /// Safely quiesces an active Metal/CPU model and reloads with `targetLayers` without modifying
   /// the user's saved `nGpuLayers` preference. Coalesces overlapping requests so lock-screen
-  /// switches to CPU are never dropped while a load or previous switch is in flight.
+  /// transitions are never dropped while a load or previous switch is in flight.
   func switchRuntimeGpuLayers(_ targetLayers: Int32, reason: String) async {
+    let action = PendingRuntimeAction.switchGpuLayers(targetLayers, reason: reason)
     if isLoading || isSwitchingCompute {
-      pendingRuntimeSwitch = (layers: targetLayers, reason: reason)
+      pendingRuntimeAction = action
       return
     }
-    guard let loadedBackend, loadedBackend.requiresDownload else {
-      pendingRuntimeSwitch = nil
+    await performRuntimeAction(action)
+  }
+
+  /// Unloads a resident GGUF model when entering idle background (Ride Voice off & mic off)
+  /// instead of wastefully reloading onto CPU before iOS suspends the app.
+  func requestIdleUnload(reason: String) async {
+    let action = PendingRuntimeAction.unloadIdle(reason: reason)
+    if isLoading || isSwitchingCompute {
+      pendingRuntimeAction = action
+      if isGenerating {
+        backend?.requestCancel()
+      }
       return
     }
-    guard activeRuntimeGpuLayers != targetLayers else {
-      pendingRuntimeSwitch = nil
+    await performRuntimeAction(action)
+  }
+
+  private func performRuntimeAction(_ initialAction: PendingRuntimeAction) async {
+    guard !isSwitchingCompute else {
+      pendingRuntimeAction = initialAction
       return
     }
 
     isSwitchingCompute = true
-    defer { isSwitchingCompute = false }
+    defer {
+      isSwitchingCompute = false
+      releaseBackgroundLeaseIfIdle()
+    }
 
-    var nextRequest: (layers: Int32, reason: String)? = (layers: targetLayers, reason: reason)
-    while let request = nextRequest {
-      nextRequest = nil
-      guard let activeBackendKind = self.loadedBackend, activeBackendKind.requiresDownload else {
-        pendingRuntimeSwitch = nil
-        break
-      }
-      guard activeRuntimeGpuLayers != request.layers else {
-        if let pending = pendingRuntimeSwitch {
-          pendingRuntimeSwitch = nil
-          nextRequest = pending
+    var nextAction: PendingRuntimeAction? = initialAction
+    while let action = nextAction {
+      nextAction = nil
+      switch action {
+      case .unloadIdle(let reason):
+        guard loadedBackend?.requiresDownload == true else {
+          pendingRuntimeAction = nil
+          break
         }
-        continue
-      }
-      guard let modelPath = downloader.fileURL(for: activeBackendKind)?.path else {
-        pendingRuntimeSwitch = nil
-        break
-      }
+        await unloadCurrent()
+        pendingRuntimeAction = nil
+        recordComputeSwitch("Unloaded · \(reason)")
+        status = "LLM unloaded (\(reason))"
 
-      if isGenerating {
-        backend?.requestCancel()
-      }
-      await backend?.unload()
-      backend = nil
-
-      let label = request.layers == 0 ? "CPU" : "Metal GPU"
-      status = "Switching to \(label) (\(request.reason))…"
-
-      let instance = LlamaLFM3Backend(kind: activeBackendKind)
-      do {
-        let loaded = try await instance.load(modelPath: modelPath, config: makeConfig(nGpuLayers: request.layers))
-        backend = instance
-        activeRuntimeGpuLayers = request.layers
-        lastLoadMs = loaded.loadMs
-        modelMemoryDeltaMB = loaded.memDeltaMB
-        currentMemoryMB = loaded.totalMemMB
-
-        if usePrefixCache {
-          let warm = try await instance.prewarm(systemPrompt: systemPrompt)
-          lastPrewarmMs = warm.prefillMs
+      case .switchGpuLayers(let targetLayers, let reason):
+        guard let activeBackendKind = self.loadedBackend, activeBackendKind.requiresDownload else {
+          pendingRuntimeAction = nil
+          break
         }
-        recordComputeSwitch("\(label) · \(request.reason)")
-        status = "\(label) ready (\(request.reason))"
-      } catch {
-        self.loadedBackend = nil
-        self.backend = nil
-        pendingRuntimeSwitch = nil
-        recordComputeSwitch("Failed -> \(label) (\(request.reason))")
-        status = "Compute switch failed: \(error.localizedDescription)"
-        break
-      }
+        if activeRuntimeGpuLayers == targetLayers {
+          if let pending = pendingRuntimeAction {
+            pendingRuntimeAction = nil
+            nextAction = pending
+          }
+          continue
+        }
+        guard let modelPath = downloader.fileURL(for: activeBackendKind)?.path else {
+          pendingRuntimeAction = nil
+          break
+        }
 
-      if let pending = pendingRuntimeSwitch {
-        pendingRuntimeSwitch = nil
-        nextRequest = pending
+        if isGenerating {
+          backend?.requestCancel()
+        }
+        await backend?.unload()
+        backend = nil
+
+        let label = targetLayers == 0 ? "CPU" : "Metal GPU"
+        let requestedThreads = cpuThreads
+        status = "Switching to \(label) (\(reason))…"
+
+        let instance = LlamaLFM3Backend(kind: activeBackendKind)
+        do {
+          let loaded = try await instance.load(modelPath: modelPath, config: makeConfig(nGpuLayers: targetLayers))
+
+          if let pending = pendingRuntimeAction {
+            switch pending {
+            case .unloadIdle(let unloadReason):
+              pendingRuntimeAction = nil
+              instance.requestCancel()
+              await instance.unload()
+              self.loadedBackend = nil
+              self.loadedCpuThreads = nil
+              self.lastPrewarmMs = nil
+              self.currentMemoryMB = MemorySampler.currentFootprintMB()
+              recordComputeSwitch("Unloaded · \(unloadReason)")
+              status = "LLM unloaded (\(unloadReason))"
+              continue
+            case .switchGpuLayers(let pendingLayers, _):
+              if pendingLayers != targetLayers {
+                instance.requestCancel()
+                await instance.unload()
+                pendingRuntimeAction = nil
+                nextAction = pending
+                continue
+              }
+            }
+          }
+
+          backend = instance
+          loadedCpuThreads = requestedThreads
+          activeRuntimeGpuLayers = targetLayers
+          lastLoadMs = loaded.loadMs
+          modelMemoryDeltaMB = loaded.memDeltaMB
+          currentMemoryMB = loaded.totalMemMB
+
+          if usePrefixCache {
+            let warm = try await instance.prewarm(systemPrompt: systemPrompt)
+            lastPrewarmMs = warm.prefillMs
+          }
+          recordComputeSwitch("\(label) · \(reason)")
+          status = "\(label) ready (\(reason))"
+        } catch {
+          self.loadedBackend = nil
+          self.loadedCpuThreads = nil
+          self.backend = nil
+          pendingRuntimeAction = nil
+          recordComputeSwitch("Failed -> \(label) (\(reason))")
+          status = "Compute switch failed: \(error.localizedDescription)"
+          break
+        }
+
+        if let pending = pendingRuntimeAction {
+          pendingRuntimeAction = nil
+          nextAction = pending
+        }
       }
     }
   }
@@ -306,6 +480,8 @@ final class LLMSession: ObservableObject {
     }
     backend = nil
     loadedBackend = nil
+    loadedCpuThreads = nil
+    lastPrewarmMs = nil
     streamingText = ""
     currentMemoryMB = MemorySampler.currentFootprintMB()
   }

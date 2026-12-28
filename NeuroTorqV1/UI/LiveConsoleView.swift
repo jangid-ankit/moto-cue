@@ -325,6 +325,11 @@ struct LiveConsoleView: View {
           .padding(.bottom, 52)
           .padding(.horizontal, 28)
       }
+      .overlay(alignment: .top) {
+        MetalSwitchPromptBanner(rideVoice: rideVoice, compactLandscape: true)
+          .padding(.top, 6)
+          .padding(.horizontal, 16)
+      }
     }
     .statusBarHidden(true)
     .persistentSystemOverlays(.hidden)

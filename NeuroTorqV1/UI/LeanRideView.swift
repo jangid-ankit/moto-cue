@@ -480,8 +480,8 @@ private struct FirstRunDownloadBanner: View {
             Button(app.prepareError != nil ? "Retry Download" : "Download & Prepare") {
               Task { await app.downloadAndPrepareAll() }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
             .disabled(app.isPreparingStack)
           }
         }
@@ -655,7 +655,7 @@ private struct RideActionDock: View {
         HStack(spacing: 8) {
           if app.isAnyLoading {
             ProgressView()
-              .tint(theme.filledActionForeground)
+              .tint(isPrimaryDisabled ? theme.disabledForeground : theme.filledActionForeground)
           } else {
             Image(systemName: rideVoice.isRideVoiceArmed ? "stop.circle.fill" : "figure.motorcycling")
               .font(.title3)
@@ -665,11 +665,9 @@ private struct RideActionDock: View {
             .lineLimit(1)
             .minimumScaleFactor(0.85)
         }
-        .foregroundStyle(theme.filledActionForeground)
         .frame(maxWidth: .infinity, minHeight: 56)
       }
-      .buttonStyle(.borderedProminent)
-      .tint(primaryTint(theme: theme))
+      .buttonStyle(CrispProminentButtonStyle(tint: primaryTint(theme: theme), compact: true, cornerRadius: 12))
       .disabled(isPrimaryDisabled)
 
       secondaryActionButton(theme: theme)
@@ -733,13 +731,15 @@ private struct RideActionDock: View {
           systemImage: stt.isRecording ? "pause.circle.fill" : "mic.circle.fill"
         )
         .font(.subheadline.bold())
-        .foregroundStyle(theme.filledActionForeground)
         .frame(minHeight: 56)
         .padding(.horizontal, 6)
       }
-      .buttonStyle(.borderedProminent)
-      .tint(stt.isRecording ? theme.warning : theme.accentBlue)
-      .disabled(!stt.isReadyForMic || !llm.isReady || app.isAnyLoading)
+      .buttonStyle(CrispProminentButtonStyle(
+        tint: stt.isRecording ? theme.warning : theme.accentBlue,
+        compact: true,
+        cornerRadius: 12
+      ))
+      .disabled(app.isAnyLoading)
     }
   }
 }

@@ -46,6 +46,9 @@ struct AppTheme: Equatable {
   let liveDraftBg: Color
   let assistantTurnBg: Color
   let userTurnBg: Color
+  let disabledBackground: Color
+  let disabledBorder: Color
+  let disabledForeground: Color
 
   static func make(for colorScheme: ColorScheme) -> AppTheme {
     if colorScheme == .dark {
@@ -65,7 +68,10 @@ struct AppTheme: Equatable {
         flyover: Color(red: 0xA8 / 255, green: 0x55 / 255, blue: 0xF7 / 255),
         liveDraftBg: Color(red: 0x29 / 255, green: 0xB6 / 255, blue: 0xF6 / 255).opacity(0.14),
         assistantTurnBg: Color(red: 0x2C / 255, green: 0xE0 / 255, blue: 0x7F / 255).opacity(0.13),
-        userTurnBg: Color(red: 0x1C / 255, green: 0x21 / 255, blue: 0x28 / 255)
+        userTurnBg: Color(red: 0x1C / 255, green: 0x21 / 255, blue: 0x28 / 255),
+        disabledBackground: Color(red: 0x1E / 255, green: 0x24 / 255, blue: 0x2C / 255),
+        disabledBorder: Color(red: 0x3E / 255, green: 0x48 / 255, blue: 0x54 / 255),
+        disabledForeground: Color(red: 0x95 / 255, green: 0xA0 / 255, blue: 0xAC / 255)
       )
     }
 
@@ -86,7 +92,10 @@ struct AppTheme: Equatable {
       flyover: Color(red: 0x6D / 255, green: 0x28 / 255, blue: 0xD9 / 255),
       liveDraftBg: Color(red: 0xE6 / 255, green: 0xF2 / 255, blue: 0xFC / 255),
       assistantTurnBg: Color(red: 0xE6 / 255, green: 0xF6 / 255, blue: 0xEE / 255),
-      userTurnBg: Color.white
+      userTurnBg: Color.white,
+      disabledBackground: Color(red: 0xDD / 255, green: 0xE4 / 255, blue: 0xEC / 255),
+      disabledBorder: Color(red: 0xAE / 255, green: 0xB9 / 255, blue: 0xC6 / 255),
+      disabledForeground: Color(red: 0x4E / 255, green: 0x5A / 255, blue: 0x6A / 255)
     )
   }
 

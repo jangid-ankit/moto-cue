@@ -76,8 +76,8 @@ struct BikeDiagnosticsSheet: View {
             isSendingRaw = false
           }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
         .disabled(isSendingRaw || telemetry.connectedDeviceId == nil || telemetry.isMockMode)
       }
       if telemetry.connectedDeviceId == nil || telemetry.isMockMode {

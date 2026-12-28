@@ -3,6 +3,91 @@ import Foundation
 import SwiftUI
 import UIKit
 
+enum StackComponentAction: Equatable, Sendable {
+  case skip
+  case load
+}
+
+enum LLMStackLoadAction: Equatable, Sendable {
+  case skip
+  case switchGpuLayers(Int32)
+  case load(Int32)
+}
+
+/// Pure selective-loading plan shared by `AppContainer` and `RideVoiceCoordinator`.
+struct StackLoadPlan: Equatable, Sendable {
+  let stt: StackComponentAction
+  let llm: LLMStackLoadAction
+  let tts: StackComponentAction
+
+  var needsAnyAction: Bool {
+    stt != .skip || llm != .skip || tts != .skip
+  }
+
+  static func compute(
+    forceReload: Bool,
+    sttReady: Bool,
+    sttLoadedModel: STTModelOption?,
+    sttSelectedModel: STTModelOption,
+    sttLoadedSingleThreadORT: Bool,
+    sttSingleThreadORT: Bool,
+    llmReady: Bool,
+    llmLoadedBackend: LLMBackendKind?,
+    llmSelectedBackend: LLMBackendKind,
+    llmActiveGpuLayers: Int32,
+    llmTargetGpuLayers: Int32,
+    llmLoadedCpuThreads: Int32?,
+    llmCpuThreads: Int32,
+    ttsReady: Bool,
+    ttsLoadedBackend: TTSBackendKind?,
+    ttsSelectedBackend: TTSBackendKind,
+    ttsLoadedPhononMimiMode: PhononMimiMode?,
+    ttsPhononMimiMode: PhononMimiMode
+  ) -> StackLoadPlan {
+    let sttAction: StackComponentAction = (
+      forceReload
+        || !sttReady
+        || sttLoadedModel != sttSelectedModel
+        || sttLoadedSingleThreadORT != sttSingleThreadORT
+    ) ? .load : .skip
+
+    let llmAction: LLMStackLoadAction
+    if forceReload
+      || !llmReady
+      || llmLoadedBackend != llmSelectedBackend
+      || (llmSelectedBackend.requiresDownload && llmLoadedCpuThreads != llmCpuThreads)
+    {
+      llmAction = .load(llmTargetGpuLayers)
+    } else if llmSelectedBackend.requiresDownload && llmActiveGpuLayers != llmTargetGpuLayers {
+      llmAction = .switchGpuLayers(llmTargetGpuLayers)
+    } else {
+      llmAction = .skip
+    }
+
+    let ttsAction: StackComponentAction = (
+      forceReload
+        || !ttsReady
+        || ttsLoadedBackend != ttsSelectedBackend
+        || (ttsSelectedBackend == .phonon31mANE && ttsLoadedPhononMimiMode != ttsPhononMimiMode)
+    ) ? .load : .skip
+
+    return StackLoadPlan(stt: sttAction, llm: llmAction, tts: ttsAction)
+  }
+}
+
+enum BackgroundLLMAction: Equatable, Sendable {
+  case none
+  case unloadIdle
+  case switchToCPU
+}
+
+struct MetalSwitchPromptState: Equatable, Sendable {
+  let id = UUID()
+  let targetGpuLayers: Int32
+  let durationSec: TimeInterval
+  let expiresAt: Date
+}
+
 /// Pure state & compute transition rules so Ride Voice mode behavior can be unit-tested offline.
 enum RideVoicePolicy {
   /// Computes the safe runtime `nGpuLayers` given the user's saved preference,
@@ -22,6 +107,46 @@ enum RideVoicePolicy {
       return 0
     }
     return isAppActive ? savedGpuLayers : 0
+  }
+
+  /// Decides what to do with a GGUF LLM when the device locks or enters real background.
+  static func backgroundLLMAction(
+    hasOrLoadingGGUF: Bool,
+    activeRuntimeGpuLayers: Int32,
+    savedGpuLayers: Int32,
+    isLoadingOrSwitching: Bool,
+    isRideArmed: Bool,
+    isMicRecording: Bool,
+    autoSwitchOnBackground: Bool
+  ) -> BackgroundLLMAction {
+    guard hasOrLoadingGGUF else { return .none }
+    if isRideArmed || isMicRecording {
+      if activeRuntimeGpuLayers != 0 || isLoadingOrSwitching {
+        return .switchToCPU
+      }
+      return .none
+    }
+    if autoSwitchOnBackground && (activeRuntimeGpuLayers > 0 || (isLoadingOrSwitching && savedGpuLayers > 0)) {
+      return .unloadIdle
+    }
+    return .none
+  }
+
+  /// Determines whether unlocking/returning to foreground should display the opt-in Metal prompt.
+  static func shouldOfferMetalSwitchOnUnlock(
+    autoSwitchOnBackground: Bool,
+    savedGpuLayers: Int32,
+    hasLoadedGGUF: Bool,
+    activeRuntimeGpuLayers: Int32,
+    isLoadingOrSwitching: Bool,
+    isGenerating: Bool
+  ) -> Bool {
+    autoSwitchOnBackground
+      && savedGpuLayers > 0
+      && hasLoadedGGUF
+      && activeRuntimeGpuLayers == 0
+      && !isLoadingOrSwitching
+      && !isGenerating
   }
 
   /// Determines the next RideVoicePhase when Honda BTU transitions while Ride Voice is armed.
@@ -86,7 +211,12 @@ final class RideVoiceCoordinator: ObservableObject {
   @Published var autoSwitchComputeOnBackground: Bool = true {
     didSet {
       UserDefaults.standard.set(autoSwitchComputeOnBackground, forKey: Self.keyAutoSwitchCompute)
-      Task { await syncComputeForCurrentLifecycle(reason: "Auto-Switch toggled") }
+      if !autoSwitchComputeOnBackground {
+        dismissMetalSwitchPrompt()
+        Task { await syncComputeForCurrentLifecycle(reason: "Auto-Switch toggled") }
+      } else if UIApplication.shared.applicationState == .active {
+        maybePresentMetalSwitchPrompt()
+      }
     }
   }
   @Published var followUpWindowEnabled: Bool = true {
@@ -99,6 +229,7 @@ final class RideVoiceCoordinator: ObservableObject {
   @Published private(set) var statusBanner: String = "Ready"
   @Published private(set) var activePipeline: ResolvedAudioPipeline?
   @Published private(set) var coordinatorState: VoiceSessionState = .idle
+  @Published private(set) var metalSwitchPrompt: MetalSwitchPromptState?
 
   var isRideVoiceArmed: Bool { ridePhase.isArmed }
 
@@ -119,6 +250,8 @@ final class RideVoiceCoordinator: ObservableObject {
   private var activeLineContinuation: CheckedContinuation<CompletedLineRecord?, Never>?
   private var observers: [NSObjectProtocol] = []
   private var engineWatchTimer: Timer?
+  private var metalPromptDismissTask: Task<Void, Never>?
+  private var isInBackground = false
 
   private static let keyAudioEngineMode = "ntq.voice.audioEngineMode"
   private static let keyOnDemandPolicy = "ntq.voice.onDemandPolicy"
@@ -128,6 +261,7 @@ final class RideVoiceCoordinator: ObservableObject {
   private static let noSpeechTimeoutSeconds: Double = 8.0
   private static let followUpAcousticTailNs: UInt64 = 250_000_000
   private static let maxSpeechTimeoutSeconds: Double = 25.0
+  static let metalSwitchPromptDurationSec: TimeInterval = 5.0
 
   init(
     stt: STTSession,
@@ -172,7 +306,28 @@ final class RideVoiceCoordinator: ObservableObject {
 
   deinit {
     engineWatchTimer?.invalidate()
+    metalPromptDismissTask?.cancel()
     for obs in observers { NotificationCenter.default.removeObserver(obs) }
+  }
+
+  func acceptMetalSwitchPrompt() {
+    guard let prompt = metalSwitchPrompt else { return }
+    dismissMetalSwitchPrompt()
+    guard UIApplication.shared.applicationState == .active,
+          autoSwitchComputeOnBackground,
+          llm.nGpuLayers > 0,
+          llm.loadedBackend?.requiresDownload == true,
+          llm.activeRuntimeGpuLayers == 0
+    else { return }
+    Task { await llm.switchRuntimeGpuLayers(prompt.targetGpuLayers, reason: "Unlock prompt") }
+  }
+
+  func dismissMetalSwitchPrompt() {
+    metalPromptDismissTask?.cancel()
+    metalPromptDismissTask = nil
+    if metalSwitchPrompt != nil {
+      metalSwitchPrompt = nil
+    }
   }
 
   // MARK: - User Actions
@@ -209,10 +364,8 @@ final class RideVoiceCoordinator: ObservableObject {
     ridePhase = .arming
     statusBanner = "Preparing Ride Voice stack…"
 
-    // Ensure STT, LLM, and TTS are loaded if not already resident.
-    if !stt.isReadyForMic || !llm.isReady || !tts.isReady {
-      await loadMissingStack()
-    }
+    // Ensure STT, LLM, and TTS match current selection & readiness.
+    await loadMissingStack(forRideArm: true)
 
     guard stt.isReadyForMic && llm.isReady else {
       ridePhase = .off
@@ -309,6 +462,13 @@ final class RideVoiceCoordinator: ObservableObject {
       statusBanner = "Paused"
     } else {
       await cancelActiveNavCueAsync(clearDeferred: false)
+      await loadMissingStack(forRideArm: false)
+      guard stt.isReadyForMic && llm.isReady else {
+        statusBanner = "Load STT and LLM first."
+        return
+      }
+      wireAlwaysOnSTT()
+      stt.setRunningEngineBoost(telemetry.hasRunningEngine())
       startEngineNoiseMonitor()
       _ = await stt.startRecording(configureAudioSession: true)
       statusBanner = "Listening (Always-On Gated)"
@@ -822,29 +982,27 @@ final class RideVoiceCoordinator: ObservableObject {
   private func installLifecycleObservers() {
     let center = NotificationCenter.default
     observers = [
-      center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-        guard let self else { return }
-        let lease = MainActor.assumeIsolated {
-          BackgroundTaskLease.begin(name: "NeuroTorq.MetalToCPU.Resign")
-        }
-        Task { @MainActor [weak self] in
-          defer { lease.end() }
-          await self?.handleTransitionToInactive(reason: "Locked / Background")
-        }
-      },
       center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
         guard let self else { return }
-        let lease = MainActor.assumeIsolated {
-          BackgroundTaskLease.begin(name: "NeuroTorq.MetalToCPU.BG")
+        MainActor.assumeIsolated {
+          self.llm.beginBackgroundLeaseIfNeeded(name: "NeuroTorq.MetalToCPU.BG")
         }
         Task { @MainActor [weak self] in
-          defer { lease.end() }
-          await self?.handleTransitionToInactive(reason: "Entered Background")
+          await self?.handleTransitionToBackground(reason: "Entered Background")
+        }
+      },
+      center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { [weak self] _ in
+        guard let self else { return }
+        MainActor.assumeIsolated {
+          self.llm.beginBackgroundLeaseIfNeeded(name: "NeuroTorq.MetalToCPU.Lock")
+        }
+        Task { @MainActor [weak self] in
+          await self?.handleTransitionToBackground(reason: "Device locked")
         }
       },
       center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
         Task { @MainActor [weak self] in
-          await self?.handleDidBecomeActive()
+          self?.handleDidBecomeActive()
         }
       },
     ]
@@ -853,38 +1011,59 @@ final class RideVoiceCoordinator: ObservableObject {
   func handleScenePhaseChange(_ phase: ScenePhase) {
     switch phase {
     case .inactive:
-      let lease = BackgroundTaskLease.begin(name: "NeuroTorq.SceneInactive")
-      Task { @MainActor [weak self] in
-        defer { lease.end() }
-        await self?.handleTransitionToInactive(reason: "Scene inactive")
-      }
+      // Do not trigger GPU↔CPU churn on transient overlays (Control Center, banners, app switcher peek).
+      break
     case .background:
-      let lease = BackgroundTaskLease.begin(name: "NeuroTorq.SceneBackground")
+      llm.beginBackgroundLeaseIfNeeded(name: "NeuroTorq.SceneBackground")
       Task { @MainActor [weak self] in
-        defer { lease.end() }
-        await self?.handleTransitionToInactive(reason: "Scene background")
+        await self?.handleTransitionToBackground(reason: "Scene background")
       }
     case .active:
-      Task { @MainActor [weak self] in
-        await self?.handleDidBecomeActive()
-      }
+      handleDidBecomeActive()
     @unknown default:
       break
     }
   }
 
-  private func handleTransitionToInactive(reason: String) async {
-    let hasOrLoadingGGUF = llm.loadedBackend?.requiresDownload == true
-      || (llm.isLoading && llm.selectedBackend.requiresDownload)
-    guard hasOrLoadingGGUF else { return }
-    guard isRideVoiceArmed || stt.isRecording || autoSwitchComputeOnBackground else { return }
-    let targetLayers = RideVoicePolicy.effectiveGpuLayers(
+  private func handleTransitionToBackground(reason: String) async {
+    dismissMetalSwitchPrompt()
+    let alreadyBackground = isInBackground
+    isInBackground = true
+
+    if alreadyBackground && !llm.isLoading && !llm.isSwitchingCompute && llm.activeRuntimeGpuLayers == 0 {
+      llm.releaseBackgroundLeaseIfIdle()
+      return
+    }
+    if alreadyBackground && !llm.hasOrLoadingGGUF {
+      llm.releaseBackgroundLeaseIfIdle()
+      return
+    }
+    if alreadyBackground {
+      return
+    }
+
+    let action = RideVoicePolicy.backgroundLLMAction(
+      hasOrLoadingGGUF: llm.hasOrLoadingGGUF,
+      activeRuntimeGpuLayers: llm.activeRuntimeGpuLayers,
       savedGpuLayers: llm.nGpuLayers,
+      isLoadingOrSwitching: llm.isLoading || llm.isSwitchingCompute,
       isRideArmed: isRideVoiceArmed,
-      autoSwitchOnBackground: autoSwitchComputeOnBackground,
-      isAppActive: false)
-    guard llm.activeRuntimeGpuLayers != targetLayers || llm.isLoading || llm.isSwitchingCompute else { return }
-    await llm.switchRuntimeGpuLayers(targetLayers, reason: reason)
+      isMicRecording: stt.isRecording,
+      autoSwitchOnBackground: autoSwitchComputeOnBackground
+    )
+
+    if audioEngineMode == .alwaysOnGated && stt.isRecording {
+      stt.verifyMicCaptureAliveAfterLifecycleChange(staleThresholdSec: nil)
+    }
+
+    switch action {
+    case .none:
+      llm.releaseBackgroundLeaseIfIdle()
+    case .unloadIdle:
+      await llm.requestIdleUnload(reason: reason)
+    case .switchToCPU:
+      await llm.switchRuntimeGpuLayers(0, reason: reason)
+    }
   }
 
   private func ensureCpuIfLockedBeforeTurn(reason: String) async {
@@ -895,8 +1074,43 @@ final class RideVoiceCoordinator: ObservableObject {
     await llm.switchRuntimeGpuLayers(0, reason: reason)
   }
 
-  private func handleDidBecomeActive() async {
-    await syncComputeForCurrentLifecycle(reason: "Foreground unlocked")
+  private func handleDidBecomeActive() {
+    guard isInBackground else { return }
+    isInBackground = false
+    if audioEngineMode == .alwaysOnGated && stt.isRecording {
+      stt.verifyMicCaptureAliveAfterLifecycleChange(staleThresholdSec: 2.5)
+    }
+    maybePresentMetalSwitchPrompt()
+  }
+
+  private func maybePresentMetalSwitchPrompt() {
+    guard RideVoicePolicy.shouldOfferMetalSwitchOnUnlock(
+      autoSwitchOnBackground: autoSwitchComputeOnBackground,
+      savedGpuLayers: llm.nGpuLayers,
+      hasLoadedGGUF: llm.loadedBackend?.requiresDownload == true,
+      activeRuntimeGpuLayers: llm.activeRuntimeGpuLayers,
+      isLoadingOrSwitching: llm.isLoading || llm.isSwitchingCompute,
+      isGenerating: llm.isGenerating
+    ) else { return }
+    guard metalSwitchPrompt == nil else { return }
+
+    let duration = Self.metalSwitchPromptDurationSec
+    let prompt = MetalSwitchPromptState(
+      targetGpuLayers: llm.nGpuLayers,
+      durationSec: duration,
+      expiresAt: Date().addingTimeInterval(duration)
+    )
+    metalSwitchPrompt = prompt
+    metalPromptDismissTask?.cancel()
+    metalPromptDismissTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+      guard !Task.isCancelled else { return }
+      await MainActor.run {
+        if self?.metalSwitchPrompt?.id == prompt.id {
+          self?.dismissMetalSwitchPrompt()
+        }
+      }
+    }
   }
 
   private func syncComputeForCurrentLifecycle(reason: String) async {
@@ -911,36 +1125,66 @@ final class RideVoiceCoordinator: ObservableObject {
     await llm.switchRuntimeGpuLayers(targetLayers, reason: reason)
   }
 
-  private func loadMissingStack() async {
-    let needSTT = !stt.isReadyForMic
-    let needLLM = !llm.isReady
-    let needTTS = !tts.isReady
+  private func loadMissingStack(forRideArm: Bool) async {
     let isAppActive = UIApplication.shared.applicationState == .active
-    let layers = RideVoicePolicy.effectiveGpuLayers(
+    let targetLayers = RideVoicePolicy.effectiveGpuLayers(
       savedGpuLayers: llm.nGpuLayers,
-      isRideArmed: true,
+      isRideArmed: forRideArm,
       autoSwitchOnBackground: autoSwitchComputeOnBackground,
       isAppActive: isAppActive)
 
-    async let sttTask: Void = loadSTTIfNeeded(needSTT)
-    async let llmTask: Void = loadLLMIfNeeded(needLLM, layers: layers)
-    async let ttsTask: Void = loadTTSIfNeeded(needTTS)
+    let plan = StackLoadPlan.compute(
+      forceReload: false,
+      sttReady: stt.isReadyForMic,
+      sttLoadedModel: stt.loadedModel,
+      sttSelectedModel: stt.selectedModel,
+      sttLoadedSingleThreadORT: stt.loadedSingleThreadORT,
+      sttSingleThreadORT: stt.singleThreadORT,
+      llmReady: llm.isReady,
+      llmLoadedBackend: llm.loadedBackend,
+      llmSelectedBackend: llm.selectedBackend,
+      llmActiveGpuLayers: llm.activeRuntimeGpuLayers,
+      llmTargetGpuLayers: targetLayers,
+      llmLoadedCpuThreads: llm.loadedCpuThreads,
+      llmCpuThreads: llm.cpuThreads,
+      ttsReady: tts.isReady,
+      ttsLoadedBackend: tts.loadedBackend,
+      ttsSelectedBackend: tts.selectedBackend,
+      ttsLoadedPhononMimiMode: tts.loadedPhononMimiMode,
+      ttsPhononMimiMode: tts.phononMimiMode
+    )
+    guard plan.needsAnyAction else { return }
+
+    async let sttTask: Void = executeSTTPlan(plan.stt)
+    async let llmTask: Void = executeLLMPlan(plan.llm)
+    async let ttsTask: Void = executeTTSPlan(plan.tts)
     _ = await (sttTask, llmTask, ttsTask)
   }
 
-  private func loadSTTIfNeeded(_ needed: Bool) async {
-    if needed { await stt.loadSelectedModel() }
+  private func executeSTTPlan(_ action: StackComponentAction) async {
+    if action == .load { await stt.loadSelectedModel() }
     if navigation?.isNavigating == true {
       syncDynamicKeyterms(navigationActive: true)
     }
   }
 
-  private func loadLLMIfNeeded(_ needed: Bool, layers: Int32) async {
-    if needed { await llm.loadSelectedBackend(runtimeGpuLayersOverride: layers) }
+  private func executeLLMPlan(_ action: LLMStackLoadAction) async {
+    if audioEngineMode == .alwaysOnGated && stt.isRecording {
+      stt.verifyMicCaptureAliveAfterLifecycleChange(staleThresholdSec: nil)
+    }
+
+    switch action {
+    case .skip:
+      break
+    case .switchGpuLayers(let layers):
+      await llm.switchRuntimeGpuLayers(layers, reason: "Stack sync")
+    case .load(let layers):
+      await llm.loadSelectedBackend(runtimeGpuLayersOverride: layers)
+    }
   }
 
-  private func loadTTSIfNeeded(_ needed: Bool) async {
-    if needed { await tts.loadSelectedBackend() }
+  private func executeTTSPlan(_ action: StackComponentAction) async {
+    if action == .load { await tts.loadSelectedBackend() }
   }
 
   private func startEngineNoiseMonitor() {
@@ -957,32 +1201,5 @@ final class RideVoiceCoordinator: ObservableObject {
     engineWatchTimer?.invalidate()
     engineWatchTimer = nil
     stt.setRunningEngineBoost(false)
-  }
-}
-
-@MainActor
-private final class BackgroundTaskLease {
-  private var taskId: UIBackgroundTaskIdentifier
-
-  private init(taskId: UIBackgroundTaskIdentifier) {
-    self.taskId = taskId
-  }
-
-  static func begin(name: String) -> BackgroundTaskLease {
-    var leaseRef: BackgroundTaskLease?
-    let id = UIApplication.shared.beginBackgroundTask(withName: name) {
-      Task { @MainActor in
-        leaseRef?.end()
-      }
-    }
-    let lease = BackgroundTaskLease(taskId: id)
-    leaseRef = lease
-    return lease
-  }
-
-  func end() {
-    guard taskId != .invalid else { return }
-    UIApplication.shared.endBackgroundTask(taskId)
-    taskId = .invalid
   }
 }

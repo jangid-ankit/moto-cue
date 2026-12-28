@@ -207,9 +207,10 @@ struct NavigationLabView: View {
               .controlSize(.small)
           } else {
             Label("Compute Route", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+              .font(.subheadline.weight(.semibold))
           }
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 10))
         .disabled(destinationInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || navigation.isFetchingRoute)
 
         Spacer()
@@ -340,10 +341,14 @@ struct NavigationLabView: View {
             Button(category.label) {
               Task { _ = await navigation.fetchAndClassifyPOIs(category: category) }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(selected ? theme.accentBlue : theme.surfaceSubtle)
-            .foregroundStyle(selected ? theme.filledActionForeground : theme.textPrimary)
-            .controlSize(.small)
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(CrispProminentButtonStyle(
+              tint: selected ? theme.accentBlue : theme.surfaceSubtle,
+              foreground: selected ? theme.filledActionForeground : theme.textPrimary,
+              borderColor: selected ? nil : theme.border,
+              compact: true,
+              cornerRadius: 8
+            ))
             .disabled(navigation.isSearchingPOIs)
           }
         }

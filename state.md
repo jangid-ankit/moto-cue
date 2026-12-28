@@ -1,6 +1,6 @@
 # Project State — `neurotorq-ai-v1`
 
-Last updated: **2026-12-28** (branch `feature/navigation`, HEAD `66fe1a1`)
+Last updated: **2026-12-28** (branch `feature/navigation`, parent `a0b73a5` + selective-loading / lifecycle-hardening / UI-contrast commit)
 
 ## 1. Goal & Scope
 **Pure-Swift iOS motorcycle riding voice assistant** combining:
@@ -42,7 +42,7 @@ xcrun devicectl device install app --device 00008140-0011395E3430801C .build/Der
 xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=00008140-0011395E3430801C' -derivedDataPath .build/DerivedData -allowProvisioningUpdates test
 ```
 
-> **Test note:** All 38 XCTests are pure unit tests (no live BLE, mic/CallKit, Google REST, SwiftUI layout, screen-lock transitions, or model loading). Only run physical-device `xcodebuild test` once per logic/model/policy batch when the phone is unlocked — use `build-for-testing` on `generic/platform=iOS` for pure UI/layout edits.
+> **Test note:** All 40 XCTests are pure unit tests (no live BLE, mic/CallKit, Google REST, SwiftUI layout, screen-lock transitions, or model loading). Only run physical-device `xcodebuild test` once per logic/model/policy batch when the phone is unlocked — use `build-for-testing` on `generic/platform=iOS` for pure UI/layout edits.
 
 ---
 
@@ -63,7 +63,7 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 │   ├── Resources/two_cities.wav
 │   ├── App/
 │   │   ├── AppDelegate.swift                # CoreBluetooth state restoration + OrientationLock helper
-│   │   └── NeuroTorqV1App.swift             # Owns AppContainer + scenePhase forwarding + optional auto-load
+│   │   └── NeuroTorqV1App.swift             # AppContainer + selective loadAllModels/downloadAndPrepareAll + .active-gated auto-load
 │   ├── BLE/
 │   │   ├── Honda/                           # HondaCrypto.swift, HondaENT.swift, HondaBTUManager.swift
 │   │   └── OBD2/                            # ELM327Session.swift, OBD2RideLogger.swift, OBD2Manager.swift
@@ -89,28 +89,28 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 │   │   ├── GGUFDownloader.swift             # HF download -> Documents/Models/
 │   │   ├── LlamaLFM3Backend.swift           # llama.cpp Metal/CPU + hybrid prefix snapshot + ThinkStreamFilter
 │   │   ├── FoundationModelsBackend.swift    # Apple FoundationModels optional backend
-│   │   ├── LLMSession.swift                 # Fast-Path + filler guard + coalesced GPU/CPU switch + computeSwitchLog
-│   │   ├── TTSModels.swift / TTSSession.swift / PhononTTSBackend.swift / MoonshineTTSBackend.swift
-│   │   ├── StreamingAudioPlayer.swift       # Single duplex AVAudioEngine (supports external CallKit session ownership)
+│   │   ├── LLMSession.swift                 # Fast-Path + filler guard + coalesced GPU/CPU/unload + single BackgroundTaskLease + loadedCpuThreads
+│   │   ├── TTSModels.swift / TTSSession.swift / PhononTTSBackend.swift / MoonshineTTSBackend.swift # + loadedPhononMimiMode
+│   │   ├── StreamingAudioPlayer.swift       # Single duplex AVAudioEngine + Always-On interruption/route/reset/format recovery + mic debug stats
 │   │   ├── CallKitSessionController.swift   # Local CallKit HFP session for locked-screen background audio
 │   │   ├── VoiceSessionCoordinator.swift    # Automatic / CallKitHFP / DirectDocked + A2DP TTS + Follow-up reopen
-│   │   ├── STTSession.swift                 # Moonshine 1T ORT + RMS gate + dynamic nav keyterms
-│   │   └── RideVoiceCoordinator.swift       # Audio Mode + Auto-Switch + BackgroundTaskLease + TTS cue owner token
+│   │   ├── STTSession.swift                 # Moonshine 1T ORT + RMS gate + dynamic nav keyterms + mic recovery/diagnostics
+│   │   └── RideVoiceCoordinator.swift       # StackLoadPlan + RideVoicePolicy + 5s Metal prompt + BG-only downgrade + TTS cue owner token
 │   └── UI/
-│       ├── AppTheme.swift                   # AppAppearance (System/Light/Dark) + WCAG daylight/dark palette tokens
-│       ├── ContentView.swift                # 3-tab layout (Ride | Nav | Bike & Rides) + LiveConsole cover + theme
-│       ├── LeanRideView.swift               # Lean primary screen with isolated leaf observers + speedometer launch
-│       ├── LiveConsoleView.swift            # OLED-dark/daylight landscape cluster + Nav Mute + leaf observers
+│       ├── AppTheme.swift                   # AppAppearance (System/Light/Dark) + WCAG daylight/dark & disabled tokens
+│       ├── ContentView.swift                # 3-tab layout (Ride | Nav | Bike & Rides) + LiveConsole cover + MetalSwitchPromptBanner
+│       ├── LeanRideView.swift               # Lean primary screen + leaf observers + lazy-load Mic Only + crisp disabled buttons
+│       ├── LiveConsoleView.swift            # OLED-dark/daylight landscape cluster + Nav Mute + MetalSwitchPromptBanner + leaf observers
 │       ├── NavigationLabView.swift          # Routes API lab, Mumbai presets, Sim GPS, Along-Route Places
-│       ├── VoiceAndComputeSettingsSheet.swift # Balanced presets, Appearance, Switch History, Audio/Mic/Lab settings
-│       ├── SharedVoiceComponents.swift      # BalancedActionButton, SystemPromptSheet, MicMeterBarView, MetricTile
+│       ├── VoiceAndComputeSettingsSheet.swift # PresetActionButton/LoadAllActionButton, saved-vs-CPU indicator, Mic/Switch diagnostics
+│       ├── SharedVoiceComponents.swift      # BalancedActionButton, CrispProminent/BorderedButtonStyle, MetalSwitchPromptBanner, SystemPromptSheet, MicMeterBarView, MetricTile
 │       ├── BikeDiagnosticsSheet.swift       # Raw ELM327 console, supported PIDs, Honda packet trace
 │       ├── BluetoothTelemetryView.swift     # Streamlined Bike & Rides tab + OBD2ScanSheet
 │       └── ComponentLabView.swift           # Balanced Developer Lab (STT/LLM/TTS) + STTBenchmarkView
 └── NeuroTorqV1Tests/
     ├── HondaBTUTests.swift                  # 9 tests
     ├── OBD2ManagerTests.swift               # 9 tests
-    ├── TelemetryAndVoicePolicyTests.swift   # 10 tests
+    ├── TelemetryAndVoicePolicyTests.swift   # 12 tests (+ StackLoadPlan & background/unlock policy tests)
     ├── NavigationTests.swift                # 10 tests (incl. Places DRIVE, live-log regressions, cue arbitration)
     └── Fixtures/
         ├── compute_routes_two_wheeler.json
@@ -140,51 +140,49 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
   - Fixed `SystemPromptSheet` preset highlighting (`SystemPromptPreset.matching(_:)`; previously `Bike + Route` was hardcoded active) and shortened nav title `"System P..."` → `"Prompt"`.
   - `LLMSession`: added `pendingRuntimeSwitch` coalescing + drain loop (no dropped lock switches during load/switch), `computeSwitchLog` (last 6 timestamped entries) + `lastComputeSwitch`, and `computeTag` captured from `metrics.computeLabel` (`nonisolated normalizedComputeTag`).
   - `RideVoiceCoordinator` + `NeuroTorqV1App`: synchronous `BackgroundTaskLease` on `willResignActiveNotification`, `didEnterBackgroundNotification`, and SwiftUI `@Environment(\.scenePhase)` forwarding; added `ensureCpuIfLockedBeforeTurn` safety guard before generation; unlocked live manual **Zero-GPU / Fast Metal** hot-switching of LFM3 while armed/recording.
+- `a0b73a5` — `docs(state): update handoff state and plan selective stack loading`.
+- **Current commit (selective loading, lock/unlock hardening, mic recovery & UI contrast)**:
+  - **Selective Stack Loading**: Pure `StackLoadPlan` in `RideVoiceCoordinator.swift` shared across `AppContainer.loadAllModels(forceReload:)`, `downloadAndPrepareAll()` (now guarded by `!isPreparingStack && !isAnyLoading`), and `RideVoiceCoordinator.loadMissingStack(forRideArm:)`. Added `TTSSession.loadedPhononMimiMode` and `LLMSession.loadedCpuThreads`; `VoiceAndComputeSettingsSheet` button switches cleanly between `Load All` (selective sync) and `Reload` (forced full reload).
+  - **Lock/Unlock Power & Stress Hardening**: Stopped switching on transient `.inactive` / `willResignActive` overlays (Control Center, Notification Center, banners). Deduplicated real-background triggers (`didEnterBackgroundNotification`, `protectedDataWillBecomeUnavailableNotification`, `scenePhase == .background`). Added `RideVoicePolicy.backgroundLLMAction(...)` to unload Metal when idle (Ride Voice off & mic off) with lazy reload on `Start Ride Voice`, `Mic Only` (now enabled whenever `!app.isAnyLoading`), `Load All`, or Lab `Load`, leaving Zero-GPU idle CPU untouched. Gated `autoLoadOnLaunch` on `scenePhase == .active` so background CoreBluetooth wakes never load models.
+  - **Single `BackgroundTaskLease` + Mid-Load Prewarm Skip**: Moved one shared `BackgroundTaskLease` onto `LLMSession` held until loads/switches/`pendingRuntimeAction` drain completely; both `loadSelectedBackend` and `performRuntimeAction` check `pendingRuntimeAction` before `prewarm()` so locking mid-load skips Metal `prewarm()`.
+  - **5 s Floating Metal Opt-In Prompt & Saved-vs-Runtime UI**: Added `MetalSwitchPromptBanner` (`SharedVoiceComponents.swift`) overlaid on both `ContentView` and `LiveConsoleView` (5 s countdown bar, `Metal (Xs)` tap, `×` dismiss; stays on CPU if ignored). Updated `VoiceAndComputeSettingsSheet` to show `Fast Metal` as outlined amber + `CPU (pref: M)` + amber note only when saved = Metal and runtime = CPU (guarded by `!isAnyLoading && !pendingSwitchToMetal` to prevent the Zero-GPU → Fast Metal flash/layout jump), plus compact `5s Metal prompt` toggle tip.
+  - **Always-On Mic Recovery & Diagnostics**: Added `AVAudioSession` interruption, route-change, media-services-reset, and input-format-drift recovery to `StreamingAudioPlayer` (strictly scoped to `configureAudioSession == true` so CallKit / `ENT On-Demand` is untouched) plus lifecycle health checks in `STTSession.verifyMicCaptureAliveAfterLifecycleChange(...)`, real `stream.addAudio` error capture in `MicAudioPump`, and a `Mic` row in `Voice & Compute → Runtime Status`.
+  - **Disabled Button Contrast (Light & Dark Mode)**: Added `disabledBackground`, `disabledBorder`, and `disabledForeground` to `AppTheme.swift`; updated `BalancedActionButton`; added `CrispProminentButtonStyle` / `CrispBorderedButtonStyle` across `LeanRideView`, `BluetoothTelemetryView`, `BikeDiagnosticsSheet`, `NavigationLabView`, and `ComponentLabView`; extracted `PresetActionButton` and `LoadAllActionButton` in `VoiceAndComputeSettingsSheet` to read `@Environment(\.isEnabled)`.
 
 ### Verified Runs & Test Status
-- **XCTest**: **38/38 passed** on iPhone 16 (`00008140-0011395E3430801C`) — `HondaBTUTests` 9/9, `NavigationTests` 10/10, `OBD2ManagerTests` 9/9, `TelemetryAndVoicePolicyTests` 10/10.
+- **XCTest**: **40/40 passed** on iPhone 16 (`00008140-0011395E3430801C`) — `HondaBTUTests` 9/9, `NavigationTests` 10/10, `OBD2ManagerTests` 9/9, `TelemetryAndVoicePolicyTests` 12/12 (0.151 s unit suite; latest post-recovery `xcodebuild test` passed in 32 s, `** TEST SUCCEEDED **`).
+- **Build & Install**: `build-for-testing` (`generic/platform=iOS`, 0 Swift warnings after UI contrast polish) + signed **Release** build (`com.ankit.neurotorq`) installed on iPhone 16.
 - **21-turn locked CallKit run (`bb8bd2d`, CPU `LFM3` + `Phonon 31m` ANE `fp16` + `Small-S` `1T ORT`)**: `TTFA` **1,025 ms avg** (`106–1,749 ms`) · `STT` **124 ms** · `TTFT` **489 ms** · **22.9 tok/s** · `RAM` **479–646 MB** · `Thermal: nominal`.
 - **39-turn Phase 2 live run (pre-`bc57274`)**: `TTFA` **777 ms avg** (`153–1,971 ms`; Fast-Path `153–297 ms` after warmup) · `STT` **139 ms** · `TTFT` **366 ms** · CPU `LFM3` **27.4–32.8 tok/s** · `RAM` **470–599 MB** · `Thermal: nominal` (exposed HTTP 400 `TWO_WHEELER` Places bug, `nav_distance_left`/`nav_next_turn` gaps, missing ride max/avg speed, restroom POI gap, and standalone filler chatter — all patched in `bc57274`).
 
 ---
 
-## 5. Planned Next — Selective Stack Loading (`Load All` / `downloadAndPrepareAll`)
+## 5. Planned Next — UI Consistency Audit & Code Audit
 
-**Problem confirmed in `NeuroTorqV1App.swift` (`loadAllModels()` and `downloadAndPrepareAll()`):**
-Both currently call `stt.loadSelectedModel()`, `llm.loadSelectedBackend(...)`, and `tts.loadSelectedBackend()` unconditionally. Each loader immediately unloads its existing resident model (`unloadCurrentModel()` / `await unloadCurrent()`), so if `LFM3` is already loaded from a Component Lab prompt test and the user taps **Load All**, `LFM3` is wiped, reloaded from disk, and re-prewarmed redundantly. *(By contrast, `RideVoiceCoordinator.loadMissingStack()` already skips ready models.)*
-
-### Implementation Plan
-1. **`NeuroTorqV1/Voice/TTSSession.swift`**:
-   - Add `@Published private(set) var loadedPhononMimiMode: PhononMimiMode?` (set on load, cleared in `unloadCurrent()`) so changing `fp16Fused` ↔ `fp32` triggers a TTS reload.
-2. **`NeuroTorqV1/App/NeuroTorqV1App.swift`**:
-   - Change `func loadAllModels(forceReload: Bool = false) async`:
-     - **STT**: load only if `forceReload || !stt.isReadyForMic || stt.loadedModel != stt.selectedModel || stt.loadedSingleThreadORT != stt.singleThreadORT`.
-     - **LLM**:
-       - Full load only if `forceReload || !llm.isReady || llm.loadedBackend != llm.selectedBackend`.
-       - If same GGUF is already loaded & ready, only `activeRuntimeGpuLayers != layers` differs (`llm.selectedBackend.requiresDownload`): call `await llm.switchRuntimeGpuLayers(layers, reason: "Load All sync")` instead of tearing down everything.
-     - **TTS**: load only if `forceReload || !tts.isReady || tts.loadedBackend != tts.selectedBackend || (tts.selectedBackend == .phonon31mANE && tts.loadedPhononMimiMode != tts.phononMimiMode)`.
-   - Apply the same per-component skip logic inside `downloadAndPrepareAll()` (so resuming after a partial download or preloaded LLM doesn't wipe resident models).
-3. **`NeuroTorqV1/UI/VoiceAndComputeSettingsSheet.swift`**:
-   - **`Reload`** (when `isStackReady`) calls `app.loadAllModels(forceReload: true)`.
-   - **`Load All`** (when partially or fully unloaded) calls `app.loadAllModels(forceReload: false)`.
-4. **Verification**:
-   - Manual check: load `LFM3` in Component Lab → open `Voice & Compute` → tap `Load All` → confirm `LLM` stays resident (no reload / no KV re-prewarm) while only `STT` and `TTS` load; then tap `Reload` and confirm all three reload.
-   - Extract a tiny pure helper (e.g. `StackLoadPlan.compute(...)`) if desired so selective load rules can be unit-tested offline.
+1. **UI Consistency Audit (across all views & sheets)**:
+   - Audit button styles, heights, corner radii, padding, typography, and disabled states across `LeanRideView`, `LiveConsoleView`, `NavigationLabView`, `BluetoothTelemetryView`, `BikeDiagnosticsSheet`, `VoiceAndComputeSettingsSheet`, `ComponentLabView`, `STTBenchmarkView`, and `SharedVoiceComponents` (catch any remaining raw `.bordered`/`.borderedProminent` buttons with washed-out disabled states, inconsistent spacing, or clipped/overflowing text).
+   - Verify Light Mode, Dark Mode, and `Keep Live Console Dark` contrast tokens (`AppTheme` vs hardcoded `.secondary`/`.red`/`.accentColor` colors).
+   - Check sheet headers, nav titles, alert/banner placement (including `MetalSwitchPromptBanner` clearance over `LiveConsoleView` top bar and `ContentView` safe area), and Dynamic Type / small-width behavior.
+2. **Code Audit (across App, BLE, Telemetry, Navigation, Voice, UI)**:
+   - Check concurrency & actor isolation (including pre-existing Swift 6 `Transcriber: Sendable` warnings in `STTSession.swift:302`), retain cycles / observer cleanup, and lock ordering (especially `StreamingAudioPlayer`, `MicAudioPump`, `LlamaLFM3Backend`).
+   - Review lifecycle & audio session edge cases (`Always-On`/`Mic Only` vs `ENT On-Demand`/CallKit vs proactive nav cues, `BackgroundTaskLease` expiration/re-entry, `RideVoiceCoordinator` state transitions).
+   - Flag dead/duplicated code, swallowed errors (`try?` / empty catches), unnecessary SwiftUI invalidations, and memory/power/thermal inefficiencies.
+   - Address findings in focused, verified batches (use `build-for-testing` for UI-only changes; `xcodebuild test` once per logic/policy batch on unlocked iPhone 16).
 
 ### Open On-Device Checks Pending
-- **Always-On Auto-Switch GPU↔CPU**: Re-test lock/unlock in Always-On mode on `66fe1a1` and inspect **`Voice & Compute → Runtime Status → Switch History (n_gpu=...)`** (or paste `Copy MD Report` after a locked turn). Remember unlocking immediately switches back to `Metal GPU`, so check `Switch History` — not just the top `LLM` tile.
+- **Mic Only Lock → Unlock → Lock Re-Test (Release build)**: Confirm 5 s floating Metal prompt, `Fast Metal` outlined-amber + `CPU (pref: M)` when ignored, and voice recognition on Lock #2 (if voice still doesn't register, capture **`Voice & Compute → Runtime Status → Mic`** and **`Switch History`** lines).
+- **Zero-GPU → Fast Metal & Disabled Contrast (Release build)**: Confirm no `"Running on CPU…"` flash/shift during switch, and inspect disabled button legibility in both Light and Dark modes.
+- **Selective Load & Idle-BG Unload**: Load `LFM3` in **Lab** → tap **Load All** (confirm LLM stays resident); flip `fp16` ↔ `fp32` (confirm only TTS reloads); test Control Center swipe (0 switches) and idle lock (`Unloaded · Entered Background`, then lazy reload via **Mic Only** or **Start Ride Voice**).
 - **Places API (New) Search Along Route**: Verify live `"shopping mall"` and `"bathroom"` queries after `travelMode: "DRIVE"` fix in `bc57274` (confirm `places.googleapis.com` is enabled on the Google Cloud API key).
-- **Visual QA**: Confirm updated balanced button rows (`Voice & Compute`, `Component Lab`, `STT Benchmark`, `Prompt`), `SystemPromptSheet` preset highlights, and landscape `LiveConsoleView` in both Light and OLED-Dark modes.
-- **Release Install**: Current phone build was installed via Debug `xcodebuild test`; install a signed **Release** build when ready for road testing.
 
 ---
 
 ## 6. Critical Technical Gotchas (Do Not Regress)
 1. **Keep `systemPrompt` static for prefix caching**: Never inject live OBD2 or navigation values into `LLMConfig.systemPrompt` (that busts `LlamaLFM3Backend`'s `cachedStateBytes` and forces a ~1.5–2 s re-prefill). Always inject `LIVE BIKE STATUS` / `NAVIGATION_JSON` / `POIS_*` / `LAST Xs STATS` / `RECENT SAVED RIDES` ephemerally via `turnContext`.
-2. **Metal `Error 6` lock safety**: Never invoke `LlamaLFM3Backend` with `n_gpu > 0` while backgrounded/locked. Always quiesce via `unload()` + `llama_synchronize` before suspending or switching to `n_gpu = 0`. Acquire `BackgroundTaskLease` synchronously in lifecycle observers before spawning async work.
+2. **Metal `Error 6` lock safety**: Never invoke `LlamaLFM3Backend` with `n_gpu > 0` while backgrounded/locked. Always quiesce via `unload()` + `llama_synchronize` before suspending or switching to `n_gpu = 0`. Acquire `LLMSession`'s single shared `BackgroundTaskLease` synchronously on real background/lock notifications (`didEnterBackground`, `protectedDataWillBecomeUnavailable`, `scenePhase == .background`) and keep it held until `isLoading == false && isSwitchingCompute == false && pendingRuntimeAction == nil`. Check `pendingRuntimeAction` before `prewarm()` so locking mid-load skips Metal prefill.
 3. **CallKit vs `StreamingAudioPlayer` ownership**: In `ENT On-Demand`, `VoiceSessionCoordinator` owns `AVAudioSession` activation/deactivation; pass `configureAudioSession: false` into `STTSession.startRecording` and `TTSSession.openLiveStream`. Idle proactive nav cues briefly activate `.playback` / `.spokenAudio` with `[.duckOthers]` (never CallKit) and deactivate afterward. Always wait `~250 ms` acoustic tail after `player.waitUntilDrained()` before reopening mic.
 4. **Proactive nav TTS arbitration**: Guard `speakProactiveNavigationCue` with `activeNavCueToken` so preempting voice turns, `stopRideVoice()`, or nav mute cancel cleanly without `defer` touching the new turn's session or mic mute state. `DeferredNavigationCueSlot` drops time-critical cues when busy and expires non-critical cues after `20 s`.
-5. **`StreamingAudioPlayer` lock ordering**: Never call `engine.inputNode.removeTap(onBus: 0)` while holding `self.lock` (`NSRecursiveLock`).
+5. **`StreamingAudioPlayer` lock ordering & ownership**: Never call `engine.inputNode.removeTap(onBus: 0)` while holding `self.lock` (`NSRecursiveLock`), and always keep `StreamingAudioPlayer`'s interruption/route/reset/format-drift auto-recovery scoped to `configureAudioSession == true` so it never interferes with CallKit / `ENT On-Demand`.
 6. **`ORT: 1T`, `MicMeterState` & Leaf Observers**: Keep `MOONSHINE_ORT_SINGLE_THREAD=1` and keep high-frequency meter/telemetry/GPS state isolated to leaf views (`MicMeterBarView`, `GlanceTelemetryStrip`, `LiveConsoleView` leaf views) so SwiftUI never runs 5–10 Hz full-screen diffs.
 7. **Honda Keychain & Ignition Reconnect**: Keep `NeuroTorq.HondaBTU` Keychain service and `NeuroTorq.HondaBTU.central` / `NeuroTorq.OBD2.central` restoration IDs unchanged. Cold launch must stay `Off` unless CoreBluetooth state restoration wakes the app.
 8. **Google Routes / Places REST Headers & Locale**: Direct `URLSession` calls to `routes.googleapis.com` and `places.googleapis.com` **must** send `X-Ios-Bundle-Identifier: com.ankit.neurotorq` (otherwise iOS-restricted keys HTTP-403) and `languageCode: "en-IN"` (omitting returns Assamese turn instructions in India). Guard `CLLocationManager.startUpdatingLocation()` behind authorization status.

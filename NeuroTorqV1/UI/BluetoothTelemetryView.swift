@@ -61,8 +61,8 @@ struct BluetoothTelemetryView: View {
       Button("Request Phone Mode") {
         honda.requestPhoneMode()
       }
-      .buttonStyle(.borderedProminent)
-      .controlSize(.small)
+      .font(.subheadline.weight(.semibold))
+      .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
       .disabled(!honda.snapshot.canRequestMode)
 
       Divider()
@@ -184,10 +184,12 @@ struct BluetoothTelemetryView: View {
             telemetry.startRideRecording()
           }
         }
-        .foregroundStyle(theme.filledActionForeground)
-        .buttonStyle(.borderedProminent)
-        .tint(telemetry.isRecording ? theme.danger : theme.success)
-        .controlSize(.small)
+        .font(.subheadline.weight(.semibold))
+        .buttonStyle(CrispProminentButtonStyle(
+          tint: telemetry.isRecording ? theme.danger : theme.success,
+          compact: true,
+          cornerRadius: 8
+        ))
         .disabled(telemetry.connectedDeviceId == nil || telemetry.isMockMode)
 
         if let hc = telemetry.healthCheck {

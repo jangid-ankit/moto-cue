@@ -14,8 +14,15 @@ struct BalancedActionButton: View {
 
   var body: some View {
     let theme = AppTheme.make(for: colorScheme)
-    let fillColor: Color = isPrimary ? (tint ?? theme.accentBlue) : theme.surfaceSubtle
-    let inkColor: Color = isPrimary ? theme.filledActionForeground : (tint ?? theme.textPrimary)
+    let fillColor: Color = isEnabled
+      ? (isPrimary ? (tint ?? theme.accentBlue) : theme.surfaceSubtle)
+      : theme.disabledBackground
+    let inkColor: Color = isEnabled
+      ? (isPrimary ? theme.filledActionForeground : (tint ?? theme.textPrimary))
+      : theme.disabledForeground
+    let borderColor: Color = isEnabled
+      ? (isPrimary ? fillColor : theme.border)
+      : theme.disabledBorder
 
     Button(action: action) {
       HStack(spacing: 4) {
@@ -38,11 +45,71 @@ struct BalancedActionButton: View {
       .background(fillColor, in: RoundedRectangle(cornerRadius: 10))
       .overlay(
         RoundedRectangle(cornerRadius: 10)
-          .stroke(isPrimary ? fillColor : theme.border, lineWidth: isPrimary ? 0 : 1)
+          .stroke(borderColor, lineWidth: (isEnabled && isPrimary) ? 0 : 1)
       )
-      .opacity(isEnabled ? 1.0 : 0.45)
     }
     .buttonStyle(.plain)
+  }
+}
+
+/// Drop-in prominent button style with readable high-contrast disabled colors in Light & Dark modes.
+struct CrispProminentButtonStyle: ButtonStyle {
+  var tint: Color? = nil
+  var foreground: Color? = nil
+  var borderColor: Color? = nil
+  var compact: Bool = false
+  var cornerRadius: CGFloat = 10
+
+  @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.colorScheme) private var colorScheme
+
+  func makeBody(configuration: Configuration) -> some View {
+    let theme = AppTheme.make(for: colorScheme)
+    let activeFill = tint ?? theme.accentBlue
+    let activeInk = foreground ?? theme.filledActionForeground
+    let fill = isEnabled ? activeFill : theme.disabledBackground
+    let ink = isEnabled ? activeInk : theme.disabledForeground
+    let stroke = isEnabled ? (borderColor ?? activeFill) : theme.disabledBorder
+    let showStroke = !isEnabled || borderColor != nil
+
+    configuration.label
+      .foregroundStyle(ink)
+      .padding(.horizontal, compact ? 10 : 12)
+      .padding(.vertical, compact ? 6 : 8)
+      .background(fill, in: RoundedRectangle(cornerRadius: cornerRadius))
+      .overlay(
+        RoundedRectangle(cornerRadius: cornerRadius)
+          .stroke(stroke, lineWidth: showStroke ? 1 : 0)
+      )
+      .opacity(configuration.isPressed && isEnabled ? 0.85 : 1.0)
+  }
+}
+
+/// Drop-in bordered button style with readable high-contrast disabled colors in Light & Dark modes.
+struct CrispBorderedButtonStyle: ButtonStyle {
+  var tint: Color? = nil
+  var compact: Bool = false
+  var cornerRadius: CGFloat = 8
+
+  @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.colorScheme) private var colorScheme
+
+  func makeBody(configuration: Configuration) -> some View {
+    let theme = AppTheme.make(for: colorScheme)
+    let fill = isEnabled ? theme.surfaceSubtle : theme.disabledBackground
+    let ink = isEnabled ? (tint ?? theme.accentBlue) : theme.disabledForeground
+    let stroke = isEnabled ? theme.border : theme.disabledBorder
+
+    configuration.label
+      .foregroundStyle(ink)
+      .padding(.horizontal, compact ? 10 : 12)
+      .padding(.vertical, compact ? 6 : 8)
+      .background(fill, in: RoundedRectangle(cornerRadius: cornerRadius))
+      .overlay(
+        RoundedRectangle(cornerRadius: cornerRadius)
+          .stroke(stroke, lineWidth: 1)
+      )
+      .opacity(configuration.isPressed && isEnabled ? 0.82 : 1.0)
   }
 }
 
@@ -266,10 +333,93 @@ struct MetricTile: View {
         .font(.caption2)
         .foregroundStyle(theme.textTertiary)
         .lineLimit(1)
+        .minimumScaleFactor(0.72)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(8)
     .background(theme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
     .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border.opacity(0.8), lineWidth: 0.5))
+  }
+}
+
+/// Floating opt-in banner shown briefly on unlock when LFM3 stayed on CPU after a background lock.
+/// Observes only `rideVoice` so high-frequency telemetry/nav ticks never trigger redraws.
+struct MetalSwitchPromptBanner: View {
+  @ObservedObject var rideVoice: RideVoiceCoordinator
+  var compactLandscape: Bool = false
+
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    if let prompt = rideVoice.metalSwitchPrompt {
+      let theme = AppTheme.make(for: colorScheme)
+      TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+        let remaining = max(0, prompt.expiresAt.timeIntervalSince(context.date))
+        let fraction = prompt.durationSec > 0 ? min(1, remaining / prompt.durationSec) : 0
+
+        VStack(spacing: 0) {
+          HStack(spacing: 8) {
+            Image(systemName: "bolt.circle.fill")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(theme.warning)
+
+            Text("On CPU · Switch to Metal?")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(theme.textPrimary)
+              .lineLimit(1)
+              .minimumScaleFactor(0.82)
+
+            Spacer(minLength: 4)
+
+            Button {
+              rideVoice.acceptMetalSwitchPrompt()
+            } label: {
+              Text("Metal (\(Int(ceil(remaining)))s)")
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(theme.filledActionForeground)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .frame(minHeight: compactLandscape ? 30 : 32)
+                .background(theme.warning, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Switch LLM to Metal GPU")
+
+            Button {
+              rideVoice.dismissMetalSwitchPrompt()
+            } label: {
+              Image(systemName: "xmark")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(theme.textSecondary)
+                .frame(width: 28, height: 28)
+                .background(theme.surfaceSubtle, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Stay on CPU")
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, compactLandscape ? 6 : 8)
+
+          Rectangle()
+            .fill(theme.warning.opacity(0.22))
+            .frame(height: 3)
+            .overlay(alignment: .leading) {
+              Rectangle()
+                .fill(theme.warning)
+                .scaleEffect(x: fraction, y: 1, anchor: .leading)
+            }
+        }
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: 14))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(
+          RoundedRectangle(cornerRadius: 14)
+            .stroke(theme.border, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(theme.isDark ? 0.45 : 0.14), radius: 10, x: 0, y: 4)
+        .frame(maxWidth: compactLandscape ? 420 : .infinity)
+      }
+      .transition(.move(edge: .top).combined(with: .opacity))
+      .animation(.easeOut(duration: 0.2), value: rideVoice.metalSwitchPrompt?.id)
+    }
   }
 }
