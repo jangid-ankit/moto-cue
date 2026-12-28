@@ -167,35 +167,39 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 
 ---
 
-## 5. Planned Next — Efficiency, Power & Resource Profiling (Mock-Only)
+## 5. Efficiency, Power & Resource Profiling Results (2026-12-28, Mock-Only)
 
-Goal: Profile **CPU, RAM, leaks, SwiftUI redraws, audio/GPU/ANE rails, thermal, and power consumption** using **OBD2 Mock Ride + Simulated GPS Nav** (no bike needed) to identify concrete optimization targets.
+Profiled on physical iPhone 16 (`A18`, UDID `00008140-0011395E3430801C`, iOS `27.3.1`, **Release** build PID `3400`, wireless CoreDevice — no USB charging heat) using `xcrun xctrace` (`Power Profiler`, `Time Profiler`, `SwiftUI`, `Audio System Trace`, `Leaks`).
 
-### Automation Split (`xcrun xctrace` Confirmed Available)
-- **Automated by agent (CLI)**: `xcrun xctrace record` against `A18 (27.3.1)` (`00008140-0011395E3430801C`) — available templates include `Power Profiler`, `Time Profiler`, `SwiftUI`, `Animation Hitches`, `Allocations`, `Leaks`, `Audio System Trace`, `Metal System Trace`, `Core ML`, `Activity Monitor`, and `System Trace`. Agent can start/stop timed recordings, export `.trace` tables via `xcrun xctrace export`, and summarize top hotspots, wakeups, SwiftUI body counts, memory growth, and power rails.
-- **Manual by user**: Driving app UI/scenarios during each 60–90 s window (Mock Ride, Load All, Start Ride Voice, speaking turns, screen lock/unlock, mode switches), and unplugging USB for any true battery-%/thermal soak (charging masks battery drain and adds heat).
-- **Workflow**: User says *"Ready for Sx"* → agent starts `xctrace` → user performs scenario → agent stops, exports, and reports optimization findings.
+### Baseline Metrics Table
+| Scenario | State | Avg CPU | Peak / p95 CPU | CPU Instr / 60s | CPU / GPU Impact | Key Finding |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **S1** | Cold Idle (`Ride`, unloaded) | **0.33%** *(0.01% TP)* | 0.0% p50 | 1.5B | 5 / 0 | **PASS** — 40.4 s continuous `0.0%` CPU, zero stray timers, CoreLocation `None` |
+| **S2** | Mock OBD2 + Nav Sim (Voice Off, unloaded) | **13.75%** | 90% p95 / 110% max | 14.3B | 6 / 0 | **FAIL (`>10%`)** — flat across tabs (`Ride` `14.16%`, `Nav` `13.54%`, `Console` `13.56%`); `112,233` SwiftUI updates / 30 s, 0 hitches |
+| **S3a-pre** | Mock + Sim, models loaded (Voice Off, CPU pref) | **14.20%** | 100% p95 / 160% max | 15.3B | 15 / 0 | Idle loaded models add only **+0.45% CPU**; exposed `lstat()` = `4.2%` |
+| **S3a** | Always-On Gated (Unlocked, silent) | **14.79%** | 100% p95 / 200% max | 15.2B | 6 / 0 | Net duplex mic + RMS gate + Moonshine 1T idle = **+0.59% CPU**; `AURemoteIO` `6 ms` (`0.01%`), 0 hang risks, `Normal` IO, `Nominal` thermal |
+| **S3b** | Always-On Gated (**Screen Locked**) | **14.33%** | 100% p95 / 200% max | 13.7B | 6 / 0 | **CRITICAL** — Display `0.0%`, yet Main Thread burned `7,359 / 8,725 ms` (`84.3%`)! *(Moonshine ORT `~1.8%` came from brief room noise, not a gate bug)* |
+| **S4a** | `ENT On-Demand` Idle (Unlocked, mic off) | **12.54%** | 80% p95 / 110% max | 14.0B | 8 / 0 | **-2.25% CPU** & **-31% active ticks** vs Always-On (`1,335` vs `1,937`) |
+| **S4b** | `ENT On-Demand` 4 Turns (**CPU `Zero-GPU`**) | **25.63%** | 100% p95 / 450% max | **80.0B** *(+66.0B)* | **184 / 0** *(sum 184)* | Heavy `ggml_vec_dot_q4_0_q8_0` / `dequantize_row_q4_0` across 4.5 cores |
+| **S4c** | `ENT On-Demand` 4 Turns (**`Fast Metal`**) | **18.87%** | 100% p95 / 230% max | **34.6B** *(+20.6B)* | **109 / 54** *(sum 163)* | **-69% extra CPU instr**, **-11% combined `CPU+GPU` impact** (peak `36 → 23`); Phonon ANE verified (`ANE_ProgramSendRequest`, `MLE5ExecutionStream`) |
+| **S5** | `Leaks` churn (2× idle + 2× `Mic Only` lock/unlock, 90 s) | — | — | — | — | PID `3400` survived all 4 churn cycles cleanly (no crash/GPU error); `3.0 GB` trace saved for Instruments UI inspection (`xctrace export` omits `Leaks` XML) |
 
-### Test Scenarios (60–90 s steady-state windows each)
-1. **S1 — Cold Idle Baseline**: Launch app, leave on `Ride` tab with models unloaded and nothing running (verifies ~0% idle CPU, flat RAM, zero stray timers).
-2. **S2 — Mock OBD2 + Simulated Nav (Voice Off)**: Run `Mock Ride` (~5 Hz) + Mumbai preset `Simulate` (~5 Hz); capture `Ride` tab, `Nav` tab, and landscape `LiveConsoleView` (OLED Dark vs Light) to measure `uiTick` throttling, sim loop overhead, and SwiftUI diffs.
-3. **S3 — Always-On Gated Listening (Silent Room + Mock + Nav Sim)**: Capture unlocked (90 s) and screen-locked (90 s) to isolate continuous `AVAudioEngine` duplex tap, converter allocations, RMS gate, and `MoonshineVoice` 1T ORT idle cost.
-4. **S4 — ENT On-Demand Idle vs Active Turns (Mock + Nav Sim)**: Capture armed idle (`ENT Ready`, mic off, 90 s), then 3–5 mixed Fast-Path + LLM turns comparing **Zero-GPU (CPU)** vs **Fast Metal (GPU)** with `Phonon 31m` ANE `fp16` (measures idle savings and energy-per-turn / RAM / thermal).
-5. **S5 — Lock/Unlock & Load/Unload Churn**: 2× idle lock/unlock (`Unloaded · Entered Background` → lazy reload) + 2× `Mic Only` lock→unlock→lock to verify leak-free teardown, zero GPU errors, and flat post-churn RAM.
-6. **S6 — Unplugged Thermal & Battery Soak (15–30 min, optional)**: Unplugged mock ride + nav sim locked (comparing Always-On vs ENT On-Demand) for real battery % drain & thermal behavior without USB charging noise.
+### Prioritized Optimization Targets
+- **P0 — Off-Screen & Locked-Screen SwiftUI Diff Storm (~11–12% CPU wasted unlocked & locked):**
+  - `TabView` keeps hidden tabs alive; `BluetoothTelemetryView` (`let _ = telemetry.uiTick` at root) re-evaluates `ridesHistorySection` (`ForEach(rides)`, `ShareLink(item: URL(fileURLWithPath:))`, `rideSummaryLine`) 5×/sec even hidden/locked → `ridesHistorySection.getter` = `4.1–5.6%` of samples and **`lstat()` = `4.2%`** (`360 ms` / 60 s main-thread disk syscalls).
+  - `NavigationLabView` (`@ObservedObject var navigation` at root) re-evaluates `modifiersSection`, `simulationSection`, `liveHudSection`, `routeInputSection` 5×/sec even hidden/locked.
+  - Sim math itself (`stepMockTick` + `stepSimulationTick` + `NavigationEngine`) is only **~0.3% total CPU**.
+  - **Action:** Pause `TelemetryStore` / `NavigationStore` UI publication while `scenePhase == .background` (keep recording/CSV, ring buffer, nav engine, and voice cues live; flush on `.active`), and isolate leaf observers in `BluetoothTelemetryView` and `NavigationLabView`. **Expected:** S2 `13.75% → ~1–2%`, S3b locked `14.33% → ~2–3%`, S4a `12.54% → ~0.5–1%`.
+- **P1 — `llama.xcframework` Metal Residency-Set Thread Active Even on CPU (`~1.1–2.3%`):**
+  - `llama: __ggml_metal_rsets_init_block_invoke` fired consistently in S3a-pre (`196 ms`, `2.3%`), S3a (`107 ms`, `1.2%`), S3b locked (`101 ms`, `1.2%`), S4a (`108 ms`, `1.4%`), S4b CPU (`166 ms`, `1.1%`), and S4c (`246 ms`, `2.1%`).
+  - **Action:** Investigate `ggml-metal` residency-set background init/keepalive in `llama.xcframework` (`llama_backend_init` / device selection / env vars) to suppress or defer it when running CPU-only or locked.
+- **P2 — Audio Tap Converter Buffer Reuse (Low Priority, Optional):**
+  - `ExtendedAudioBufferList_Destroy` (`33–104 ms`) + `EABLImpl::create` (`43 ms`) + `AURemoteIO::IOThread` (`207 ms` locked vs `6 ms` unlocked) — reuse converter output buffer in `StreamingAudioPlayer`.
+- **S3b ORT Note (No Action Needed):** The `~1.8%` Moonshine ORT work in S3b was caused by brief real-world room noise during the locked recording (RMS gate opened briefly as expected).
+- **S6 — Unplugged Thermal & Battery Soak (15–30 min, optional post-P0/P1):** Re-verify S2 + S3b with `xctrace` after P0/P1, then run an unplugged locked soak comparing `Always-On` vs `ENT On-Demand`.
 
-### Trace Passes (Keep Overhead Isolated)
-- **Pass A (Power & CPU)**: `Power Profiler` (standalone first for clean rails), then `Time Profiler` + `Activity Monitor` across S1–S4.
-- **Pass B (UI Efficiency)**: `SwiftUI` + `Animation Hitches` on S2 (catch unnecessary body evaluations on `Ride`, `Nav`, and `LiveConsoleView`).
-- **Pass C (Memory & Leaks)**: `Allocations` + `Leaks` across S4–S5 (check history arrays, pre-roll/audio buffers, retain cycles).
-- **Pass D (Audio / GPU / ANE)**: `Audio System Trace` on S3; `Metal System Trace` / `Core ML` on S4 (Fast Metal vs Zero-GPU + Phonon ANE).
-
-### Key Metrics & Optimization Triggers
-- **S1 Idle**: Target `< 2%` CPU, flat RAM, minimal wakeups.
-- **S2 Mock + Nav**: Target `< 10%` avg CPU; no root-view SwiftUI diff storms at 5 Hz.
-- **S3 vs S4 Idle**: Quantify exact CPU % / power rail savings of `ENT On-Demand` vs `Always-On Gated` (plus tap buffer reuse opportunity).
-- **S4 Turns**: Energy/CPU/RAM/thermal comparison of **Zero-GPU** vs **Fast Metal** per spoken turn.
-- **S5 Churn**: 0 leaks; RAM returns near baseline after unload.
+### Trace Files (Outside Git)
+Saved under `/Users/Ankit/.gemini/antigravity/brain/9ce83925-a25d-4914-948c-29438878875f/scratch/traces/` (`S1_*`, `S2_*`, `S3a_*`, `S3b_*`, `S4a_*`, `S4b_*`, `S4c_*`, `S5_leaks.trace`).
 
 ### Deferred Low-Risk Cleanup (Optional, Post-Profiling)
 - Replace pre-existing invalid SF Symbol `"figure.motorcycling"` in `LeanRideView.swift` (flagged in runtime log).
