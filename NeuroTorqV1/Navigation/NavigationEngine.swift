@@ -58,6 +58,7 @@ struct NavigationEngine: Sendable {
   private var lastEffectiveSpeedMps: Double = 0
   private var lastSpeedSource: SpeedSource = .none
   private var deadReckoningStartedAt: Date?
+  private var wasDeadReckoning = false
   private var lastAdvanceAt: Date?
   private var offRouteSince: Date?
   private var didAnnounceArrival = false
@@ -93,6 +94,7 @@ struct NavigationEngine: Sendable {
     currentStepIndex = 0
     lastGPSFixAt = nil
     deadReckoningStartedAt = nil
+    wasDeadReckoning = false
     lastAdvanceAt = now
     offRouteSince = nil
     didAnnounceArrival = false
@@ -119,6 +121,7 @@ struct NavigationEngine: Sendable {
     lastEffectiveSpeedMps = 0
     lastSpeedSource = .none
     deadReckoningStartedAt = nil
+    wasDeadReckoning = false
     lastAdvanceAt = nil
     offRouteSince = nil
     didAnnounceArrival = false
@@ -151,7 +154,9 @@ struct NavigationEngine: Sendable {
   mutating func considerAlternateRoute(_ candidate: RouteResult, now: Date = Date()) -> NavigationAction? {
     guard let active = indexedRoute else { return nil }
     let remainingNow = active.remainingDurationSec(atAlongM: lastAlongM)
+    guard candidate.durationSeconds > 0, remainingNow.isFinite else { return nil }
     let saveSec = remainingNow - candidate.durationSeconds
+    guard saveSec.isFinite else { return nil }
     let saveMin = Int((saveSec / 60.0).rounded())
     guard saveMin >= config.alternateSaveThresholdMin else { return nil }
     pendingAlternate = PendingAlternateRoutePrompt(
@@ -167,7 +172,9 @@ struct NavigationEngine: Sendable {
     clearExpiredAlternate(now: now)
     guard let prompt = pendingAlternate else { return nil }
     pendingAlternate = nil
-    _ = loadRoute(prompt.route, destinationLabel: destinationLabel, now: now)
+    guard loadRoute(prompt.route, destinationLabel: destinationLabel, now: now) != nil else {
+      return nil
+    }
     return prompt.route
   }
 
@@ -178,7 +185,15 @@ struct NavigationEngine: Sendable {
     ecuTimestamp: Date? = nil
   ) -> NavigationUpdateResult? {
     guard let indexed = indexedRoute else { return nil }
+    guard fix.horizontalAccuracyM >= 0,
+          fix.horizontalAccuracyM.isFinite,
+          fix.coordinate.latitude.isFinite,
+          fix.coordinate.longitude.isFinite
+    else { return nil }
     let now = fix.timestamp
+    if let lastGPSFixAt, now < lastGPSFixAt {
+      return nil
+    }
     clearExpiredAlternate(now: now)
 
     let fused = resolveSpeed(
@@ -193,6 +208,7 @@ struct NavigationEngine: Sendable {
     lastGPSFixAt = now
     lastAdvanceAt = now
     deadReckoningStartedAt = nil
+    wasDeadReckoning = false
 
     let proj = indexed.project(fix.coordinate, hintIndex: lastMatchedIndex)
     lastMatchedIndex = proj.matchedIndex
@@ -250,8 +266,6 @@ struct NavigationEngine: Sendable {
       deadReckoningStartedAt = lastGPSFixAt.addingTimeInterval(config.gpsStaleThresholdSec)
     }
     let drElapsed = now.timeIntervalSince(deadReckoningStartedAt ?? now)
-    guard drElapsed <= config.maxDeadReckoningSec else { return nil }
-
     let fused = resolveSpeed(
       gpsSpeedMps: lastEffectiveSpeedMps,
       isSimulated: false,
@@ -259,7 +273,25 @@ struct NavigationEngine: Sendable {
       ecuTimestamp: ecuTimestamp,
       now: now
     )
-    guard fused.speedMps > 1.0 else { return nil }
+    guard drElapsed <= config.maxDeadReckoningSec, fused.speedMps > 1.0 else {
+      if wasDeadReckoning {
+        wasDeadReckoning = false
+        return buildResult(
+          indexed: indexed,
+          matchedIndex: lastMatchedIndex,
+          alongM: lastAlongM,
+          distanceFromRouteM: 0,
+          speedMps: fused.speedMps,
+          speedSource: fused.source,
+          isOffRoute: false,
+          isDeadReckoning: false,
+          now: now,
+          actions: []
+        )
+      }
+      return nil
+    }
+    wasDeadReckoning = true
 
     let dt = max(0, min(5.0, now.timeIntervalSince(lastAdvanceAt ?? now)))
     lastAdvanceAt = now
@@ -305,12 +337,15 @@ struct NavigationEngine: Sendable {
     now: Date
   ) -> (speedMps: Double, source: SpeedSource) {
     if !isSimulated,
-       let ecuSpeedKmh, ecuSpeedKmh >= 0,
-       let ecuTimestamp, now.timeIntervalSince(ecuTimestamp) <= config.ecuSpeedMaxAgeSec
+       let ecuSpeedKmh, ecuSpeedKmh >= 0, ecuSpeedKmh.isFinite,
+       let ecuTimestamp
     {
-      return (ecuSpeedKmh / 3.6, .ecu)
+      let age = now.timeIntervalSince(ecuTimestamp)
+      if age >= -1.0 && age <= config.ecuSpeedMaxAgeSec {
+        return (ecuSpeedKmh / 3.6, .ecu)
+      }
     }
-    if let gpsSpeedMps, gpsSpeedMps >= 0 {
+    if let gpsSpeedMps, gpsSpeedMps >= 0, gpsSpeedMps.isFinite {
       return (gpsSpeedMps, isSimulated ? .simulated : .gps)
     }
     return (0, .none)
@@ -345,15 +380,16 @@ struct NavigationEngine: Sendable {
     }
 
     guard speedMps >= config.minOffRouteSpeedMps else {
+      offRouteSince = nil
       return true
     }
 
-    if offRouteSince == nil {
+    guard let since = offRouteSince else {
       offRouteSince = now
       return true
     }
 
-    let elapsed = now.timeIntervalSince(offRouteSince!)
+    let elapsed = now.timeIntervalSince(since)
     guard elapsed >= config.offRouteDurationSec else { return true }
 
     let cooldownOk = lastRerouteRequestAt.map { now.timeIntervalSince($0) >= config.rerouteCooldownSec } ?? true
@@ -443,6 +479,7 @@ struct NavigationEngine: Sendable {
         if distToTurn <= 30.0 && !emittedStepCues.contains(nowKey) {
           emittedStepCues.insert(nowKey)
           emittedStepCues.insert(warnKey)
+          emittedStepCues.insert(previewKey)
           let actionLabel = NavigationInstruction.humanizeManeuver(targetStep.maneuver)
           actions.append(.speak(NavigationCue(
             kind: .turnNow,
@@ -600,8 +637,10 @@ struct NavigationEngine: Sendable {
   }
 
   static func roundMetersForSpeech(_ meters: Int) -> Int {
+    if meters <= 0 { return 0 }
     if meters < 50 { return max(10, (meters / 10) * 10) }
     if meters < 250 { return ((meters + 12) / 25) * 25 }
+    if meters >= 975 && meters < 1000 { return 950 }
     return ((meters + 25) / 50) * 50
   }
 }

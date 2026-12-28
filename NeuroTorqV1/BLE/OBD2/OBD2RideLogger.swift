@@ -229,10 +229,10 @@ final class OBD2RideLogger {
       }
       do {
         try self.fileManager.createDirectory(at: self.baseRidesURL, withIntermediateDirectories: true)
-        let fileName = Self.formatFileName(startedAtMs: startedAtMs)
+        let fileName = uniqueFileName(startedAtMs: startedAtMs)
         let fileURL = self.baseRidesURL.appendingPathComponent(fileName)
         let headerData = Data((Self.csvHeader + "\n").utf8)
-        try headerData.write(to: fileURL, options: .atomic)
+        try headerData.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
 
         let summary = OBDRideSummaryPayload(
           id: "ride_\(startedAtMs)",
@@ -320,22 +320,22 @@ final class OBD2RideLogger {
       mode: fuelModel)
 
     let dtMs: Int64? = lastSampleAtMs > 0 ? (s.timestampMs - lastSampleAtMs) : nil
+    summary.rowCount += 1
+    summary.errorCount += s.sweepErrors
+    if let rpm = s.rpm, rpm > summary.maxRpm { summary.maxRpm = rpm }
+    if let spd = s.speedKmh, spd > summary.maxSpeedKmh { summary.maxSpeedKmh = spd }
+    if let oil = s.oilTempC {
+      summary.maxOilTempC = summary.maxOilTempC.map { max($0, oil) } ?? oil
+    }
     if let dtMs, dtMs > 0 {
       let usedL = OBDFuelEstimator.integrateFuelUsedL(
         prevRateLh: lastFuelRateLh, nextRateLh: est.fuelRateLh, deltaMs: dtMs)
       let distKm = OBDFuelEstimator.integrateDistanceKm(
         prevSpeedKmh: lastSpeedKmh, nextSpeedKmh: s.speedKmh, deltaMs: dtMs)
-      summary.rowCount += 1
-      summary.errorCount += s.sweepErrors
       summary.estFuelUsedL += usedL
       summary.distanceEstKm += distKm
-      if let rpm = s.rpm, rpm > summary.maxRpm { summary.maxRpm = rpm }
-      if let spd = s.speedKmh, spd > summary.maxSpeedKmh { summary.maxSpeedKmh = spd }
-      if let oil = s.oilTempC, (summary.maxOilTempC == nil || oil > summary.maxOilTempC!) {
-        summary.maxOilTempC = oil
-      }
-      activeSummary = summary
     }
+    activeSummary = summary
 
     lastSampleAtMs = s.timestampMs
     lastSpeedKmh = s.speedKmh
@@ -359,10 +359,10 @@ final class OBD2RideLogger {
   private func flushUnlocked() {
     guard let fileURL = activeFileURL, !csvBuffer.isEmpty else { return }
     let chunk = csvBuffer.joined(separator: "\n") + "\n"
-    csvBuffer.removeAll(keepingCapacity: true)
-    lastFlushMs = Int64(Date().timeIntervalSince1970 * 1000)
-
-    guard let data = chunk.data(using: .utf8) else { return }
+    guard let data = chunk.data(using: .utf8) else {
+      csvBuffer.removeAll(keepingCapacity: true)
+      return
+    }
     do {
       if fileManager.fileExists(atPath: fileURL.path) {
         let handle = try FileHandle(forWritingTo: fileURL)
@@ -370,10 +370,19 @@ final class OBD2RideLogger {
         try handle.seekToEnd()
         try handle.write(contentsOf: data)
       } else {
-        try Data((Self.csvHeader + "\n").utf8 + data).write(to: fileURL, options: .atomic)
+        try Data((Self.csvHeader + "\n").utf8 + data).write(
+          to: fileURL,
+          options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        )
       }
+      csvBuffer.removeAll(keepingCapacity: true)
+      lastFlushMs = Int64(Date().timeIntervalSince1970 * 1000)
     } catch {
-      NSLog("[OBD2] CSV flush failed: %@", error.localizedDescription)
+      // Keep buffered rows for retry on transient IO/lock errors, bounded to prevent unbounded memory growth.
+      if csvBuffer.count > 500 {
+        csvBuffer.removeFirst(csvBuffer.count - 500)
+      }
+      NSLog("[OBD2] CSV flush failed (retained %d rows for retry): %@", csvBuffer.count, error.localizedDescription)
     }
   }
 
@@ -455,6 +464,19 @@ final class OBD2RideLogger {
     ]
     resetBucket(startMs: nowMs)
     onRollup?(payload)
+  }
+
+  private func uniqueFileName(startedAtMs: Int64) -> String {
+    let base = Self.formatFileName(startedAtMs: startedAtMs)
+    if !fileManager.fileExists(atPath: baseRidesURL.appendingPathComponent(base).path) {
+      return base
+    }
+    let stem = String(base.dropLast(4))
+    var suffix = 1
+    while fileManager.fileExists(atPath: baseRidesURL.appendingPathComponent("\(stem)_\(suffix).csv").path) {
+      suffix += 1
+    }
+    return "\(stem)_\(suffix).csv"
   }
 
   static func formatFileName(startedAtMs: Int64) -> String {

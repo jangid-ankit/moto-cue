@@ -22,44 +22,61 @@ struct PipelineTurnRecord: Identifiable, Sendable {
   var totalToFirstAudioMs: Double? { ttsTTFAMs }
 }
 
-@MainActor
-final class BackgroundTaskLease {
+final class BackgroundTaskLease: @unchecked Sendable {
+  private let lock = NSLock()
   private var taskId: UIBackgroundTaskIdentifier
-  private let onExpire: (() -> Void)?
+  private var onExpire: (@MainActor () -> Void)?
 
-  private init(taskId: UIBackgroundTaskIdentifier, onExpire: (() -> Void)?) {
+  private init(taskId: UIBackgroundTaskIdentifier, onExpire: (@MainActor () -> Void)?) {
     self.taskId = taskId
     self.onExpire = onExpire
   }
 
-  static func begin(name: String, onExpire: (() -> Void)? = nil) -> BackgroundTaskLease {
-    var leaseRef: BackgroundTaskLease?
+  static func begin(name: String, onExpire: (@MainActor () -> Void)? = nil) -> BackgroundTaskLease {
+    let lease = BackgroundTaskLease(taskId: .invalid, onExpire: onExpire)
+    weak let weakLease = lease
     let id = UIApplication.shared.beginBackgroundTask(withName: name) {
-      Task { @MainActor in
-        leaseRef?.expire()
-      }
+      // UIKit requires endBackgroundTask(_:) to run synchronously before the
+      // expiration handler returns.
+      weakLease?.expireSynchronously()
     }
-    let lease = BackgroundTaskLease(taskId: id, onExpire: onExpire)
-    leaseRef = lease
+    lease.setTaskId(id)
     return lease
   }
 
   var isActive: Bool {
-    taskId != .invalid
+    lock.lock()
+    defer { lock.unlock() }
+    return taskId != .invalid
   }
 
-  private func expire() {
-    guard taskId != .invalid else { return }
+  private func setTaskId(_ id: UIBackgroundTaskIdentifier) {
+    lock.lock()
+    taskId = id
+    lock.unlock()
+  }
+
+  private func expireSynchronously() {
+    lock.lock()
     let expiredId = taskId
     taskId = .invalid
-    onExpire?()
+    let callback = onExpire
+    onExpire = nil
+    lock.unlock()
+    guard expiredId != .invalid else { return }
     UIApplication.shared.endBackgroundTask(expiredId)
+    if let callback {
+      Task { @MainActor in callback() }
+    }
   }
 
   func end() {
-    guard taskId != .invalid else { return }
+    lock.lock()
     let endedId = taskId
     taskId = .invalid
+    onExpire = nil
+    lock.unlock()
+    guard endedId != .invalid else { return }
     UIApplication.shared.endBackgroundTask(endedId)
   }
 }
@@ -148,7 +165,14 @@ final class LLMSession: ObservableObject {
   private var pendingRuntimeAction: PendingRuntimeAction?
   private var backgroundLease: BackgroundTaskLease?
   private var currentTurnAccumulatedText: String = ""
+  private var activeTurnID: UUID?
   private var isAppActive: Bool { UIApplication.shared.applicationState == .active }
+
+  private static let switchTimeFormatter: DateFormatter = {
+    let fmt = DateFormatter()
+    fmt.dateFormat = "HH:mm:ss"
+    return fmt
+  }()
 
   var hasOrLoadingGGUF: Bool {
     loadedBackend?.requiresDownload == true
@@ -211,10 +235,13 @@ final class LLMSession: ObservableObject {
       return
     }
 
-    let targetLayers = runtimeGpuLayersOverride ?? nGpuLayers
+    var targetLayers = runtimeGpuLayersOverride ?? nGpuLayers
+    if kind.requiresDownload && !isAppActive {
+      targetLayers = 0
+    }
     let requestedThreads = cpuThreads
-    await unloadCurrent()
     isLoading = true
+    await unloadCurrent()
     let loadComputeLabel = kind.requiresDownload ? (targetLayers == 0 ? "CPU" : "Metal GPU") : kind.computeTag
     status = "Loading \(kind.shortName) (\(loadComputeLabel))…"
 
@@ -275,7 +302,8 @@ final class LLMSession: ObservableObject {
         modelMemoryDeltaMB = loaded.memDeltaMB
         currentMemoryMB = loaded.totalMemMB
 
-        if usePrefixCache && kind != .appleFoundationModels {
+        let skipUnsafeMetalPrewarm = kind.requiresDownload && targetLayers > 0 && !isAppActive
+        if usePrefixCache && kind != .appleFoundationModels && !skipUnsafeMetalPrewarm {
           status = "Prewarming KV cache prefix…"
           let warm = try await instance.prewarm(systemPrompt: systemPrompt)
           lastPrewarmMs = warm.prefillMs
@@ -283,6 +311,9 @@ final class LLMSession: ObservableObject {
             format: "Ready: %@ %@ (load %.0f ms, prefix %d tok / %.0f ms, +%.0f MB)",
             kind.shortName, loadComputeLabel, loaded.loadMs, warm.prefillTokens, warm.prefillMs, loaded.memDeltaMB
           )
+        } else if skipUnsafeMetalPrewarm {
+          lastPrewarmMs = nil
+          followUpAction = .switchGpuLayers(0, reason: "Entered background mid-load")
         } else {
           lastPrewarmMs = nil
           status = String(
@@ -352,12 +383,11 @@ final class LLMSession: ObservableObject {
       nextAction = nil
       switch action {
       case .unloadIdle(let reason):
+        pendingRuntimeAction = nil
         guard loadedBackend?.requiresDownload == true else {
-          pendingRuntimeAction = nil
           break
         }
         await unloadCurrent()
-        pendingRuntimeAction = nil
         recordComputeSwitch("Unloaded · \(reason)")
         status = "LLM unloaded (\(reason))"
 
@@ -423,7 +453,7 @@ final class LLMSession: ObservableObject {
           modelMemoryDeltaMB = loaded.memDeltaMB
           currentMemoryMB = loaded.totalMemMB
 
-          if usePrefixCache {
+          if usePrefixCache && (targetLayers == 0 || isAppActive) && pendingRuntimeAction == nil {
             let warm = try await instance.prewarm(systemPrompt: systemPrompt)
             lastPrewarmMs = warm.prefillMs
           }
@@ -449,9 +479,7 @@ final class LLMSession: ObservableObject {
 
   func recordComputeSwitch(_ summary: String) {
     lastComputeSwitch = summary
-    let fmt = DateFormatter()
-    fmt.dateFormat = "HH:mm:ss"
-    let line = "\(fmt.string(from: Date()))  \(summary)"
+    let line = "\(Self.switchTimeFormatter.string(from: Date()))  \(summary)"
     computeSwitchLog.insert(line, at: 0)
     if computeSwitchLog.count > 6 {
       computeSwitchLog.removeLast()
@@ -460,7 +488,10 @@ final class LLMSession: ObservableObject {
   }
 
   func prewarmPrefix() async {
-    guard let backend, !isGenerating && !isLoading else { return }
+    guard let backend, !isGenerating && !isLoading && !isSwitchingCompute else { return }
+    if loadedBackend?.requiresDownload == true && activeRuntimeGpuLayers > 0 && !isAppActive {
+      return
+    }
     isLoading = true
     status = "Prewarming system prompt KV cache…"
     do {
@@ -471,6 +502,12 @@ final class LLMSession: ObservableObject {
       status = "Prewarm failed: \(error.localizedDescription)"
     }
     isLoading = false
+    if let nextAction = pendingRuntimeAction {
+      pendingRuntimeAction = nil
+      await performRuntimeAction(nextAction)
+    } else {
+      releaseBackgroundLeaseIfIdle()
+    }
   }
 
   func unloadCurrent() async {
@@ -600,8 +637,7 @@ final class LLMSession: ObservableObject {
     }
 
     let turnClockStart = Date()
-    let firstAudioLock = NSLock()
-    var firstAudioElapsedMs: Double?
+    let firstAudioBox = FirstAudioTimestampBox()
     let ttsAvailable = tts?.isReady == true
 
     var liveTTS: (any TTSLiveStream)?
@@ -622,11 +658,7 @@ final class LLMSession: ObservableObject {
       }
       do {
         liveTTS = try await tts.openLiveStream(configureAudioSession: configureAudioSessionForTTS) {
-          firstAudioLock.lock()
-          if firstAudioElapsedMs == nil {
-            firstAudioElapsedMs = sttLatencyMs + Date().timeIntervalSince(turnClockStart) * 1000.0
-          }
-          firstAudioLock.unlock()
+          firstAudioBox.recordIfUnset(sttLatencyMs + Date().timeIntervalSince(turnClockStart) * 1000.0)
         }
       } catch {
         status = "TTS open error: \(error.localizedDescription)"
@@ -674,9 +706,7 @@ final class LLMSession: ObservableObject {
         }
       }
 
-      firstAudioLock.lock()
-      let ttfa = firstAudioElapsedMs
-      firstAudioLock.unlock()
+      let ttfa = firstAudioBox.value
 
       let updated = PipelineTurnRecord(
         query: trimmed,
@@ -772,9 +802,7 @@ final class LLMSession: ObservableObject {
       }
     }
 
-    firstAudioLock.lock()
-    let totalToFirstAudio = firstAudioElapsedMs
-    firstAudioLock.unlock()
+    let totalToFirstAudio = firstAudioBox.value
 
     let record = PipelineTurnRecord(
       query: trimmed,
@@ -817,12 +845,17 @@ final class LLMSession: ObservableObject {
     onFullTextUpdate: ((String) -> Void)? = nil
   ) async -> LLMTurnMetrics? {
     guard let backend, !isGenerating else { return nil }
+    let turnID = UUID()
+    activeTurnID = turnID
     isGenerating = true
     currentTurnAccumulatedText = ""
     if isAppActive || !streamingText.isEmpty {
       streamingText = ""
     }
     defer {
+      if activeTurnID == turnID {
+        activeTurnID = nil
+      }
       isGenerating = false
       currentTurnAccumulatedText = ""
       currentMemoryMB = MemorySampler.currentFootprintMB()
@@ -831,7 +864,7 @@ final class LLMSession: ObservableObject {
     do {
       let raw = try await backend.generate(query: query, turnContext: turnContext, config: currentConfig) { [weak self] delta in
         Task { @MainActor in
-          guard let self else { return }
+          guard let self, self.activeTurnID == turnID else { return }
           self.currentTurnAccumulatedText += delta
           let full = self.currentTurnAccumulatedText
           if self.isAppActive {
@@ -995,8 +1028,26 @@ final class LLMSession: ObservableObject {
   }
 }
 
-private final class PhraseChunkerBox: @unchecked Sendable {
+@MainActor
+private final class PhraseChunkerBox {
   private var chunker = StreamingPhraseChunker()
   func consume(fullText: String) -> String? { chunker.consume(fullText: fullText) }
   func flushRemainder(fullText: String) -> String? { chunker.flushRemainder(fullText: fullText) }
+}
+
+private final class FirstAudioTimestampBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var _value: Double?
+
+  func recordIfUnset(_ elapsedMs: Double) {
+    lock.lock()
+    if _value == nil { _value = elapsedMs }
+    lock.unlock()
+  }
+
+  var value: Double? {
+    lock.lock()
+    defer { lock.unlock() }
+    return _value
+  }
 }

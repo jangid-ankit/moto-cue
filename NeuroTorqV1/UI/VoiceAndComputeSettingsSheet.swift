@@ -23,10 +23,6 @@ struct VoiceAndComputeSettingsSheet: View {
     app.isAnyLoading
   }
 
-  private var isStackReady: Bool {
-    stt.isReadyForMic && llm.isReady && tts.isReady
-  }
-
   private var needsLoadOrSync: Bool {
     app.stackLoadPlan(forceReload: false).needsAnyAction
   }
@@ -99,40 +95,37 @@ struct VoiceAndComputeSettingsSheet: View {
           value: tts.loadedBackend?.shortName ?? "Off",
           subtitle: tts.isLoading ? "loading…" : tts.activeComputeTag
         )
-        MetricTile(
-          title: "RAM",
-          value: String(format: "%.0f MB", MemorySampler.currentFootprintMB()),
-          subtitle: ThermalHelper.label()
-        )
+        SystemResourceTile()
       }
       .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
 
       HStack(spacing: 8) {
-        PresetActionButton(
+        BalancedActionButton(
           title: "Zero-GPU",
           systemImage: "lock.shield",
-          isActive: isZeroGPUPresetActive,
-          isPreferredOnly: false,
-          activeTint: theme.success
+          isPrimary: isZeroGPUPresetActive,
+          tint: isZeroGPUPresetActive ? theme.success : theme.textPrimary
         ) {
           applyPreset(zeroGPU: true)
         }
-        .disabled(isAnyLoading)
+        .disabled(isAnyLoading || llm.isGenerating)
 
-        PresetActionButton(
+        BalancedActionButton(
           title: "Fast Metal",
           systemImage: "bolt.fill",
-          isActive: isFastMetalPresetActive,
+          isPrimary: isFastMetalPresetActive,
           isPreferredOnly: isLLMActuallyOnCPUWhilePreferringMetal,
-          activeTint: theme.warning
+          tint: (isFastMetalPresetActive || isLLMActuallyOnCPUWhilePreferringMetal) ? theme.warning : theme.textPrimary
         ) {
           applyPreset(zeroGPU: false)
         }
-        .disabled(isAnyLoading)
+        .disabled(isAnyLoading || llm.isGenerating)
 
-        LoadAllActionButton(
-          isAnyLoading: isAnyLoading,
-          needsLoadOrSync: needsLoadOrSync
+        BalancedActionButton(
+          title: isAnyLoading ? "Loading" : (needsLoadOrSync ? "Load All" : "Reload"),
+          systemImage: "arrow.clockwise",
+          unselectedBackground: theme.surface,
+          isLoading: isAnyLoading
         ) {
           Task { await app.loadAllModels(forceReload: !needsLoadOrSync) }
         }
@@ -209,7 +202,7 @@ struct VoiceAndComputeSettingsSheet: View {
         Toggle(isOn: $consoleAlwaysDark) {
           VStack(alignment: .leading, spacing: 2) {
             Text("Keep Live Console Dark")
-            Text("Uses OLED black cluster even in Light Mode.")
+            Text("Always uses OLED black, even when System is Light.")
               .font(.caption2)
               .foregroundStyle(.secondary)
           }
@@ -335,87 +328,22 @@ struct VoiceAndComputeSettingsSheet: View {
   }
 }
 
-private struct PresetActionButton: View {
-  let title: String
-  let systemImage: String
-  let isActive: Bool
-  var isPreferredOnly: Bool = false
-  let activeTint: Color
-  let action: () -> Void
-
-  @Environment(\.isEnabled) private var isEnabled
-  @Environment(\.colorScheme) private var colorScheme
+private struct SystemResourceTile: View {
+  @State private var ramMB: Double = MemorySampler.currentFootprintMB()
+  @State private var thermal: String = ThermalHelper.label()
 
   var body: some View {
-    let theme = AppTheme.make(for: colorScheme)
-    let fg: Color = isEnabled
-      ? (isActive ? theme.filledActionForeground : (isPreferredOnly ? activeTint : theme.textPrimary))
-      : theme.disabledForeground
-    let bg: Color = isEnabled
-      ? (isActive ? activeTint : theme.surfaceSubtle)
-      : theme.disabledBackground
-    let borderColor: Color = isEnabled
-      ? (isActive ? activeTint : (isPreferredOnly ? activeTint : theme.border))
-      : theme.disabledBorder
-
-    Button(action: action) {
-      HStack(spacing: 4) {
-        Image(systemName: systemImage)
-          .font(.caption2.weight(.semibold))
-        Text(title)
-          .font(.caption.weight(.semibold))
-          .lineLimit(1)
-          .minimumScaleFactor(0.8)
+    MetricTile(
+      title: "RAM",
+      value: String(format: "%.0f MB", ramMB),
+      subtitle: thermal
+    )
+    .task {
+      while !Task.isCancelled {
+        ramMB = MemorySampler.currentFootprintMB()
+        thermal = ThermalHelper.label()
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
       }
-      .foregroundStyle(fg)
-      .frame(maxWidth: .infinity, minHeight: 38)
-      .background(bg, in: RoundedRectangle(cornerRadius: 10))
-      .overlay(
-        RoundedRectangle(cornerRadius: 10)
-          .stroke(borderColor, lineWidth: isEnabled && isPreferredOnly ? 1.5 : (isEnabled && isActive ? 0 : 1))
-      )
     }
-    .buttonStyle(.plain)
-  }
-}
-
-private struct LoadAllActionButton: View {
-  let isAnyLoading: Bool
-  let needsLoadOrSync: Bool
-  let action: () -> Void
-
-  @Environment(\.isEnabled) private var isEnabled
-  @Environment(\.colorScheme) private var colorScheme
-
-  var body: some View {
-    let theme = AppTheme.make(for: colorScheme)
-    let fg = isEnabled ? theme.textPrimary : theme.disabledForeground
-    let bg = isEnabled ? theme.surface : theme.disabledBackground
-    let stroke = isEnabled ? theme.border : theme.disabledBorder
-
-    Button(action: action) {
-      HStack(spacing: 4) {
-        if isAnyLoading {
-          ProgressView()
-            .controlSize(.mini)
-            .tint(fg)
-        } else {
-          Image(systemName: "arrow.clockwise")
-            .font(.caption2.weight(.semibold))
-        }
-        Text(isAnyLoading ? "Loading" : (needsLoadOrSync ? "Load All" : "Reload"))
-          .font(.caption.weight(.semibold))
-          .lineLimit(1)
-          .minimumScaleFactor(0.8)
-      }
-      .foregroundStyle(fg)
-      .frame(maxWidth: .infinity, minHeight: 38)
-      .background(bg, in: RoundedRectangle(cornerRadius: 10))
-      .overlay(
-        RoundedRectangle(cornerRadius: 10)
-          .stroke(stroke, lineWidth: 1)
-      )
-    }
-    .buttonStyle(.plain)
   }
 }

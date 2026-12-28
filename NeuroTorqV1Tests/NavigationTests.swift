@@ -604,4 +604,57 @@ final class NavigationTests: XCTestCase {
       isNavMuted: false, isUserSpeaking: false, isLLMGenerating: false,
       isTTSSpeaking: false, isTTSSweeping: false, ridePhase: .entReady, hasActiveNavCue: true))
   }
+
+  func testAuditRegressionsBrandMatchingJamMergeAndSpeechRounding() {
+    // Word-boundary brand matching prevents "hp"/"bp" false positives and supports "IOC".
+    let pois = [
+      RoutePOI(id: "1", name: "Pushpak Petroleum", category: .fuel, primaryType: "gas_station",
+               coordinate: RouteLatLng(latitude: 19.0, longitude: 72.8), alongRouteM: 1000,
+               offRouteMeters: 10, isOpenNow: true, businessStatus: "OPERATIONAL",
+               rating: 4.0, detourDistanceM: 20, detourDurationSec: 10),
+      RoutePOI(id: "2", name: "HP Auto Care Fuel", category: .fuel, primaryType: "gas_station",
+               coordinate: RouteLatLng(latitude: 19.01, longitude: 72.8), alongRouteM: 2000,
+               offRouteMeters: 10, isOpenNow: true, businessStatus: "OPERATIONAL",
+               rating: 4.2, detourDistanceM: 20, detourDurationSec: 10),
+      RoutePOI(id: "3", name: "IOC Fuel Station", category: .fuel, primaryType: "gas_station",
+               coordinate: RouteLatLng(latitude: 19.02, longitude: 72.8), alongRouteM: 3000,
+               offRouteMeters: 10, isOpenNow: true, businessStatus: "OPERATIONAL",
+               rating: 4.1, detourDistanceM: 20, detourDurationSec: 10),
+      RoutePOI(id: "4", name: "Subpath Services", category: .fuel, primaryType: "gas_station",
+               coordinate: RouteLatLng(latitude: 19.03, longitude: 72.8), alongRouteM: 4000,
+               offRouteMeters: 10, isOpenNow: true, businessStatus: "OPERATIONAL",
+               rating: 3.9, detourDistanceM: 20, detourDurationSec: 10),
+    ]
+    let hpSet = RoutePOIClassifier.classify(pois, category: .fuel, currentAlongM: 0, brandFilter: "hp")
+    XCTAssertEqual(hpSet.aheadOpen.map(\.poi.name), ["HP Auto Care Fuel"])
+    let iocSet = RoutePOIClassifier.classify(pois, category: .fuel, currentAlongM: 0, brandFilter: "ioc")
+    XCTAssertEqual(iocSet.aheadOpen.map(\.poi.name), ["IOC Fuel Station"])
+    let bpSet = RoutePOIClassifier.classify(pois, category: .fuel, currentAlongM: 0, brandFilter: "bp")
+    XCTAssertTrue(bpSet.isEmpty)
+
+    // Adjacent TRAFFIC_JAM segments merge into one contiguous jam.
+    let coords = (0...4).map { CLLocationCoordinate2D(latitude: 19.0 + Double($0) * 0.002, longitude: 72.8) }
+    let route = RouteResult(
+      distanceMeters: 900, duration: "90s", staticDuration: "90s",
+      description: "Jam Test", routeLabels: ["DEFAULT_ROUTE"],
+      polyline: EncodedPolyline(encodedPolyline: PolylineDecoder.encode(coords)),
+      polylineDetails: nil,
+      travelAdvisory: RouteTravelAdvisory(speedReadingIntervals: [
+        SpeedReadingInterval(startPolylinePointIndex: 0, endPolylinePointIndex: 2, speed: .trafficJam),
+        SpeedReadingInterval(startPolylinePointIndex: 2, endPolylinePointIndex: 4, speed: .trafficJam),
+      ]),
+      legs: nil
+    )
+    let indexed = IndexedRoute(route: route)!
+    XCTAssertEqual(indexed.trafficJamSegments.count, 1)
+    XCTAssertEqual(indexed.trafficJamSegments[0], 0..<4)
+
+    // Out-of-range hintIndex falls back to full polyline instead of returning (0, 0).
+    let farProj = indexed.project(coords[4], hintIndex: 999)
+    XCTAssertEqual(farProj.matchedIndex, 3)
+
+    // Speech rounding avoids "0 -> 10" and "999 -> 1000".
+    XCTAssertEqual(NavigationEngine.roundMetersForSpeech(0), 0)
+    XCTAssertEqual(NavigationEngine.roundMetersForSpeech(999), 950)
+  }
 }

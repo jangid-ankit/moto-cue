@@ -54,7 +54,8 @@ final class TTSSession: ObservableObject {
   var activeComputeTag: String {
     guard let loadedBackend else { return "optional" }
     if loadedBackend == .phonon31mANE {
-      return phononMimiMode == .fp16Fused ? "ANE fp16" : "ANE fp32"
+      let mode = loadedPhononMimiMode ?? phononMimiMode
+      return mode == .fp16Fused ? "ANE fp16" : "ANE fp32"
     }
     return loadedBackend.computeTag
   }
@@ -64,14 +65,15 @@ final class TTSSession: ObservableObject {
   func loadSelectedBackend() async {
     guard !isLoading && !isSpeaking && !isSweeping else { return }
     let kind = selectedBackend
+    let requestedMode = phononMimiMode
+    isLoading = true
     await unloadCurrent()
 
-    isLoading = true
     downloadProgress = nil
     status = "Loading \(kind.shortName) (\(kind.computeTag))…"
 
     let instance: any TTSGenerating =
-      kind == .phonon31mANE ? PhononTTSBackend(mimiMode: phononMimiMode) : MoonshineTTSBackend()
+      kind == .phonon31mANE ? PhononTTSBackend(mimiMode: requestedMode) : MoonshineTTSBackend()
 
     do {
       let loaded = try await instance.load(voice: selectedVoice) { [weak self] frac, msg in
@@ -82,7 +84,7 @@ final class TTSSession: ObservableObject {
       }
       backend = instance
       loadedBackend = kind
-      loadedPhononMimiMode = kind == .phonon31mANE ? phononMimiMode : nil
+      loadedPhononMimiMode = kind == .phonon31mANE ? requestedMode : nil
       availableVoices = loaded.voices
       if !loaded.voices.contains(selectedVoice), let first = loaded.voices.first {
         selectedVoice = first
@@ -137,16 +139,22 @@ final class TTSSession: ObservableObject {
     onFirstAudioChunk: @escaping @Sendable () -> Void
   ) async throws -> (any TTSLiveStream)? {
     guard let backend, isReady else { return nil }
+    let player = self.player
     player.prepare(sampleRate: 24000, configureAudioSession: configureAudioSession)
     player.startNewUtteranceStats()
     isSpeaking = true
-    return try await backend.openLiveSession(
-      voice: selectedVoice,
-      onFirstChunk: onFirstAudioChunk,
-      onChunk: { [weak self] samples, sr in
-        self?.player.enqueue(samples, sampleRate: sr)
-      }
-    )
+    do {
+      return try await backend.openLiveSession(
+        voice: selectedVoice,
+        onFirstChunk: onFirstAudioChunk,
+        onChunk: { samples, sr in
+          player.enqueue(samples, sampleRate: sr)
+        }
+      )
+    } catch {
+      isSpeaking = false
+      throw error
+    }
   }
 
   func finishLiveSpeakingState() {
@@ -205,13 +213,14 @@ final class TTSSession: ObservableObject {
       currentMemoryMB = MemorySampler.currentFootprintMB()
     }
 
+    let player = self.player
     do {
       let metrics = try await backend.synthesizeStreaming(
         text: text,
         voice: selectedVoice,
-        onChunk: { [weak self] samples, sr in
+        onChunk: { samples, sr in
           if playAudio {
-            self?.player.enqueue(samples, sampleRate: sr)
+            player.enqueue(samples, sampleRate: sr)
           }
         }
       )

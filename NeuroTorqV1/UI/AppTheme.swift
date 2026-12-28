@@ -60,7 +60,7 @@ struct AppTheme: Equatable {
         border: Color(red: 0x2E / 255, green: 0x34 / 255, blue: 0x3D / 255),
         textPrimary: Color.white,
         textSecondary: Color(red: 0x9A / 255, green: 0xA3 / 255, blue: 0xAF / 255),
-        textTertiary: Color(red: 0x6E / 255, green: 0x76 / 255, blue: 0x81 / 255),
+        textTertiary: Color(red: 0x83 / 255, green: 0x8C / 255, blue: 0x98 / 255),
         accentBlue: Color(red: 0x29 / 255, green: 0xB6 / 255, blue: 0xF6 / 255),
         success: Color(red: 0x2C / 255, green: 0xE0 / 255, blue: 0x7F / 255),
         warning: Color(red: 0xF5 / 255, green: 0xB7 / 255, blue: 0x00 / 255),
@@ -87,7 +87,7 @@ struct AppTheme: Equatable {
       textTertiary: Color(red: 0x5E / 255, green: 0x69 / 255, blue: 0x77 / 255),
       accentBlue: Color(red: 0x00 / 255, green: 0x66 / 255, blue: 0xB8 / 255),
       success: Color(red: 0x0B / 255, green: 0x7A / 255, blue: 0x43 / 255),
-      warning: Color(red: 0xB4 / 255, green: 0x53 / 255, blue: 0x09 / 255),
+      warning: Color(red: 0x9A / 255, green: 0x43 / 255, blue: 0x06 / 255),
       danger: Color(red: 0xC6 / 255, green: 0x28 / 255, blue: 0x28 / 255),
       flyover: Color(red: 0x6D / 255, green: 0x28 / 255, blue: 0xD9 / 255),
       liveDraftBg: Color(red: 0xE6 / 255, green: 0xF2 / 255, blue: 0xFC / 255),
@@ -102,5 +102,19 @@ struct AppTheme: Equatable {
   /// Foreground text color with reliable contrast over filled semantic action buttons.
   var filledActionForeground: Color {
     isDark ? Color.black : Color.white
+  }
+}
+
+private struct AppAppearanceModifier: ViewModifier {
+  @AppStorage(AppAppearance.storageKey) private var appearanceRaw: String = AppAppearance.system.rawValue
+
+  func body(content: Content) -> some View {
+    content.preferredColorScheme((AppAppearance(rawValue: appearanceRaw) ?? .system).colorScheme)
+  }
+}
+
+extension View {
+  func applyAppAppearance() -> some View {
+    modifier(AppAppearanceModifier())
   }
 }

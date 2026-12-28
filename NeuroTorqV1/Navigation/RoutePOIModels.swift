@@ -19,7 +19,7 @@ enum POICategory: Hashable, Equatable, Sendable, Identifiable {
     case .food: return "food"
     case .mall: return "mall"
     case .restroom: return "restroom"
-    case .custom(let q): return "custom:\(q.lowercased())"
+    case .custom(let q): return "custom:\(q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
     }
   }
 
@@ -208,9 +208,17 @@ enum RoutePOIClassifier {
         ? String(format: ", %.1f km detour", first.detourKm)
         : ", directly on route"
       let ratingPart = first.poi.rating.map { String(format: ", rated %.1f", $0) } ?? ""
+      let distanceClause: String
+      if first.deltaMeters < 0 {
+        distanceClause = "is right beside you"
+      } else if first.distanceAheadKm < 0.1 {
+        distanceClause = "is less than 100 meters ahead"
+      } else {
+        distanceClause = String(format: "is %.1f kilometers ahead", first.distanceAheadKm)
+      }
       return String(
-        format: "%@ is %.1f kilometers ahead%@%@%@.",
-        first.poi.name, first.distanceAheadKm, openWord, detourPart, ratingPart
+        format: "%@ %@%@%@%@.",
+        first.poi.name, distanceClause, openWord, detourPart, ratingPart
       )
     }
 
@@ -268,11 +276,15 @@ enum RoutePOIClassifier {
     let lower = name.lowercased()
     switch brand {
     case "hp", "hpcl":
-      return lower.contains("hp") || lower.contains("hindustan petroleum")
+      return lower.range(of: #"\b(?:hp|hpcl)\b"#, options: .regularExpression) != nil
+        || lower.contains("hindustan petroleum")
     case "bp", "bpcl":
-      return lower.contains("bp") || lower.contains("bharat petroleum")
+      return lower.range(of: #"\b(?:bp|bpcl)\b"#, options: .regularExpression) != nil
+        || lower.contains("bharat petroleum")
     case "ioc", "iocl", "indianoil":
-      return lower.contains("indian oil") || lower.contains("indianoil") || lower.contains("iocl")
+      return lower.range(of: #"\b(?:ioc|iocl)\b"#, options: .regularExpression) != nil
+        || lower.contains("indian oil")
+        || lower.contains("indianoil")
     default:
       return lower.contains(brand)
     }

@@ -500,5 +500,67 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
       RideVoicePolicy.shouldOfferMetalSwitchOnUnlock(
         autoSwitchOnBackground: true, savedGpuLayers: 99, hasLoadedGGUF: true,
         activeRuntimeGpuLayers: 99, isLoadingOrSwitching: false, isGenerating: false))
+
+    // Idle Metal MUST unload on background even when Auto-Switch is off (Error 6 safety).
+    XCTAssertEqual(
+      RideVoicePolicy.backgroundLLMAction(
+        hasOrLoadingGGUF: true, activeRuntimeGpuLayers: 99, savedGpuLayers: 99,
+        isLoadingOrSwitching: false, isRideArmed: false, isMicRecording: false,
+        autoSwitchOnBackground: false),
+      .unloadIdle)
+  }
+
+  func testAuditRegressionsIntentRouterAndOrphanRideScan() async throws {
+    let sample = TelemetrySample(
+      timestampMs: 1_700_000_000_000,
+      rpm: 4000, speedKmh: 60, mapKpa: 50, throttlePct: 20,
+      stftB1Pct: 0, iatC: 30, oilTempC: 90, fuelRateLh: 2.0, kmpl: 30.0, ridingState: .constant)
+    let snap = LiveContextSnapshot(
+      connected: true, riding: true, fuelModel: .ols, latest: sample,
+      remainingFuelL: 10.0, tankCapacityL: 15.0, estRangeKm: 250,
+      rideDistanceKm: 5.0, rideFuelUsedL: 0.2, rideDurationSec: 300,
+      rideAvgKmpl: 25.0, rideAvgRpm: 4000, rideMaxSpeedKmh: 75, rideAvgSpeedKmh: 60,
+      milOn: false, dtcCount: 0, milDistanceKm: 0, sweepHz: 5.0)
+    let navSnap = NavigationSnapshot(
+      active: true, dest: "Lonavala", etaMin: 45, remKm: 32.0,
+      nextStep: "Turn left", nextDistM: 400, jamAheadKm: 0.5, onFlyover: false, altSaveMin: 0)
+
+    // POI / ride-stat / jam questions must not be hijacked by nav_distance_left or nav_eta.
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "How far is the nearest petrol pump?", navSnapshot: navSnap))
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "How long to the nearest bathroom?", navSnapshot: navSnap))
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "How far have I ridden?", navSnapshot: navSnap))
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "How long is the traffic jam ahead?", navSnapshot: navSnap))
+    // Negated commands & "stop navigation" must not mute or invert avoid flags.
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "Stop navigation", navSnapshot: navSnap))
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "Don't avoid tolls", navSnapshot: navSnap))
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "Don't mute nav", navSnapshot: navSnap))
+    XCTAssertEqual(DeterministicIntentRouter.tryNavigationIntent(query: "Stop nav alerts", navSnapshot: navSnap)?.command, .mute)
+    // Utility time handles apostrophe.
+    XCTAssertEqual(DeterministicIntentRouter.tryUtilityAnswer(query: "What's the time?")?.intent, "current_time")
+    // "Show me the map" must not return manifold pressure; spelled-out windows bypass instant RPM.
+    XCTAssertNil(DeterministicIntentRouter.tryDeterministicAnswer(query: "Show me the map", snap: snap))
+    XCTAssertNil(DeterministicIntentRouter.tryDeterministicAnswer(query: "What was my RPM in the last two minutes?", snap: snap))
+    XCTAssertNil(DeterministicIntentRouter.tryDeterministicAnswer(query: "Average speed in my last 3 rides", snap: snap))
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(query: "Repeat my RPM", navSnapshot: navSnap))
+    XCTAssertEqual(DeterministicIntentRouter.tryDeterministicAnswer(query: "Repeat my RPM", snap: snap)?.intent, "rpm")
+    // POI false-positive guards & plural nav query check.
+    XCTAssertNil(DeterministicIntentRouter.parsePOISearchIntent("Check my oil pump"))
+    XCTAssertNil(DeterministicIntentRouter.parsePOISearchIntent("I had bad food"))
+    XCTAssertTrue(DeterministicIntentRouter.isNavigationQuery("Which malls are ahead?"))
+
+    // RideStorage scans unregistered orphan CSVs and backs up corrupt JSON without wiping.
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ride_audit_\(UUID().uuidString)", isDirectory: true)
+    let ridesDir = tempDir.appendingPathComponent("rides", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    try FileManager.default.createDirectory(at: ridesDir, withIntermediateDirectories: true)
+    let csvURL = ridesDir.appendingPathComponent("ride_20261228_120000.csv")
+    let csv = "\(OBD2RideLogger.csvHeader)\n1700000001000,,100,3000,40,,,,,,,,,,,,,,,,,\n"
+    try csv.write(to: csvURL, atomically: true, encoding: .utf8)
+    let storage = RideStorage(baseDirectoryURL: tempDir)
+    let discovered = await storage.loadAndRecoverRides()
+    XCTAssertEqual(discovered.count, 1)
+    XCTAssertEqual(discovered[0].rowCount, 1)
+    XCTAssertEqual(discovered[0].fileName, "ride_20261228_120000.csv")
   }
 }

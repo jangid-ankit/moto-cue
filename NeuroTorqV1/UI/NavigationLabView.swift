@@ -3,8 +3,15 @@ import SwiftUI
 
 struct NavigationLabView: View {
   @ObservedObject var navigation: NavigationStore
-  @ObservedObject var tts: TTSSession
+  let tts: TTSSession
   var onOpenLiveConsole: (() -> Void)? = nil
+
+  private static let shortTimeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.timeStyle = .medium
+    f.dateStyle = .none
+    return f
+  }()
 
   @Environment(\.colorScheme) private var colorScheme
   @State private var destinationInput: String = ""
@@ -23,7 +30,7 @@ struct NavigationLabView: View {
           Section {
             Label(err, systemImage: "exclamationmark.triangle.fill")
               .font(.caption)
-              .foregroundStyle(.red)
+              .foregroundStyle(theme.danger)
           }
         }
         routeInputSection
@@ -60,9 +67,12 @@ struct NavigationLabView: View {
       }
       .sheet(isPresented: $showKeySheet) {
         NavigationAPIKeySheet(
-          navigation: navigation,
-          draftAPIKey: $draftAPIKey
+          apiKeySource: navigation.apiKeySource,
+          draftAPIKey: $draftAPIKey,
+          onSave: { navigation.saveAPIKeyToKeychain($0) },
+          onDelete: { navigation.deleteAPIKeyFromKeychain() }
         )
+        .applyAppAppearance()
       }
     }
   }
@@ -84,15 +94,14 @@ struct NavigationLabView: View {
           Button("Accept") {
             _ = navigation.consumePendingEntConfirmation()
           }
-          .buttonStyle(.borderedProminent)
-          .tint(.green)
-          .controlSize(.small)
+          .font(.caption.weight(.semibold))
+          .buttonStyle(CrispProminentButtonStyle(tint: theme.success, compact: true, cornerRadius: 8))
         }
       }
 
       VStack(alignment: .leading, spacing: 6) {
         HStack(alignment: .firstTextBaseline) {
-          Text(formatDistanceMeters(navigation.distanceToNextStepM))
+          Text(ConsoleClusterMath.formatDistanceMeters(navigation.distanceToNextStepM))
             .font(.title2.bold().monospacedDigit())
           Text(navigation.nextManeuverLabel)
             .font(.headline)
@@ -112,8 +121,8 @@ struct NavigationLabView: View {
       HStack(spacing: 6) {
         MetricTile(
           title: "ETA",
-          value: formatDurationMinutes(navigation.snapshot.etaMin),
-          subtitle: navigation.etaDate.map { shortTimeString($0) } ?? "—"
+          value: ConsoleClusterMath.formatDurationMinutes(navigation.snapshot.etaMin),
+          subtitle: navigation.etaDate.map { Self.shortTimeFormatter.string(from: $0) } ?? "—"
         )
         MetricTile(
           title: "Rem",
@@ -151,40 +160,27 @@ struct NavigationLabView: View {
             statusBadge(String(format: "CURVE %.0f°", deg), color: theme.warning)
           }
           Spacer()
-          if !tts.isReady {
-            Text("Load TTS for audio")
-              .font(.caption2)
-              .foregroundStyle(theme.warning)
-          }
+          TTSReadinessHint(tts: tts)
         }
       }
 
-      HStack(spacing: 8) {
-        Button("Reroute") {
-          navigation.triggerReroute(reason: "lab_manual")
+      VStack(spacing: 8) {
+        HStack(spacing: 8) {
+          BalancedActionButton(title: "Reroute", minHeight: 34) {
+            navigation.triggerReroute(reason: "lab_manual")
+          }
+          BalancedActionButton(title: navigation.options.isMuted ? "Unmute" : "Mute", minHeight: 34) {
+            navigation.options.isMuted.toggle()
+          }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-
-        Button(navigation.options.isMuted ? "Unmute" : "Mute") {
-          navigation.options.isMuted.toggle()
+        HStack(spacing: 8) {
+          BalancedActionButton(title: "Test Alt", minHeight: 34) {
+            navigation.offerMockAlternateForTesting(saveMinutes: 6)
+          }
+          BalancedActionButton(title: "Stop", isPrimary: true, tint: theme.danger, minHeight: 34) {
+            navigation.stopNavigation()
+          }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-
-        Button("Test Alt") {
-          navigation.offerMockAlternateForTesting(saveMinutes: 6)
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-
-        Spacer()
-
-        Button("Stop", role: .destructive) {
-          navigation.stopNavigation()
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
       }
     }
   }
@@ -202,13 +198,18 @@ struct NavigationLabView: View {
         Button {
           Task { await computeCustomDestination() }
         } label: {
-          if navigation.isFetchingRoute {
-            ProgressView()
-              .controlSize(.small)
-          } else {
-            Label("Compute Route", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
-              .font(.subheadline.weight(.semibold))
+          HStack(spacing: 6) {
+            if navigation.isFetchingRoute {
+              ProgressView()
+                .controlSize(.mini)
+                .tint(theme.disabledForeground)
+            } else {
+              Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+            }
+            Text("Compute Route")
+              .lineLimit(1)
           }
+          .font(.subheadline.weight(.semibold))
         }
         .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 10))
         .disabled(destinationInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || navigation.isFetchingRoute)
@@ -244,7 +245,7 @@ struct NavigationLabView: View {
             }
             Spacer()
             Image(systemName: "play.circle.fill")
-              .foregroundStyle(Color.accentColor)
+              .foregroundStyle(theme.accentBlue)
           }
         }
         .disabled(navigation.isFetchingRoute)
@@ -291,15 +292,16 @@ struct NavigationLabView: View {
           }
         } label: {
           Label(navigation.simPlaying ? "Pause" : "Simulate", systemImage: navigation.simPlaying ? "pause.fill" : "play.fill")
+            .font(.caption.weight(.semibold))
+            .lineLimit(1)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
+        .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
 
         Button("Reset") {
           navigation.scrubSimulation(to: 0)
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
 
         Spacer()
 
@@ -375,7 +377,8 @@ struct NavigationLabView: View {
           Button("Refresh") {
             Task { _ = await navigation.fetchAndClassifyPOIs(category: navigation.activePOICategory, forceRefresh: true) }
           }
-          .font(.caption2)
+          .font(.caption2.weight(.semibold))
+          .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
           .disabled(navigation.isSearchingPOIs)
         }
       }
@@ -383,7 +386,7 @@ struct NavigationLabView: View {
       if let poiErr = navigation.poiError {
         Text(poiErr)
           .font(.caption)
-          .foregroundStyle(.red)
+          .foregroundStyle(theme.danger)
       }
 
       if let set = navigation.classifiedPOIs {
@@ -457,8 +460,8 @@ struct NavigationLabView: View {
             Button("Request") {
               navigation.requestLocationPermission()
             }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+            .font(.caption2.weight(.semibold))
+            .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
           }
         }
       }
@@ -479,9 +482,9 @@ struct NavigationLabView: View {
             HStack {
               Text(cue.kind.rawValue.uppercased())
                 .font(.caption2.bold())
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(theme.accentBlue)
               Spacer()
-              Text(shortTimeString(cue.timestamp))
+              Text(Self.shortTimeFormatter.string(from: cue.timestamp))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.tertiary)
             }
@@ -547,32 +550,27 @@ struct NavigationLabView: View {
       || navigation.upcomingCurveDeg != nil
       || !tts.isReady
   }
+}
 
-  private func formatDurationMinutes(_ minutes: Int) -> String {
-    if minutes >= 60 {
-      return "\(minutes / 60)h \(minutes % 60)m"
+private struct TTSReadinessHint: View {
+  @ObservedObject var tts: TTSSession
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    if !tts.isReady {
+      let theme = AppTheme.make(for: colorScheme)
+      Text("Load TTS for audio")
+        .font(.caption2)
+        .foregroundStyle(theme.warning)
     }
-    return "\(minutes)m"
-  }
-
-  private func formatDistanceMeters(_ meters: Double) -> String {
-    if meters >= 1000 {
-      return String(format: "%.1f km", meters / 1000.0)
-    }
-    return "\(max(0, Int(meters.rounded()))) m"
-  }
-
-  private func shortTimeString(_ date: Date) -> String {
-    let f = DateFormatter()
-    f.timeStyle = .medium
-    f.dateStyle = .none
-    return f.string(from: date)
   }
 }
 
 private struct NavigationAPIKeySheet: View {
-  @ObservedObject var navigation: NavigationStore
+  let apiKeySource: NavigationAPIKeySource
   @Binding var draftAPIKey: String
+  let onSave: (String) -> Void
+  let onDelete: () -> Void
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
@@ -588,14 +586,17 @@ private struct NavigationAPIKeySheet: View {
         }
         Section {
           Button("Save to Keychain") {
-            navigation.saveAPIKeyToKeychain(draftAPIKey)
+            onSave(draftAPIKey)
             dismiss()
           }
+          .font(.subheadline.weight(.semibold))
+          .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
+          .frame(maxWidth: .infinity, alignment: .center)
           .disabled(draftAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-          if navigation.apiKeySource == .keychain {
+          if apiKeySource == .keychain {
             Button("Remove Keychain Key", role: .destructive) {
-              navigation.deleteAPIKeyFromKeychain()
+              onDelete()
               dismiss()
             }
           }
@@ -604,8 +605,12 @@ private struct NavigationAPIKeySheet: View {
       .navigationTitle("Routes API Key")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
+        ToolbarItem(placement: .topBarLeading) {
+          Button("Cancel") { dismiss() }
+        }
         ToolbarItem(placement: .topBarTrailing) {
           Button("Done") { dismiss() }
+            .bold()
         }
       }
     }

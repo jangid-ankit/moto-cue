@@ -96,10 +96,12 @@ struct ContentView: View {
       )
       .preferredColorScheme(consoleAlwaysDark ? .dark : selectedAppearance.colorScheme)
     }
-    .overlay(alignment: .top) {
-      MetalSwitchPromptBanner(rideVoice: app.rideVoice)
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
+    .safeAreaInset(edge: .top, spacing: 0) {
+      if !showLiveConsole {
+        MetalSwitchPromptBanner(rideVoice: app.rideVoice)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 6)
+      }
     }
     .preferredColorScheme(selectedAppearance.colorScheme)
   }
@@ -126,9 +128,9 @@ private struct DeveloperLabSheet: View {
         .padding(.vertical, 8)
 
         if selectedLab == 0 {
-          ComponentLabView(stt: stt, llm: llm, tts: tts, telemetry: telemetry)
+          ComponentLabView(stt: stt, llm: llm, tts: tts, telemetry: telemetry, embedInNavigationStack: false)
         } else {
-          STTBenchmarkView(session: stt)
+          STTBenchmarkView(session: stt, embedInNavigationStack: false)
         }
       }
       .navigationTitle("Developer Lab")

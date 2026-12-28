@@ -44,6 +44,9 @@ enum NavigationKeychain {
     if updateStatus == errSecSuccess {
       return true
     }
+    guard updateStatus == errSecItemNotFound else {
+      return false
+    }
     var insert = query
     insert[kSecValueData as String] = data
     insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -171,7 +174,11 @@ final class GoogleRoutesClient: Sendable {
     intermediates: [RouteWaypoint] = [],
     options: NavigationOptions = .default
   ) async throws -> [RouteResult] {
-    guard let apiKey = apiKeyLoader(), !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    guard let rawKey = apiKeyLoader() else {
+      throw GoogleRoutesError.missingAPIKey
+    }
+    let apiKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !apiKey.isEmpty else {
       throw GoogleRoutesError.missingAPIKey
     }
     let payload = ComputeRoutesRequest.make(
@@ -188,17 +195,23 @@ final class GoogleRoutesClient: Sendable {
     let (data, response) = try await dataLoader(urlRequest)
 
     let decoder = JSONDecoder()
-    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+    guard let http = response as? HTTPURLResponse else {
+      throw GoogleRoutesError.httpError(statusCode: 0, message: "Invalid HTTP response")
+    }
+    if !(200...299).contains(http.statusCode) {
       let detail = (try? decoder.decode(GoogleAPIErrorEnvelope.self, from: data))?.error
-      let msg: String
+      let rawMsg: String
       if let apiMsg = detail?.message, let status = detail?.status, !status.isEmpty {
-        msg = "\(status): \(apiMsg)"
+        rawMsg = "\(status): \(apiMsg)"
       } else {
-        msg = detail?.message ?? String(data: data, encoding: .utf8) ?? "Request failed"
+        rawMsg = detail?.message ?? String(data: data, encoding: .utf8) ?? "Request failed"
       }
+      let redacted = apiKey.count >= 8
+        ? rawMsg.replacingOccurrences(of: apiKey, with: "[REDACTED]")
+        : rawMsg
       throw GoogleRoutesError.httpError(
         statusCode: http.statusCode,
-        message: msg.trimmingCharacters(in: .whitespacesAndNewlines)
+        message: String(redacted.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
       )
     }
 

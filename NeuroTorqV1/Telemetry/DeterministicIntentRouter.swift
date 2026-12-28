@@ -20,7 +20,7 @@ enum DeterministicIntentRouter {
   ]
 
   private static let analyticalOrHistoricalRegex = try! NSRegularExpression(
-    pattern: "\\b(why|explain|compare|trend|analyze|analyse|advice|should|shall|problem|cause|wrong|weird|history|last ride|past|average|avg|over the last|last \\d+)\\b"
+    pattern: "\\b(why|explain|compare|trend|analyze|analyse|advice|should|shall|problem|cause|wrong|weird|history|last ride|previous|recent|past|average|avg|over the last|last (?:\\d+|one|two|three|four|five))\\b"
   )
 
   private static let bikeQueryRegex = try! NSRegularExpression(
@@ -28,7 +28,7 @@ enum DeterministicIntentRouter {
   )
 
   private static let navigationQueryRegex = try! NSRegularExpression(
-    pattern: "\\b(eta|etf|route|reroute|recalculate|navigation|nav|turn|next turn|left or (?:a )?right|right or (?:a )?left|what to take next|supposed to do next|distance left|time left|how far|how long|kilometers? remaining|km remaining|kilometers? away|km away|arrive|arrival|reach|destination|traffic|jam|flyover|toll|tolls|highway|highways|detour|alternate|make it|petrol|diesel|fuel station|gas station|pump|mechanic|service center|puncture|hospital|clinic|pharmacy|mall|shopping|cafe|coffee|restaurant|food|dhaba|bathroom|washroom|restroom|toilet|loo|nearest|along (?:my |the )?route|on (?:my |the )?way)\\b"
+    pattern: "\\b(eta|etf|route|reroute|recalculate|navigation|nav|turn|next turn|left or (?:a )?right|right or (?:a )?left|what to take next|supposed to do next|distance left|time left|how far|how long|kilometers? remaining|km remaining|kilometers? away|km away|arrive|arrival|reach|destination|traffic|jam|flyover|toll|tolls|highway|highways|detour|alternate|make it|petrol|diesel|fuel stations?|gas stations?|pumps?|mechanics?|service centers?|puncture|hospitals?|clinics?|pharmacy|malls?|shopping|cafes?|coffee|restaurants?|food|dhabas?|bathrooms?|washrooms?|restrooms?|toilets?|loos?|garages?|nearest|along (?:my |the )?route|on (?:my |the )?way)\\b"
   )
 
   private static let fillerTokens: Set<String> = [
@@ -94,7 +94,7 @@ enum DeterministicIntentRouter {
     guard !q.isEmpty, q.count <= 80 else { return nil }
     let words = q.split(separator: " ").count
     guard words <= 10 else { return nil }
-    if matches("\\b(what time is it|what is the time|whats the time|current time|time right now|tell me the time)\\b", in: q) {
+    if matches("\\b(what time is it|what is the time|what'?s the time|current time|time right now|tell me the time)\\b", in: q) {
       let fmt = DateFormatter()
       fmt.timeStyle = .short
       fmt.dateStyle = .none
@@ -117,20 +117,25 @@ enum DeterministicIntentRouter {
     guard !q.isEmpty, q.count <= 96 else { return nil }
     let words = q.split(separator: " ").count
 
+    let hasNegation = matches("\\b(don'?t|do not|never)\\b", in: q)
+
     // Always allow mute / unmute / avoid-preference commands even if phrasing is short.
-    if words <= 6, matches("\\b(unmute|resume)\\s+(nav|navigation|alerts?|cues?)\\b", in: q) {
+    if words <= 6, !hasNegation, matches("\\b(unmute|resume)\\s+(nav|navigation|alerts?|cues?)\\b", in: q) {
       return NavigationIntentResult(
         answer: DeterministicAnswer(intent: "nav_unmute", text: "Navigation alerts unmuted."),
         command: .unmute
       )
     }
-    if words <= 6, matches("\\b(mute|silence|stop)\\s+(nav|navigation|alerts?|cues?)\\b", in: q) {
+    if words <= 6, !hasNegation,
+       matches("\\b(mute|silence)\\s+(nav|navigation|alerts?|cues?)\\b|\\bstop\\s+(nav|navigation)\\s+(alerts?|cues?)\\b|\\bstop\\s+(alerts?|cues?)\\b", in: q)
+    {
       return NavigationIntentResult(
         answer: DeterministicAnswer(intent: "nav_mute", text: "Navigation alerts muted."),
         command: .mute
       )
     }
     if words <= 8,
+       !hasNegation,
        !matches("\\b(should|why|if|worth|compare|bad|good)\\b", in: q)
     {
       if matches("\\b(avoid|no|skip)\\s+tolls?\\b", in: q) {
@@ -173,7 +178,9 @@ enum DeterministicIntentRouter {
       )
     }
 
-    if words <= 8, matches("\\b(repeat|repeat turn|repeat that|say that again)\\b", in: q) {
+    if words <= 8,
+       matches("\\b(repeat\\s+(?:the\\s+)?(?:turn|direction|cue|instruction|nav|navigation)|repeat that|say that again)\\b|^repeat$", in: q)
+    {
       let text = lastSpokenCue.flatMap { $0.isEmpty ? nil : $0 }
         ?? "In \(NavigationEngine.roundMetersForSpeech(navSnapshot.nextDistM)) meters, \(navSnapshot.nextStep)."
       return NavigationIntentResult(
@@ -182,8 +189,11 @@ enum DeterministicIntentRouter {
       )
     }
 
+    let poiOrRideOrJamGuard = "\\b(petrol|diesel|fuel|gas|pumps?|cafes?|coffee|malls?|restaurants?|dhabas?|hospitals?|clinics?|mechanics?|garages?|bathrooms?|washrooms?|restrooms?|toilets?|loos?|ridden|covered|riding|last ride|previous ride|jam|traffic)\\b"
+
     if words <= 14,
        !matches("\\b(time|minutes?|hours?|eta)\\b", in: q),
+       !matches(poiOrRideOrJamGuard, in: q),
        matches("\\b(distance left|how far|km left|kilometers? left|kilometres? left|remaining distance|how many km|how many kilometers?|how many kilometres?|km remaining|kilometers? remaining|kilometres? remaining|km away|kilometers? away|kilometres? away|away from (?:my |the )?destination)\\b", in: q)
     {
       return NavigationIntentResult(
@@ -197,6 +207,7 @@ enum DeterministicIntentRouter {
 
     if words <= 14,
        !matches("\\b(kilometers?|kilometres?|km|distance|how far)\\b", in: q),
+       !matches(poiOrRideOrJamGuard, in: q),
        matches("\\b(eta|time left|arrival time|when will i arrive|when do i arrive|when will i reach|when do i reach|reach (?:my |the )?destination|how long left|how long)\\b", in: q)
     {
       let arrivalPart: String
@@ -323,7 +334,7 @@ enum DeterministicIntentRouter {
        matches("\\b(avg|average)\\b", in: q),
        matches("\\b(rpm|revs?)\\b", in: q),
        words <= 10,
-       !matches("\\b(why|compare|trend|explain|last ride|past)\\b", in: q)
+       !matches("\\b(why|compare|trend|explain|should|last ride|previous|recent|past|last \\d+|rides)\\b", in: q)
     {
       let text: String
       if let avg = snap.rideAvgRpm {
@@ -338,7 +349,7 @@ enum DeterministicIntentRouter {
        matches("\\b(avg|average)\\b", in: q),
        matches("\\b(speed)\\b", in: q),
        words <= 12,
-       !matches("\\b(why|compare|trend|explain|last ride|past)\\b", in: q)
+       !matches("\\b(why|compare|trend|explain|should|last ride|previous|recent|past|last \\d+|rides)\\b", in: q)
     {
       let text: String
       if let avg = snap.rideAvgSpeedKmh {
@@ -353,7 +364,7 @@ enum DeterministicIntentRouter {
        matches("\\b(max|maximum|top|peak|highest)\\b", in: q),
        matches("\\b(speed)\\b", in: q),
        words <= 12,
-       !matches("\\b(why|compare|trend|explain|last ride|past)\\b", in: q)
+       !matches("\\b(why|compare|trend|explain|should|last ride|previous|recent|past|last \\d+|rides)\\b", in: q)
     {
       let text: String
       if let maxSpd = snap.rideMaxSpeedKmh {
@@ -368,7 +379,7 @@ enum DeterministicIntentRouter {
        matches("\\b(avg|average)\\b", in: q),
        matches("\\b(mileage|kmpl|km/l|fuel economy|efficiency)\\b", in: q),
        words <= 10,
-       !matches("\\b(why|compare|trend|explain|last ride|past)\\b", in: q)
+       !matches("\\b(why|compare|trend|explain|should|last ride|previous|recent|past|last \\d+|rides)\\b", in: q)
     {
       let text: String
       if let avg = snap.rideAvgKmpl {
@@ -391,6 +402,10 @@ enum DeterministicIntentRouter {
         text = "No active ride recording right now."
       }
       return DeterministicAnswer(intent: "ride_distance", text: text)
+    }
+
+    if parseRequestedWindowSeconds(q) != nil {
+      return nil
     }
 
     if matches(analyticalOrHistoricalRegex, in: q) {
@@ -443,7 +458,7 @@ enum DeterministicIntentRouter {
       matches("\\b(throttle|tps)\\b", in: q),
       matches("\\b(oil temp|oil temperature|engine temp|engine temperature|how hot)\\b", in: q),
       matches("\\b(iat|intake air|intake temp|intake temperature)\\b", in: q),
-      matches("\\b(map|manifold pressure|intake pressure)\\b", in: q),
+      matches("\\b(manifold pressure|intake pressure|map (?:pressure|reading|kpa|sensor))\\b", in: q),
       matches("\\b(range|fuel left|fuel remaining|tank|how much fuel)\\b", in: q),
       matches("\\b(mileage|kmpl|km/l|fuel economy|efficiency)\\b", in: q),
       matches("\\b(faults?|codes?|dtcs?|errors?|mil|check engine|diagnostic|diagnostics)\\b", in: q),
@@ -509,7 +524,7 @@ enum DeterministicIntentRouter {
       return DeterministicAnswer(intent: "iat", text: text)
     }
 
-    if matches("\\b(map|manifold pressure|intake pressure)\\b", in: q) && words <= 10 {
+    if matches("\\b(manifold pressure|intake pressure|map (?:pressure|reading|kpa|sensor))\\b", in: q) && words <= 10 {
       let text: String
       if snap.connected, let map = l?.mapKpa {
         text = "Intake manifold pressure is \(Int(map.rounded())) kPa."
@@ -573,36 +588,39 @@ enum DeterministicIntentRouter {
     )
 
     let category: POICategory
-    if matches("\\b(petrol|diesel|fuel station|gas station|pump|bpcl|hpcl|indian oil|iocl|shell)\\b", in: q)
+    if matches("\\b(petrol|diesel|fuel stations?|gas stations?|bpcl|hpcl|indian oil|iocl|shell)\\b", in: q)
       || matches("\\b(hp|bp)\\s+(petrol|fuel|pump|station)\\b", in: q)
+      || (matches("\\bpumps?\\b", in: q) && !matches("\\b(oil|fuel|water|coolant)\\s+pump\\b", in: q))
     {
       category = .fuel
-    } else if matches("\\b(mechanic|puncture|repair shop|service center|garage)\\b", in: q) {
+    } else if matches("\\b(mechanics?|puncture|repair shops?|service centers?|garages?)\\b", in: q) {
       category = .mechanic
-    } else if matches("\\b(hospital|clinic|medical|pharmacy|emergency)\\b", in: q) {
+    } else if matches("\\b(hospitals?|clinics?|medical|pharmacy|emergency)\\b", in: q) {
       category = .hospital
-    } else if matches("\\b(cafe|coffee|starbucks|tea shop)\\b", in: q) {
+    } else if matches("\\b(cafes?|coffee|starbucks|tea shop)\\b", in: q) {
       category = .cafe
-    } else if matches("\\b(restaurant|restaurants|dhaba|food|darshini|lunch|dinner|breakfast)\\b", in: q) {
+    } else if matches("\\b(restaurants?|dhabas?|darshini|lunch|dinner|breakfast)\\b", in: q)
+      || (matches("\\bfood\\b", in: q) && matches("\\b(near|nearest|find|where|stop|along|way|ahead|open)\\b", in: q))
+    {
       category = .food
-    } else if matches("\\b(mall|malls|shopping mall|shopping malls|shopping center)\\b", in: q) {
+    } else if matches("\\b(malls?|shopping malls?|shopping center)\\b", in: q) {
       category = .mall
-    } else if matches("\\b(bathroom|bathrooms|washroom|washrooms|restroom|restrooms|toilet|toilets|loo)\\b", in: q) {
+    } else if matches("\\b(bathrooms?|washrooms?|restrooms?|toilets?|loos?)\\b", in: q) {
       category = .restroom
     } else {
       return nil
     }
 
     let brandFilter: String?
-    if matches("\\b(hpcl|hp)\\b", in: q) {
+    if category == .fuel && matches("\\b(hpcl|hp)\\b", in: q) {
       brandFilter = "hp"
-    } else if matches("\\b(bpcl|bp)\\b", in: q) {
+    } else if category == .fuel && matches("\\b(bpcl|bp)\\b", in: q) {
       brandFilter = "bp"
-    } else if matches("\\bshell\\b", in: q) {
+    } else if category == .fuel && matches("\\bshell\\b", in: q) {
       brandFilter = "shell"
-    } else if matches("\\b(indian oil|indianoil|iocl)\\b", in: q) {
+    } else if category == .fuel && matches("\\b(indian oil|indianoil|iocl)\\b", in: q) {
       brandFilter = "indian oil"
-    } else if matches("\\bstarbucks\\b", in: q) {
+    } else if category == .cafe && matches("\\bstarbucks\\b", in: q) {
       brandFilter = "starbucks"
     } else {
       brandFilter = nil

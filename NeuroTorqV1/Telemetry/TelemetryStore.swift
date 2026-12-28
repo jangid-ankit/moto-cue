@@ -87,17 +87,17 @@ final class TelemetryStore: ObservableObject {
   @Published private(set) var healthCheck: ELMHealthCheck?
   @Published private(set) var supportedPids: [Int] = []
   @Published private(set) var pidModes: [Int: String] = [:]
-  @Published private(set) var metrics: [Int: PidMetricSnapshot] = [:]
+  private(set) var metrics: [Int: PidMetricSnapshot] = [:]
   @Published private(set) var statusMessage = "Ready to scan"
   @Published private(set) var errorMessage: String?
 
-  @Published private(set) var sweepHz: Double = 0
-  @Published private(set) var cmdRateHz: Double = 0
-  @Published private(set) var avgLatencyMs: Int?
-  @Published private(set) var minLatencyMs: Int?
-  @Published private(set) var maxLatencyMs: Int?
-  @Published private(set) var totalCommands = 0
-  @Published private(set) var totalErrors = 0
+  private(set) var sweepHz: Double = 0
+  private(set) var cmdRateHz: Double = 0
+  private(set) var avgLatencyMs: Int?
+  private(set) var minLatencyMs: Int?
+  private(set) var maxLatencyMs: Int?
+  private(set) var totalCommands = 0
+  private(set) var totalErrors = 0
 
   @Published var fuelModelMode: OBDFuelModelMode = .ols {
     didSet {
@@ -105,7 +105,7 @@ final class TelemetryStore: ObservableObject {
       manager.setFuelModel(fuelModelMode.rawValue)
     }
   }
-  @Published private(set) var fuelTank: FuelTankState = .makeDefault()
+  private(set) var fuelTank: FuelTankState = .makeDefault()
   @Published private(set) var lastAdapter: SavedAdapterInfo?
   @Published private(set) var rides: [RideSummary] = []
   @Published private(set) var activeRide: RideSummary?
@@ -148,6 +148,8 @@ final class TelemetryStore: ObservableObject {
   private var mockTimer: Timer?
   private var mockTick = 0
   private var appStateString = "active"
+  private var didMutateFuelTank = false
+  private var didMutateLastAdapter = false
   private var observers: [NSObjectProtocol] = []
 
   init(manager: OBD2Manager = .shared) {
@@ -296,8 +298,10 @@ final class TelemetryStore: ObservableObject {
   }
 
   func refillTank() {
+    didMutateFuelTank = true
     fuelTank.remainingL = fuelTank.capacityL
     fuelTank.lastRefillAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+    uiTick &+= 1
     let state = PersistedAppState(fuelTank: fuelTank, lastAdapter: lastAdapter)
     Task { await storage.saveAppState(state) }
   }
@@ -383,9 +387,17 @@ final class TelemetryStore: ObservableObject {
   private func loadPersistedState() async {
     let appState = await storage.loadAppState()
     let recoveredRides = await storage.loadAndRecoverRides()
-    fuelTank = appState.fuelTank
-    lastAdapter = appState.lastAdapter
-    rides = recoveredRides
+    if !didMutateFuelTank {
+      fuelTank = appState.fuelTank
+    }
+    if !didMutateLastAdapter {
+      lastAdapter = appState.lastAdapter
+    }
+    var mergedById: [String: RideSummary] = [:]
+    for r in recoveredRides { mergedById[r.id] = r }
+    for r in rides { mergedById[r.id] = r }
+    rides = mergedById.values.sorted { $0.startedAtMs > $1.startedAtMs }
+    uiTick &+= 1
     manager.refresh()
   }
 
@@ -423,6 +435,10 @@ final class TelemetryStore: ObservableObject {
           guard let self else { return }
           self.appStateString = "background"
           self.manager.setAppContext(appState: "background", screenAwake: self.keepScreenAwake)
+          if self.didMutateFuelTank {
+            let persisted = PersistedAppState(fuelTank: self.fuelTank, lastAdapter: self.lastAdapter)
+            await self.storage.saveAppState(persisted)
+          }
         }
       },
     ]
@@ -468,10 +484,14 @@ final class TelemetryStore: ObservableObject {
       initMetrics(for: state.supportedPids)
       if let ep = state.endpoints, let devId = state.connectedDeviceId {
         let saved = SavedAdapterInfo(deviceId: devId, name: state.connectedDeviceName, endpoints: ep)
+        didMutateLastAdapter = true
         lastAdapter = saved
         let persisted = PersistedAppState(fuelTank: fuelTank, lastAdapter: saved)
         Task { await storage.saveAppState(persisted) }
       }
+    }
+    if becameConnected || becameDisconnected {
+      uiTick &+= 1
     }
   }
 
@@ -569,6 +589,7 @@ final class TelemetryStore: ObservableObject {
       let distKm = OBDFuelEstimator.integrateDistanceKm(prevSpeedKmh: lastSpeedKmh, nextSpeedKmh: speedKmh, deltaMs: dtMs)
       let usedL = OBDFuelEstimator.integrateFuelUsedL(prevRateLh: lastFuelRateLh, nextRateLh: est.fuelRateLh, deltaMs: dtMs)
       if usedL > 0 {
+        didMutateFuelTank = true
         fuelTank.remainingL = max(0, fuelTank.remainingL - usedL)
       }
       tripStats.record(
@@ -614,10 +635,19 @@ final class TelemetryStore: ObservableObject {
     metrics = [:]
     sweepHz = 0
     cmdRateHz = 0
+    avgLatencyMs = nil
+    minLatencyMs = nil
+    maxLatencyMs = nil
+    totalCommands = 0
+    totalErrors = 0
+    ringBuffer.clear()
     statusMessage = reason
     lastSampleAtMs = 0
     lastSpeedKmh = nil
     lastFuelRateLh = nil
+    activeRideRpmSum = 0
+    activeRideRpmCount = 0
+    uiTick &+= 1
   }
 
   private func maybeBumpUiTick(nowMs: Int64) {

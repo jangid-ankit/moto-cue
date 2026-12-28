@@ -185,16 +185,21 @@ final class GooglePlacesClient: Sendable {
     baselineRemainingDurationSec: TimeInterval,
     includeRatingAndOpenStatus: Bool = true
   ) async throws -> [RoutePOI] {
-    guard let apiKey = apiKeyLoader(), !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    guard let rawKey = apiKeyLoader() else {
+      throw GooglePlacesError.missingAPIKey
+    }
+    let apiKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !apiKey.isEmpty else {
       throw GooglePlacesError.missingAPIKey
     }
 
-    let query = (textQueryOverride?.isEmpty == false) ? textQueryOverride! : category.textQuery
+    let trimmedOverride = textQueryOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let query = (trimmedOverride?.isEmpty == false ? trimmedOverride : nil) ?? category.textQuery
     let encodedPolyline = indexedRoute.route.polyline?.encodedPolyline
       ?? PolylineDecoder.encode(indexedRoute.coordinates.map(\.coordinate))
     let payload = PlacesSearchTextRequest.make(
       textQuery: query,
-      includedType: (textQueryOverride == nil) ? category.includedType : nil,
+      includedType: (trimmedOverride?.isEmpty != false) ? category.includedType : nil,
       routePolyline: encodedPolyline,
       origin: origin,
       maxResultCount: 10
@@ -208,17 +213,23 @@ final class GooglePlacesClient: Sendable {
     let (data, response) = try await dataLoader(urlRequest)
     let decoder = JSONDecoder()
 
-    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+    guard let http = response as? HTTPURLResponse else {
+      throw GooglePlacesError.httpError(statusCode: 0, message: "Invalid HTTP response")
+    }
+    if !(200...299).contains(http.statusCode) {
       let detail = (try? decoder.decode(PlacesAPIErrorEnvelope.self, from: data))?.error
-      let msg: String
+      let rawMsg: String
       if let apiMsg = detail?.message, let status = detail?.status, !status.isEmpty {
-        msg = "\(status): \(apiMsg)"
+        rawMsg = "\(status): \(apiMsg)"
       } else {
-        msg = detail?.message ?? String(data: data, encoding: .utf8) ?? "Request failed"
+        rawMsg = detail?.message ?? String(data: data, encoding: .utf8) ?? "Request failed"
       }
+      let redacted = apiKey.count >= 8
+        ? rawMsg.replacingOccurrences(of: apiKey, with: "[REDACTED]")
+        : rawMsg
       throw GooglePlacesError.httpError(
         statusCode: http.statusCode,
-        message: msg.trimmingCharacters(in: .whitespacesAndNewlines)
+        message: String(redacted.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
       )
     }
 
@@ -236,6 +247,7 @@ final class GooglePlacesClient: Sendable {
 
     for (idx, item) in places.enumerated() {
       guard let loc = item.location,
+            loc.latitude.isFinite, loc.longitude.isFinite,
             let name = item.displayName?.text?.trimmingCharacters(in: .whitespacesAndNewlines),
             !name.isEmpty
       else { continue }
@@ -246,13 +258,19 @@ final class GooglePlacesClient: Sendable {
       var detourDistM: Double?
       var detourDurSec: TimeInterval?
       if idx < summaries.count, let legs = summaries[idx].legs, legs.count >= 2 {
-        let totalDist = legs.compactMap(\.distanceMeters).reduce(0, +)
-        let totalDur = legs.compactMap { GoogleDurationParser.parse($0.duration) }.reduce(0, +)
-        if totalDist > 0 {
-          detourDistM = max(0, Double(totalDist) - baselineRemainingDistanceM)
+        let dists = legs.compactMap(\.distanceMeters)
+        if dists.count == legs.count {
+          let totalDist = dists.reduce(0, +)
+          if totalDist > 0 {
+            detourDistM = max(0, Double(totalDist) - baselineRemainingDistanceM)
+          }
         }
-        if totalDur > 0 {
-          detourDurSec = max(0, totalDur - baselineRemainingDurationSec)
+        let durs = legs.compactMap { GoogleDurationParser.parse($0.duration) }
+        if durs.count == legs.count {
+          let totalDur = durs.reduce(0, +)
+          if totalDur > 0 {
+            detourDurSec = max(0, totalDur - baselineRemainingDurationSec)
+          }
         }
       }
 

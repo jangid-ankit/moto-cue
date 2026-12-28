@@ -255,6 +255,7 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
   private var cmdTimestamps: [Int64] = []
   private var totalCommands = 0
   private var totalErrors = 0
+  private var latencySumMs: Int64 = 0
   private var avgLatencyMs: Int?
   private var minLatencyMs: Int?
   private var maxLatencyMs: Int?
@@ -264,6 +265,7 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
   private var pendingWriteChunks: [Data] = []
   private var pendingWriteCompletion: ((Error?) -> Void)?
   private var activeWriteCompletion: ((Error?) -> Void)?
+  private var staleWithResponseAcksToIgnore = 0
 
   private let defaults = UserDefaults.standard
   let rideLogger = OBD2RideLogger()
@@ -286,10 +288,28 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
   private var stateEmitWork: DispatchWorkItem?
   private var lastStateEmitTime: TimeInterval = 0
 
-  var onStateChange: ((OBD2StateSnapshot) -> Void)?
-  var onSamples: ((OBD2SampleBatch) -> Void)?
-  var onRollup: (([String: Any]) -> Void)?
-  var onRideUpdate: (([String: Any]) -> Void)?
+  private let callbackLock = NSLock()
+  private var _onStateChange: ((OBD2StateSnapshot) -> Void)?
+  private var _onSamples: ((OBD2SampleBatch) -> Void)?
+  private var _onRollup: (([String: Any]) -> Void)?
+  private var _onRideUpdate: (([String: Any]) -> Void)?
+
+  var onStateChange: ((OBD2StateSnapshot) -> Void)? {
+    get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onStateChange }
+    set { callbackLock.lock(); _onStateChange = newValue; callbackLock.unlock() }
+  }
+  var onSamples: ((OBD2SampleBatch) -> Void)? {
+    get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onSamples }
+    set { callbackLock.lock(); _onSamples = newValue; callbackLock.unlock() }
+  }
+  var onRollup: (([String: Any]) -> Void)? {
+    get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onRollup }
+    set { callbackLock.lock(); _onRollup = newValue; callbackLock.unlock() }
+  }
+  var onRideUpdate: (([String: Any]) -> Void)? {
+    get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onRideUpdate }
+    set { callbackLock.lock(); _onRideUpdate = newValue; callbackLock.unlock() }
+  }
 
   private var savedID: UUID? {
     defaults.string(forKey: Self.savedIDKey).flatMap(UUID.init(uuidString:))
@@ -622,6 +642,7 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     pendingWriteCompletion = nil
     let activeWrite = activeWriteCompletion
     activeWriteCompletion = nil
+    staleWithResponseAcksToIgnore = 0
     commandQueue.disconnect()
 
     rideLogger.stopRide()
@@ -647,6 +668,12 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     lastFuelSys = nil
     sweepHz = 0
     cmdRateHz = 0
+    totalCommands = 0
+    totalErrors = 0
+    latencySumMs = 0
+    avgLatencyMs = nil
+    minLatencyMs = nil
+    maxLatencyMs = nil
     consecutiveErrors = 0
     reconnecting = allowReconnect && autoReconnectEnabled && savedID != nil
     statusMessage = reconnecting ? "Reconnecting to adapter..." : reason
@@ -826,12 +853,18 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
   // MARK: - CBCentralManagerDelegate
 
   func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-    if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
-       let first = peripherals.first
-    {
-      activePeripheral = first
-      first.delegate = self
-    }
+    guard let savedID,
+          let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
+          let matched = peripherals.first(where: { $0.identifier == savedID })
+    else { return }
+    activePeripheral = matched
+    matched.delegate = self
+    autoReconnectEnabled = true
+    reconnecting = true
+    pendingConnectID = savedID
+    pendingConnectName = defaults.string(forKey: Self.savedNameKey) ?? matched.name
+    requestedEndpoints = loadSavedEndpoints()
+    phase = .connecting
   }
 
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -1030,6 +1063,10 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
   func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
     guard peripheral === activePeripheral, characteristic === txCharacteristic else { return }
+    if staleWithResponseAcksToIgnore > 0 {
+      staleWithResponseAcksToIgnore -= 1
+      return
+    }
     if let error {
       pendingWriteChunks.removeAll()
       let done = activeWriteCompletion
@@ -1107,7 +1144,9 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
       self.connectedDeviceName = self.pendingConnectName ?? peripheral.name
       self.connectingDeviceId = nil
       self.phase = .healthCheck
-      self.statusMessage = "Connected (\(report.protocolName ?? "OBD2"))"
+      self.statusMessage = report.ecuConnected
+        ? "Connected (\(report.protocolName ?? "OBD2"))"
+        : "Adapter connected · ECU offline"
       if let endpoints = self.selectedEndpoints {
         self.saveReconnectProfile(peripheral: peripheral, endpoints: endpoints)
       }
@@ -1139,6 +1178,9 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     let writeType: CBCharacteristicWriteType = endpoints.writeWithoutResponse ? .withoutResponse : .withResponse
     pendingWriteChunks.removeAll()
     pendingWriteCompletion = nil
+    if writeType == .withResponse, activeWriteCompletion != nil {
+      staleWithResponseAcksToIgnore += 1
+    }
     activeWriteCompletion = nil
     let maxLen = max(1, peripheral.maximumWriteValueLength(for: writeType))
     var chunks: [Data] = []
@@ -1148,14 +1190,12 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
       chunks.append(data.subdata(in: offset..<end))
       offset = end
     }
-    guard let first = chunks.first else {
+    guard !chunks.isEmpty else {
       completion(nil)
       return
     }
-    chunks.removeFirst()
 
     if writeType == .withoutResponse {
-      peripheral.writeValue(first, for: tx, type: .withoutResponse)
       while peripheral.canSendWriteWithoutResponse && !chunks.isEmpty {
         let next = chunks.removeFirst()
         peripheral.writeValue(next, for: tx, type: .withoutResponse)
@@ -1167,6 +1207,7 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         pendingWriteCompletion = completion
       }
     } else {
+      let first = chunks.removeFirst()
       pendingWriteChunks = chunks
       activeWriteCompletion = completion
       peripheral.writeValue(first, for: tx, type: .withResponse)
@@ -1178,8 +1219,8 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     let fastPids = supportedPids.filter { pidModes[$0] == "fast" }
     let slowPids = supportedPids.filter { pidModes[$0] == "slow" }
-    guard !fastPids.isEmpty else {
-      queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+    if fastPids.isEmpty && slowPids.isEmpty {
+      queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
         self?.runPollSweep(generation: gen)
       }
       return
@@ -1390,15 +1431,12 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     let now = Self.nowMs()
     totalCommands += 1
     totalErrors += errors
+    latencySumMs += Int64(max(0, elapsedMs))
     cmdTimestamps.append(now)
     cmdTimestamps.removeAll { now - $0 > 4_000 }
     minLatencyMs = minLatencyMs.map { min($0, elapsedMs) } ?? elapsedMs
     maxLatencyMs = maxLatencyMs.map { max($0, elapsedMs) } ?? elapsedMs
-    if let avg = avgLatencyMs {
-      avgLatencyMs = Int((Double(avg * max(1, totalCommands - 1) + elapsedMs) / Double(totalCommands)).rounded())
-    } else {
-      avgLatencyMs = elapsedMs
-    }
+    avgLatencyMs = Int((Double(latencySumMs) / Double(totalCommands)).rounded())
   }
 
   // MARK: - Snapshot emission

@@ -4,31 +4,38 @@ struct ComponentLabView: View {
   @ObservedObject var stt: STTSession
   @ObservedObject var llm: LLMSession
   @ObservedObject var tts: TTSSession
-  @ObservedObject var telemetry: TelemetryStore
+  let telemetry: TelemetryStore
+  var embedInNavigationStack: Bool = true
 
   @State private var selectedSection = 0
 
   var body: some View {
-    NavigationStack {
-      VStack(spacing: 8) {
-        Picker("Component", selection: $selectedSection) {
-          Text("STT").tag(0)
-          Text("LLM").tag(1)
-          Text("TTS").tag(2)
-        }
-        .pickerStyle(.segmented)
-        .padding(.horizontal)
-
-        if selectedSection == 0 {
-          STTLabPane(session: stt)
-        } else if selectedSection == 1 {
-          LLMLabPane(llm: llm, telemetry: telemetry)
-        } else {
-          TTSLabPane(tts: tts)
-        }
+    let content = VStack(spacing: 8) {
+      Picker("Component", selection: $selectedSection) {
+        Text("STT").tag(0)
+        Text("LLM").tag(1)
+        Text("TTS").tag(2)
       }
-      .navigationTitle("Component Lab")
-      .navigationBarTitleDisplayMode(.inline)
+      .pickerStyle(.segmented)
+      .padding(.horizontal)
+
+      if selectedSection == 0 {
+        STTLabPane(session: stt)
+      } else if selectedSection == 1 {
+        LLMLabPane(llm: llm, telemetry: telemetry)
+      } else {
+        TTSLabPane(tts: tts)
+      }
+    }
+
+    if embedInNavigationStack {
+      NavigationStack {
+        content
+          .navigationTitle("Component Lab")
+          .navigationBarTitleDisplayMode(.inline)
+      }
+    } else {
+      content
     }
   }
 }
@@ -122,7 +129,7 @@ private struct STTLabPane: View {
 
 private struct LLMLabPane: View {
   @ObservedObject var llm: LLMSession
-  @ObservedObject var telemetry: TelemetryStore
+  let telemetry: TelemetryStore
   @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
@@ -142,12 +149,14 @@ private struct LLMLabPane: View {
             if llm.downloader.isDownloading {
               ProgressView(value: llm.downloader.progress)
               Button("Cancel") { llm.downloader.cancel() }
-                .controlSize(.small)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
             } else if !present {
               Button("Download GGUF") {
                 llm.downloader.download(llm.selectedBackend)
               }
-              .buttonStyle(.borderedProminent)
+              .font(.caption.weight(.semibold))
+              .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
             } else {
               Text(String(format: "Downloaded (%.0f MB)", llm.downloader.diskSizeMB(for: llm.selectedBackend) ?? 0))
                 .font(.caption)
@@ -156,7 +165,8 @@ private struct LLMLabPane: View {
               Button("Delete", role: .destructive) {
                 llm.downloader.delete(llm.selectedBackend)
               }
-              .font(.caption)
+              .font(.caption.weight(.semibold))
+              .buttonStyle(CrispBorderedButtonStyle(tint: theme.danger, compact: true, cornerRadius: 8))
             }
           }
           Picker("Compute", selection: $llm.nGpuLayers) {
@@ -319,67 +329,74 @@ private struct TTSLabPane: View {
 
 struct STTBenchmarkView: View {
   @ObservedObject var session: STTSession
+  var embedInNavigationStack: Bool = true
 
   var body: some View {
-    NavigationStack {
-      List {
-        Section("two_cities.wav Benchmark") {
-          Toggle("Include Non-Streaming Models", isOn: $session.includeNonStreamingInSweep)
-          HStack(spacing: 8) {
-            BalancedActionButton(
-              title: "Bench",
-              systemImage: "gauge.with.dots.needle.67percent",
-              isPrimary: true
-            ) {
-              Task { await session.benchmarkSelectedModel() }
-            }
-            .disabled(session.isBenchmarking || session.isLoading)
-
-            BalancedActionButton(
-              title: "Sweep All",
-              systemImage: "play.fill"
-            ) {
-              Task { await session.benchmarkSweep() }
-            }
-            .disabled(session.isBenchmarking || session.isLoading)
-
-            BalancedActionButton(
-              title: "Copy MD",
-              systemImage: "doc.on.doc"
-            ) {
-              session.copyMarkdownReport()
-            }
-            .disabled(session.benchmarkResults.isEmpty)
+    let list = List {
+      Section("two_cities.wav Benchmark") {
+        Toggle("Include Non-Streaming Models", isOn: $session.includeNonStreamingInSweep)
+        HStack(spacing: 8) {
+          BalancedActionButton(
+            title: "Bench",
+            systemImage: "gauge.with.dots.needle.67percent",
+            isPrimary: true
+          ) {
+            Task { await session.benchmarkSelectedModel() }
           }
-          if !session.benchmarkStatus.isEmpty {
-            Text(session.benchmarkStatus)
-              .font(.caption)
-              .foregroundStyle(.secondary)
+          .disabled(session.isBenchmarking || session.isLoading)
+
+          BalancedActionButton(
+            title: "Sweep All",
+            systemImage: "play.fill"
+          ) {
+            Task { await session.benchmarkSweep() }
           }
+          .disabled(session.isBenchmarking || session.isLoading)
+
+          BalancedActionButton(
+            title: "Copy MD",
+            systemImage: "doc.on.doc"
+          ) {
+            session.copyMarkdownReport()
+          }
+          .disabled(session.benchmarkResults.isEmpty)
         }
+        if !session.benchmarkStatus.isEmpty {
+          Text(session.benchmarkStatus)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
 
-        Section("Results") {
-          ForEach(session.benchmarkResults) { res in
-            VStack(alignment: .leading, spacing: 4) {
-              HStack {
-                Text(res.model.displayName).font(.subheadline.bold())
-                Spacer()
-                Text(String(format: "Avg %.0f ms", res.avgLatencyMs))
-                  .font(.subheadline.monospacedDigit().bold())
-              }
-              Text(String(
-                format: "Load %.0f ms · Min/Max %u–%u ms · RTF %.3f · +%.1f MB (Peak %.1f MB) · %d kt",
-                res.loadMs, res.minLatencyMs, res.maxLatencyMs, res.rtf,
-                res.modelMemoryDeltaMB, res.memoryPeakMB, res.keytermCount
-              ))
-              .font(.caption2.monospacedDigit())
-              .foregroundStyle(.secondary)
+      Section("Results") {
+        ForEach(session.benchmarkResults) { res in
+          VStack(alignment: .leading, spacing: 4) {
+            HStack {
+              Text(res.model.displayName).font(.subheadline.bold())
+              Spacer()
+              Text(String(format: "Avg %.0f ms", res.avgLatencyMs))
+                .font(.subheadline.monospacedDigit().bold())
             }
+            Text(String(
+              format: "Load %.0f ms · Min/Max %u–%u ms · RTF %.3f · +%.1f MB (Peak %.1f MB) · %d kt",
+              res.loadMs, res.minLatencyMs, res.maxLatencyMs, res.rtf,
+              res.modelMemoryDeltaMB, res.memoryPeakMB, res.keytermCount
+            ))
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
           }
         }
       }
-      .navigationTitle("STT Benchmark")
-      .navigationBarTitleDisplayMode(.inline)
+    }
+
+    if embedInNavigationStack {
+      NavigationStack {
+        list
+          .navigationTitle("STT Benchmark")
+          .navigationBarTitleDisplayMode(.inline)
+      }
+    } else {
+      list
     }
   }
 }

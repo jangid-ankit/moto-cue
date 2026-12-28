@@ -75,6 +75,7 @@ enum PolylineDecoder {
     var prevLat = 0
     var prevLng = 0
     for coord in coordinates {
+      guard coord.latitude.isFinite, coord.longitude.isFinite else { continue }
       let lat = Int((coord.latitude * scale).rounded())
       let lng = Int((coord.longitude * scale).rounded())
       encodeSignedValue(lat - prevLat, into: &output)
@@ -92,14 +93,14 @@ enum PolylineDecoder {
       guard index < bytes.count else { throw PolylineDecoderError.truncatedSequence }
       let raw = bytes[index]
       index += 1
-      guard raw >= 63 else { throw PolylineDecoderError.invalidCharacter(raw) }
+      guard (63...126).contains(raw) else { throw PolylineDecoderError.invalidCharacter(raw) }
       let chunk = Int(raw - 63)
       result |= (chunk & 0x1f) << shift
       shift += 5
       if chunk < 0x20 {
         break
       }
-      if shift > 35 {
+      if shift >= 35 {
         throw PolylineDecoderError.invalidCharacter(raw)
       }
     }
@@ -110,9 +111,13 @@ enum PolylineDecoder {
     var v = value < 0 ? ~(value << 1) : (value << 1)
     while v >= 0x20 {
       let charCode = (0x20 | (v & 0x1f)) + 63
-      output.unicodeScalars.append(UnicodeScalar(charCode)!)
+      if let scalar = UnicodeScalar(charCode) {
+        output.unicodeScalars.append(scalar)
+      }
       v >>= 5
     }
-    output.unicodeScalars.append(UnicodeScalar(v + 63)!)
+    if let scalar = UnicodeScalar(v + 63) {
+      output.unicodeScalars.append(scalar)
+    }
   }
 }

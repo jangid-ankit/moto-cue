@@ -126,7 +126,9 @@ enum RideVoicePolicy {
       }
       return .none
     }
-    if autoSwitchOnBackground && (activeRuntimeGpuLayers > 0 || (isLoadingOrSwitching && savedGpuLayers > 0)) {
+    // Always quiesce resident/loading Metal weights when backgrounded, even when Auto-Switch is off,
+    // so iOS never triggers Metal background command errors (Error 6).
+    if activeRuntimeGpuLayers > 0 || (isLoadingOrSwitching && savedGpuLayers > 0) {
       return .unloadIdle
     }
     return .none
@@ -243,8 +245,13 @@ final class RideVoiceCoordinator: ObservableObject {
   private let sessionCoordinator = VoiceSessionCoordinator.shared
   private var bikeWasConnectedInSession = false
   private var onDemandTurnTask: Task<Void, Never>?
+  private var alwaysOnTurnTask: Task<Void, Never>?
+  private var activeListenID: UUID?
   private var activeNavCueTask: Task<Void, Never>?
   private var activeNavCueToken: UUID?
+  private var activeNavCueStream: (any TTSLiveStream)?
+  private var activeNavCueDidMuteMic: Bool = false
+  private var activeNavCueActivatedPlayback: Bool = false
   private var noSpeechTimer: Task<Void, Never>?
   private var maxSpeechTimer: Task<Void, Never>?
   private var activeLineContinuation: CheckedContinuation<CompletedLineRecord?, Never>?
@@ -317,7 +324,8 @@ final class RideVoiceCoordinator: ObservableObject {
           autoSwitchComputeOnBackground,
           llm.nGpuLayers > 0,
           llm.loadedBackend?.requiresDownload == true,
-          llm.activeRuntimeGpuLayers == 0
+          llm.activeRuntimeGpuLayers == 0,
+          !llm.isGenerating
     else { return }
     Task { await llm.switchRuntimeGpuLayers(prompt.targetGpuLayers, reason: "Unlock prompt") }
   }
@@ -366,6 +374,7 @@ final class RideVoiceCoordinator: ObservableObject {
 
     // Ensure STT, LLM, and TTS match current selection & readiness.
     await loadMissingStack(forRideArm: true)
+    guard ridePhase == .arming else { return }
 
     guard stt.isReadyForMic && llm.isReady else {
       ridePhase = .off
@@ -382,6 +391,7 @@ final class RideVoiceCoordinator: ObservableObject {
     if llm.activeRuntimeGpuLayers != targetLayers {
       await llm.switchRuntimeGpuLayers(targetLayers, reason: targetLayers == 0 ? "Ride Voice CPU-safe" : "Foreground Metal")
     }
+    guard ridePhase == .arming else { return }
 
     bikeWasConnectedInSession = honda.snapshot.enabled || honda.snapshot.isConnected || honda.snapshot.isReady
     honda.setRideArmed(true)
@@ -396,6 +406,12 @@ final class RideVoiceCoordinator: ObservableObject {
       wireAlwaysOnSTT()
       stt.setRunningEngineBoost(telemetry.hasRunningEngine())
       let started = await stt.startRecording(configureAudioSession: true)
+      guard ridePhase == .arming else {
+        stt.stopRecording()
+        stopEngineNoiseMonitor()
+        honda.setRideArmed(false)
+        return
+      }
       if started {
         ridePhase = .listeningGated
         statusBanner = "Ride Voice active (Always-On Gated)"
@@ -454,8 +470,6 @@ final class RideVoiceCoordinator: ObservableObject {
       await startRideVoice()
       return
     }
-    wireAlwaysOnSTT()
-    stt.setRunningEngineBoost(telemetry.hasRunningEngine())
     if stt.isRecording {
       stopEngineNoiseMonitor()
       stt.stopRecording()
@@ -469,9 +483,13 @@ final class RideVoiceCoordinator: ObservableObject {
       }
       wireAlwaysOnSTT()
       stt.setRunningEngineBoost(telemetry.hasRunningEngine())
-      startEngineNoiseMonitor()
-      _ = await stt.startRecording(configureAudioSession: true)
-      statusBanner = "Listening (Always-On Gated)"
+      let started = await stt.startRecording(configureAudioSession: true)
+      if started {
+        startEngineNoiseMonitor()
+        statusBanner = "Listening (Always-On Gated)"
+      } else {
+        statusBanner = "Mic start failed"
+      }
     }
   }
 
@@ -497,6 +515,9 @@ final class RideVoiceCoordinator: ObservableObject {
       } else if llm.isGenerating || tts.isSpeaking {
         cancelActiveTurn(reason: "ent_barge_in")
         statusBanner = "Turn interrupted via ENT"
+      } else if isRideVoiceArmed && ridePhase == .entReady {
+        // Locked Always-On reconnect fallback routes ENT taps through CallKit HFP.
+        startOnDemandEntTurn()
       } else if isRideVoiceArmed && stt.isRecording {
         stt.setMuted(!stt.isMicMuted)
         statusBanner = stt.isMicMuted ? "Mic muted (tap ENT to resume)" : "Listening (Gated)"
@@ -529,10 +550,17 @@ final class RideVoiceCoordinator: ObservableObject {
   private func wireAlwaysOnSTT() {
     stt.onLineStarted = nil
     stt.onLineCompleted = { [weak self] record in
-      Task { @MainActor [weak self] in
+      guard let self, self.alwaysOnTurnTask == nil else {
+        print("PIPELINE: skipped overlapping transcript while turn active: \(record.text)")
+        return
+      }
+      let task = Task { @MainActor [weak self] in
         guard let self else { return }
+        defer { self.alwaysOnTurnTask = nil }
         await self.cancelActiveNavCueAsync(clearDeferred: false)
+        guard !Task.isCancelled else { return }
         await self.ensureCpuIfLockedBeforeTurn(reason: "Locked safety guard")
+        guard !Task.isCancelled else { return }
         self.stt.setRunningEngineBoost(self.telemetry.hasRunningEngine())
         if self.isRideVoiceArmed { self.ridePhase = .thinking }
         await self.llm.handlePipelineTranscript(
@@ -544,10 +572,15 @@ final class RideVoiceCoordinator: ObservableObject {
           configureAudioSessionForTTS: true,
           muteMic: { muted in self.stt.setMuted(muted) }
         )
-        if self.isRideVoiceArmed && self.audioEngineMode == .alwaysOnGated && self.ridePhase != .waitingBikeReconnect {
+        if !Task.isCancelled
+          && self.isRideVoiceArmed
+          && self.audioEngineMode == .alwaysOnGated
+          && self.ridePhase != .waitingBikeReconnect
+        {
           self.ridePhase = .listeningGated
         }
       }
+      self.alwaysOnTurnTask = task
     }
   }
 
@@ -653,18 +686,22 @@ final class RideVoiceCoordinator: ObservableObject {
     ridePhase = isFollowUp ? .listeningFollowUp : .listeningTurn
     statusBanner = isFollowUp ? "Follow-up open (8s, tap ENT to close)…" : "Speak now (8s window)…"
 
+    let listenID = UUID()
+    activeListenID = listenID
     let line: CompletedLineRecord? = await withCheckedContinuation { continuation in
       self.activeLineContinuation = continuation
 
       self.stt.onLineStarted = { [weak self] _ in
         Task { @MainActor [weak self] in
-          self?.noSpeechTimer?.cancel()
-          self?.noSpeechTimer = nil
+          guard let self, self.activeListenID == listenID else { return }
+          self.noSpeechTimer?.cancel()
+          self.noSpeechTimer = nil
         }
       }
       self.stt.onLineCompleted = { [weak self] record in
         Task { @MainActor [weak self] in
-          self?.finishWaitingForSpeech(with: record)
+          guard let self, self.activeListenID == listenID else { return }
+          self.finishWaitingForSpeech(with: record)
         }
       }
 
@@ -672,6 +709,10 @@ final class RideVoiceCoordinator: ObservableObject {
         guard let self else { return }
         // Bypass RMS gate in ENT On-Demand so rider speech inside the 8s window starts immediately.
         let ok = await self.stt.startRecording(configureAudioSession: false, bypassGate: true)
+        guard self.activeListenID == listenID, self.activeLineContinuation != nil, self.isRideVoiceArmed, !Task.isCancelled else {
+          if ok { self.stt.stopRecording() }
+          return
+        }
         guard ok else {
           self.finishWaitingForSpeech(with: nil)
           return
@@ -680,6 +721,7 @@ final class RideVoiceCoordinator: ObservableObject {
           try? await Task.sleep(nanoseconds: UInt64(Self.noSpeechTimeoutSeconds * 1_000_000_000))
           guard !Task.isCancelled else { return }
           await MainActor.run {
+            guard self?.activeListenID == listenID else { return }
             self?.finishWaitingForSpeech(with: nil)
           }
         }
@@ -687,11 +729,14 @@ final class RideVoiceCoordinator: ObservableObject {
           try? await Task.sleep(nanoseconds: UInt64(Self.maxSpeechTimeoutSeconds * 1_000_000_000))
           guard !Task.isCancelled else { return }
           await MainActor.run {
+            guard self?.activeListenID == listenID else { return }
             self?.finishWaitingForSpeech(with: nil)
           }
         }
       }
     }
+
+    if activeListenID == listenID { activeListenID = nil }
 
     stt.onLineStarted = nil
     stt.onLineCompleted = nil
@@ -700,6 +745,7 @@ final class RideVoiceCoordinator: ObservableObject {
   }
 
   private func finishWaitingForSpeech(with record: CompletedLineRecord?) {
+    activeListenID = nil
     noSpeechTimer?.cancel()
     noSpeechTimer = nil
     maxSpeechTimer?.cancel()
@@ -712,10 +758,15 @@ final class RideVoiceCoordinator: ObservableObject {
   private func cancelActiveTurn(reason: String) {
     onDemandTurnTask?.cancel()
     onDemandTurnTask = nil
+    alwaysOnTurnTask?.cancel()
+    alwaysOnTurnTask = nil
     if activeNavCueToken != nil || activeNavCueTask != nil {
       activeNavCueToken = nil
       activeNavCueTask?.cancel()
       activeNavCueTask = nil
+      activeNavCueStream = nil
+      activeNavCueDidMuteMic = false
+      activeNavCueActivatedPlayback = false
       navigation?.clearActiveCueDispatch()
     }
     finishWaitingForSpeech(with: nil)
@@ -820,33 +871,64 @@ final class RideVoiceCoordinator: ObservableObject {
 
   private func cancelActiveNavCueFromNavigation() {
     let hadActive = activeNavCueToken != nil || activeNavCueTask != nil
+    let ownedStream = activeNavCueStream
+    let didMuteMic = activeNavCueDidMuteMic
+    let activatedPlayback = activeNavCueActivatedPlayback
     activeNavCueToken = nil
     activeNavCueTask?.cancel()
     activeNavCueTask = nil
+    activeNavCueStream = nil
+    activeNavCueDidMuteMic = false
+    activeNavCueActivatedPlayback = false
     guard hadActive else { return }
+
     tts.player.stop()
+    if didMuteMic
+      && stt.isRecording
+      && !ridePhase.isInteractiveVoiceActive
+      && ridePhase != .waitingBikeReconnect
+      && !llm.isGenerating
+    {
+      stt.setMuted(false)
+    }
+    if activatedPlayback && !stt.isRecording && !ridePhase.isInteractiveVoiceActive && !llm.isGenerating {
+      StreamingAudioPlayer.deactivateAudioSession()
+    }
     Task { @MainActor [weak self] in
+      if let ownedStream {
+        await ownedStream.cancel()
+      }
       guard let self,
             self.activeNavCueToken == nil,
             !self.ridePhase.isInteractiveVoiceActive,
             !self.llm.isGenerating
       else { return }
-      await self.tts.stopSpeaking()
+      self.tts.finishLiveSpeakingState()
     }
   }
 
   private func cancelActiveNavCueAsync(clearDeferred: Bool) async {
     let hadActive = activeNavCueToken != nil || activeNavCueTask != nil
+    let ownedStream = activeNavCueStream
     activeNavCueToken = nil
     activeNavCueTask?.cancel()
     activeNavCueTask = nil
+    activeNavCueStream = nil
+    activeNavCueDidMuteMic = false
+    activeNavCueActivatedPlayback = false
     if clearDeferred {
       navigation?.cancelPendingAndResetSpeakingCue(notifyHandler: false)
     } else {
       navigation?.clearActiveCueDispatch()
     }
     guard hadActive else { return }
-    await tts.stopSpeaking()
+    if let ownedStream {
+      await ownedStream.cancel()
+      tts.player.stop()
+      tts.finishLiveSpeakingState()
+    } else {
+      await tts.stopSpeaking()
+    }
   }
 
   /// Plays proactive turn-by-turn cues directly through Phonon TTS (bypassing STT & LLM).
@@ -876,29 +958,26 @@ final class RideVoiceCoordinator: ObservableObject {
       var activatedPlaybackSession = false
 
       if duplexActive {
-        if !wasMuted { self.stt.setMuted(true) }
+        if !wasMuted {
+          self.stt.setMuted(true)
+          self.activeNavCueDidMuteMic = true
+        }
       } else {
         let session = AVAudioSession.sharedInstance()
         do {
           try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
           try session.setActive(true)
-          let hasExternalOutput = session.currentRoute.outputs.contains { port in
-            port.portType == .bluetoothA2DP
-              || port.portType == .bluetoothHFP
-              || port.portType == .bluetoothLE
-              || port.portType == .headphones
-              || port.portType == .carAudio
-              || port.portType == .airPlay
-          }
-          if !hasExternalOutput {
-            try? session.overrideOutputAudioPort(.speaker)
-          }
+          StreamingAudioPlayer.overrideToSpeakerIfInternalRoute(for: session)
           activatedPlaybackSession = true
+          self.activeNavCueActivatedPlayback = true
         } catch {
           print("NAV_TTS: AVAudioSession playback error: \(error.localizedDescription)")
           if self.activeNavCueToken == token {
             self.activeNavCueToken = nil
             self.activeNavCueTask = nil
+            self.activeNavCueStream = nil
+            self.activeNavCueDidMuteMic = false
+            self.activeNavCueActivatedPlayback = false
           }
           return
         }
@@ -909,6 +988,9 @@ final class RideVoiceCoordinator: ObservableObject {
         if self.activeNavCueToken == token {
           self.activeNavCueToken = nil
           self.activeNavCueTask = nil
+          self.activeNavCueStream = nil
+          self.activeNavCueDidMuteMic = false
+          self.activeNavCueActivatedPlayback = false
         }
         if stillOwnsLine {
           self.tts.finishLiveSpeakingState()
@@ -933,8 +1015,10 @@ final class RideVoiceCoordinator: ObservableObject {
           return
         }
         guard self.activeNavCueToken == token && !Task.isCancelled else {
+          await stream.cancel()
           return
         }
+        self.activeNavCueStream = stream
         stream.enqueue(cue.text)
         let summary = await stream.finish()
         guard self.activeNavCueToken == token && !Task.isCancelled else { return }
@@ -1063,6 +1147,9 @@ final class RideVoiceCoordinator: ObservableObject {
       await llm.requestIdleUnload(reason: reason)
     case .switchToCPU:
       await llm.switchRuntimeGpuLayers(0, reason: reason)
+      if UIApplication.shared.applicationState == .active && !isInBackground {
+        maybePresentMetalSwitchPrompt()
+      }
     }
   }
 

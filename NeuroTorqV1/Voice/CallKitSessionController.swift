@@ -151,8 +151,9 @@ final class CallKitSessionController: NSObject, CXProviderDelegate {
     cancelActivationWatchdog()
     let work = DispatchWorkItem { [weak self] in
       guard let self, self.state == .activating(uuid) else { return }
+      // reportCall(.failed) terminates the CallKit call without enqueueing a
+      // redundant CXEndCallAction that could race with a subsequent call.
       self.provider.reportCall(with: uuid, endedAt: Date(), reason: .failed)
-      self.end()
       self.state = .idle
       self.onFailed?("callkit_activation_timeout")
     }
@@ -186,10 +187,14 @@ final class CallKitSessionController: NSObject, CXProviderDelegate {
 
   func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
     DispatchQueue.main.async {
-      self.cancelActivationWatchdog()
-      self.state = .idle
-      action.fulfill()
-      self.onDidDeactivate?()
+      if self.matches(action.callUUID) {
+        self.cancelActivationWatchdog()
+        self.state = .idle
+        action.fulfill()
+        self.onDidDeactivate?()
+      } else {
+        action.fulfill()
+      }
     }
   }
 

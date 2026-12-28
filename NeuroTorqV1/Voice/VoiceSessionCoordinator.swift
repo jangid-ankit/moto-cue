@@ -66,7 +66,7 @@ struct AudioRouteSnapshot: Sendable {
 /// - Zero idle microphone drain (activates only for a turn and deactivates afterward so A2DP music resumes).
 /// - Single trigger resolution per turn (never switches CallKit ↔ Direct mid-turn).
 /// - Safe teardown on errors, interruptions, `providerDidReset`, or activation timeout.
-final class VoiceSessionCoordinator {
+final class VoiceSessionCoordinator: @unchecked Sendable {
   static let shared = VoiceSessionCoordinator()
 
   private(set) var state: VoiceSessionState = .idle
@@ -196,19 +196,13 @@ final class VoiceSessionCoordinator {
       let session = AVAudioSession.sharedInstance()
       try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
       try session.setActive(true)
-      let hasExternalOutput = session.currentRoute.outputs.contains { port in
-        port.portType == .bluetoothA2DP
-          || port.portType == .bluetoothHFP
-          || port.portType == .bluetoothLE
-          || port.portType == .headphones
-          || port.portType == .carAudio
-          || port.portType == .airPlay
-      }
-      if !hasExternalOutput {
-        try? session.overrideOutputAudioPort(.speaker)
-      }
+      StreamingAudioPlayer.overrideToSpeakerIfInternalRoute(for: session)
       // Brief settle window so A2DP profile handoff does not clip the first word.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+        guard let self, self.state == .speaking else {
+          completion(.success(()))
+          return
+        }
         completion(.success(()))
       }
     } catch {
@@ -241,17 +235,7 @@ final class VoiceSessionCoordinator {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .defaultToSpeaker])
         try session.setActive(true)
-        let hasExternalOutput = session.currentRoute.outputs.contains { port in
-          port.portType == .bluetoothA2DP
-            || port.portType == .bluetoothHFP
-            || port.portType == .bluetoothLE
-            || port.portType == .headphones
-            || port.portType == .carAudio
-            || port.portType == .airPlay
-        }
-        if !hasExternalOutput {
-          try? session.overrideOutputAudioPort(.speaker)
-        }
+        StreamingAudioPlayer.overrideToSpeakerIfInternalRoute(for: session)
       } catch {
         emitState(reason: "followup_direct_failed")
         completion(.failure(Self.makeError(code: "FOLLOWUP_SESSION_FAILED", message: error.localizedDescription)))
@@ -272,10 +256,9 @@ final class VoiceSessionCoordinator {
 
     let pending = pendingActivation
     pendingActivation = nil
-    pending?(.failure(Self.makeError(code: "TURN_CANCELLED", message: "Voice turn cancelled (\(reason)).")))
-
     let pipeline = activePipeline
     state = .ending
+    pending?(.failure(Self.makeError(code: "TURN_CANCELLED", message: "Voice turn cancelled (\(reason)).")))
     emitState(reason: "end_\(reason)")
 
     if pipeline == .callKitHFP || callKit.isActiveOrActivating {
@@ -293,17 +276,7 @@ final class VoiceSessionCoordinator {
       let session = AVAudioSession.sharedInstance()
       try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .defaultToSpeaker])
       try session.setActive(true)
-      let hasExternalOutput = session.currentRoute.outputs.contains { port in
-        port.portType == .bluetoothA2DP
-          || port.portType == .bluetoothHFP
-          || port.portType == .bluetoothLE
-          || port.portType == .headphones
-          || port.portType == .carAudio
-          || port.portType == .airPlay
-      }
-      if !hasExternalOutput {
-        try? session.overrideOutputAudioPort(.speaker)
-      }
+      StreamingAudioPlayer.overrideToSpeakerIfInternalRoute(for: session)
       state = .listening
       emitState(reason: "direct_activated")
       completion(.success(.directDocked))
@@ -317,11 +290,12 @@ final class VoiceSessionCoordinator {
     do {
       try AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     } catch {
-      // Non-fatal on deactivation.
+      print("VoiceSessionCoordinator: deactivate error: \(error.localizedDescription)")
     }
   }
 
   private func handleCallKitActivated() {
+    guard state == .activating else { return }
     state = .listening
     emitState(reason: "callkit_activated")
     let pending = pendingActivation
@@ -364,7 +338,7 @@ final class VoiceSessionCoordinator {
       object: AVAudioSession.sharedInstance(),
       queue: .main
     ) { [weak self] note in
-      guard let self, self.state != .idle, self.state != .activating else { return }
+      guard let self, self.state != .idle else { return }
       guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
             let type = AVAudioSession.InterruptionType(rawValue: raw)
       else { return }

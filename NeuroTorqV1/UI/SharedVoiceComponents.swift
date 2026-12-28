@@ -4,7 +4,9 @@ struct BalancedActionButton: View {
   let title: String
   var systemImage: String? = nil
   var isPrimary: Bool = false
+  var isPreferredOnly: Bool = false
   var tint: Color? = nil
+  var unselectedBackground: Color? = nil
   var isLoading: Bool = false
   var minHeight: CGFloat = 38
   let action: () -> Void
@@ -15,14 +17,15 @@ struct BalancedActionButton: View {
   var body: some View {
     let theme = AppTheme.make(for: colorScheme)
     let fillColor: Color = isEnabled
-      ? (isPrimary ? (tint ?? theme.accentBlue) : theme.surfaceSubtle)
+      ? (isPrimary ? (tint ?? theme.accentBlue) : (unselectedBackground ?? theme.surfaceSubtle))
       : theme.disabledBackground
     let inkColor: Color = isEnabled
       ? (isPrimary ? theme.filledActionForeground : (tint ?? theme.textPrimary))
       : theme.disabledForeground
     let borderColor: Color = isEnabled
-      ? (isPrimary ? fillColor : theme.border)
+      ? (isPrimary ? fillColor : (isPreferredOnly ? (tint ?? theme.accentBlue) : theme.border))
       : theme.disabledBorder
+    let borderWidth: CGFloat = (isEnabled && isPreferredOnly) ? 1.5 : ((isEnabled && isPrimary) ? 0 : 1)
 
     Button(action: action) {
       HStack(spacing: 4) {
@@ -45,7 +48,7 @@ struct BalancedActionButton: View {
       .background(fillColor, in: RoundedRectangle(cornerRadius: 10))
       .overlay(
         RoundedRectangle(cornerRadius: 10)
-          .stroke(borderColor, lineWidth: (isEnabled && isPrimary) ? 0 : 1)
+          .stroke(borderColor, lineWidth: borderWidth)
       )
     }
     .buttonStyle(.plain)
@@ -184,7 +187,7 @@ struct SystemPromptSheet: View {
           ) {
             draftPrompt = ""
           }
-          .frame(width: 58)
+          .fixedSize(horizontal: true, vertical: false)
           .disabled(draftPrompt.isEmpty)
         }
 
@@ -234,6 +237,7 @@ struct SystemPromptSheet: View {
       }
       .onAppear { draftPrompt = llm.systemPrompt }
     }
+    .applyAppAppearance()
   }
 }
 
@@ -298,9 +302,7 @@ struct MicGateControlStrip: View {
 
       if session.micGateMode == .rmsGate {
         HStack(spacing: 6) {
-          Text(String(format: "Gate %.0f dB", session.effectiveThresholdDB))
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(session.micMeter.engineBoostActive ? .orange : .secondary)
+          MicGateThresholdLabel(meter: session.micMeter, thresholdDB: session.effectiveThresholdDB)
           Slider(value: $session.gateThresholdDB, in: -52.0 ... -14.0, step: 2.0)
           Toggle("+6dB RPM", isOn: $session.engineNoiseCompensation)
             .font(.caption2)
@@ -309,6 +311,19 @@ struct MicGateControlStrip: View {
         }
       }
     }
+  }
+}
+
+private struct MicGateThresholdLabel: View {
+  @ObservedObject var meter: MicMeterState
+  let thresholdDB: Float
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
+    Text(String(format: "Gate %.0f dB", thresholdDB))
+      .font(.caption2.monospacedDigit())
+      .foregroundStyle(meter.engineBoostActive ? theme.warning : theme.textSecondary)
   }
 }
 
@@ -353,7 +368,7 @@ struct MetalSwitchPromptBanner: View {
   var body: some View {
     if let prompt = rideVoice.metalSwitchPrompt {
       let theme = AppTheme.make(for: colorScheme)
-      TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+      TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { context in
         let remaining = max(0, prompt.expiresAt.timeIntervalSince(context.date))
         let fraction = prompt.durationSec > 0 ? min(1, remaining / prompt.durationSec) : 0
 
@@ -381,6 +396,8 @@ struct MetalSwitchPromptBanner: View {
                 .padding(.horizontal, 10)
                 .frame(minHeight: compactLandscape ? 30 : 32)
                 .background(theme.warning, in: Capsule())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Switch LLM to Metal GPU")
@@ -393,12 +410,14 @@ struct MetalSwitchPromptBanner: View {
                 .foregroundStyle(theme.textSecondary)
                 .frame(width: 28, height: 28)
                 .background(theme.surfaceSubtle, in: Circle())
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Stay on CPU")
           }
           .padding(.horizontal, 10)
-          .padding(.vertical, compactLandscape ? 6 : 8)
+          .padding(.vertical, compactLandscape ? 0 : 2)
 
           Rectangle()
             .fill(theme.warning.opacity(0.22))

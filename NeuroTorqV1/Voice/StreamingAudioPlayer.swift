@@ -17,6 +17,9 @@ final class StreamingAudioPlayer: @unchecked Sendable {
   private var currentFormat: AVAudioFormat?
   private var currentRate: Double = 24000
   private var pendingBuffers: Int = 0
+  private var playbackGeneration: UInt64 = 0
+  private var drainWaitID: UUID?
+  private var drainWaitWorkItem: DispatchWorkItem?
   private var finishContinuation: CheckedContinuation<Bool, Never>?
   private var isMicCapturing: Bool = false
   private var hasInputTap: Bool = false
@@ -36,6 +39,20 @@ final class StreamingAudioPlayer: @unchecked Sendable {
   private var lastMicRestartRequestAt: CFAbsoluteTime = 0
   private var lastMicEventNote: String = ""
 
+  static func overrideToSpeakerIfInternalRoute(for session: AVAudioSession) {
+    let hasExternalOutput = session.currentRoute.outputs.contains { port in
+      port.portType == .bluetoothA2DP
+        || port.portType == .bluetoothHFP
+        || port.portType == .bluetoothLE
+        || port.portType == .headphones
+        || port.portType == .carAudio
+        || port.portType == .airPlay
+    }
+    if !hasExternalOutput {
+      try? session.overrideOutputAudioPort(.speaker)
+    }
+  }
+
   static func configurePlayAndRecordSession() {
     let session = AVAudioSession.sharedInstance()
     let desiredCategory: AVAudioSession.Category = .playAndRecord
@@ -50,17 +67,7 @@ final class StreamingAudioPlayer: @unchecked Sendable {
         try session.setCategory(desiredCategory, mode: desiredMode, options: desiredOptions)
       }
       try session.setActive(true)
-      let hasExternalOutput = session.currentRoute.outputs.contains { port in
-        port.portType == .bluetoothA2DP
-          || port.portType == .bluetoothHFP
-          || port.portType == .bluetoothLE
-          || port.portType == .headphones
-          || port.portType == .carAudio
-          || port.portType == .airPlay
-      }
-      if !hasExternalOutput {
-        try session.overrideOutputAudioPort(.speaker)
-      }
+      overrideToSpeakerIfInternalRoute(for: session)
     } catch {
       print("StreamingAudioPlayer: AVAudioSession error: \(error.localizedDescription)")
     }
@@ -85,7 +92,12 @@ final class StreamingAudioPlayer: @unchecked Sendable {
     ensureEngineLocked(sampleRate: sampleRate)
   }
 
-  private(set) var lastPlaybackDebug: String = ""
+  private var _lastPlaybackDebug: String = ""
+  var lastPlaybackDebug: String {
+    lock.lock()
+    defer { lock.unlock() }
+    return _lastPlaybackDebug
+  }
   private var uttMaxPeak: Float = 0
   private var uttScheduled: Int = 0
   private var uttCompleted: Int = 0
@@ -110,14 +122,18 @@ final class StreamingAudioPlayer: @unchecked Sendable {
 
     lock.lock()
     let oldParts = detachEngineLocked()
+    let oldCont = resetDrainStateLocked()
     lock.unlock()
     Self.finishTeardown(oldParts)
+    oldCont?.resume(returning: false)
 
     lock.lock()
     let staleParts = detachEngineLocked()
+    let staleCont = (staleParts.engine != nil || staleParts.observer != nil) ? resetDrainStateLocked() : nil
     if staleParts.engine != nil || staleParts.observer != nil {
       lock.unlock()
       Self.finishTeardown(staleParts)
+      staleCont?.resume(returning: false)
       lock.lock()
     }
 
@@ -221,8 +237,9 @@ final class StreamingAudioPlayer: @unchecked Sendable {
       }
     }
 
-    attachConfigObserverLocked(to: newEngine)
+    let oldConfigObs = attachConfigObserverLocked(to: newEngine)
     attachSessionObserversLocked()
+    if let oldConfigObs { NotificationCenter.default.removeObserver(oldConfigObs) }
 
     do {
       newEngine.prepare()
@@ -270,9 +287,7 @@ final class StreamingAudioPlayer: @unchecked Sendable {
     let oldSessionObservers = sessionObservers
     sessionObservers.removeAll()
     let parts = detachEngineLocked()
-    let cont = finishContinuation
-    finishContinuation = nil
-    pendingBuffers = 0
+    let cont = resetDrainStateLocked()
     lock.unlock()
     for obs in oldSessionObservers { NotificationCenter.default.removeObserver(obs) }
     Self.finishTeardown(parts)
@@ -370,16 +385,26 @@ final class StreamingAudioPlayer: @unchecked Sendable {
     uttScheduled += 1
     pendingBuffers += 1
     if !engine.isRunning {
-      engine.prepare()
-      try? engine.start()
+      do {
+        engine.prepare()
+        try engine.start()
+      } catch {
+        uttScheduled = max(0, uttScheduled - 1)
+        pendingBuffers = max(0, pendingBuffers - 1)
+        _lastPlaybackDebug = "start_err: \(error.localizedDescription)"
+        lock.unlock()
+        print("AUDIO_HUB: enqueue start failed: \(error.localizedDescription)")
+        return
+      }
     }
     node.volume = 1.0
     engine.mainMixerNode.outputVolume = 1.0
     if !node.isPlaying {
       node.play()
     }
+    let gen = playbackGeneration
     node.scheduleBuffer(buffer) { [weak self] in
-      self?.bufferCompleted()
+      self?.bufferCompleted(generation: gen)
     }
     let running = engine.isRunning
     let playing = node.isPlaying
@@ -391,7 +416,7 @@ final class StreamingAudioPlayer: @unchecked Sendable {
       route, vol * 100, uttMaxPeak, uttCompleted, uttScheduled,
       isMicCapturing ? 1 : 0, running ? 1 : 0, playing ? 1 : 0
     )
-    lastPlaybackDebug = msg
+    _lastPlaybackDebug = msg
     if wasIdle {
       print("AUDIO_HUB: first buf \(msg) (\(samples.count) smp @ \(Int(sampleRate)) Hz, q=\(queued))")
     }
@@ -407,34 +432,39 @@ final class StreamingAudioPlayer: @unchecked Sendable {
         continuation.resume(returning: true)
         return
       }
-      finishContinuation?.resume(returning: false)
+      drainWaitWorkItem?.cancel()
+      let previous = finishContinuation
+      let waitID = UUID()
+      drainWaitID = waitID
       finishContinuation = continuation
-      lock.unlock()
-
-      DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+      let workItem = DispatchWorkItem { [weak self] in
         guard let self else { return }
         self.lock.lock()
-        let timedOut = self.pendingBuffers > 0 && self.finishContinuation != nil
-        let cont = timedOut ? self.finishContinuation : nil
+        guard self.drainWaitID == waitID, let cont = self.finishContinuation else {
+          self.lock.unlock()
+          return
+        }
         let stuck = self.pendingBuffers
-        if timedOut {
-          self.finishContinuation = nil
-          self.pendingBuffers = 0
-        }
+        self.drainWaitID = nil
+        self.drainWaitWorkItem = nil
+        self.finishContinuation = nil
+        self.pendingBuffers = 0
+        self.playbackGeneration &+= 1
         self.lock.unlock()
-        if let cont {
-          print("AUDIO_HUB: waitUntilDrained timed out after \(timeoutSeconds)s with \(stuck) buffer(s) pending")
-          cont.resume(returning: false)
-        }
+        print("AUDIO_HUB: waitUntilDrained timed out after \(timeoutSeconds)s with \(stuck) buffer(s) pending")
+        cont.resume(returning: false)
       }
+      drainWaitWorkItem = workItem
+      lock.unlock()
+      previous?.resume(returning: false)
+
+      DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds, execute: workItem)
     }
   }
 
   func stop() {
     lock.lock()
-    let cont = finishContinuation
-    finishContinuation = nil
-    pendingBuffers = 0
+    let cont = resetDrainStateLocked()
     let node = playerNode
     lock.unlock()
 
@@ -450,13 +480,22 @@ final class StreamingAudioPlayer: @unchecked Sendable {
     let oldSessionObservers = sessionObservers
     sessionObservers.removeAll()
     let parts = detachEngineLocked()
-    let cont = finishContinuation
-    finishContinuation = nil
-    pendingBuffers = 0
+    let cont = resetDrainStateLocked()
     lock.unlock()
     for obs in oldSessionObservers { NotificationCenter.default.removeObserver(obs) }
     Self.finishTeardown(parts)
     cont?.resume(returning: false)
+  }
+
+  private func resetDrainStateLocked() -> CheckedContinuation<Bool, Never>? {
+    drainWaitWorkItem?.cancel()
+    drainWaitWorkItem = nil
+    drainWaitID = nil
+    pendingBuffers = 0
+    playbackGeneration &+= 1
+    let cont = finishContinuation
+    finishContinuation = nil
+    return cont
   }
 
   private func dispatchMicSamples(_ samples: [Float], sampleRate: Int32) {
@@ -470,17 +509,24 @@ final class StreamingAudioPlayer: @unchecked Sendable {
     cb?(samples, sampleRate)
   }
 
-  private func bufferCompleted() {
+  private func bufferCompleted(generation: UInt64) {
     lock.lock()
+    guard generation == playbackGeneration else {
+      lock.unlock()
+      return
+    }
     pendingBuffers = max(0, pendingBuffers - 1)
     uttCompleted += 1
     let done = pendingBuffers == 0
     let cont = done ? finishContinuation : nil
     if done {
+      drainWaitWorkItem?.cancel()
+      drainWaitWorkItem = nil
+      drainWaitID = nil
       finishContinuation = nil
       let route = Self.currentOutputRouteLabel()
       let vol = AVAudioSession.sharedInstance().outputVolume
-      lastPlaybackDebug = String(
+      _lastPlaybackDebug = String(
         format: "%@ vol=%.0f%% pk=%.2f bufs=%d/%d mic=%d done",
         route, vol * 100, uttMaxPeak, uttCompleted, uttScheduled,
         isMicCapturing ? 1 : 0
@@ -524,7 +570,8 @@ final class StreamingAudioPlayer: @unchecked Sendable {
     newEngine.attach(newNode)
     newEngine.connect(newNode, to: newEngine.mainMixerNode, format: format)
     newEngine.mainMixerNode.outputVolume = 1.0
-    attachConfigObserverLocked(to: newEngine)
+    let oldObs = attachConfigObserverLocked(to: newEngine)
+    if let oldObs { NotificationCenter.default.removeObserver(oldObs) }
 
     do {
       newEngine.prepare()
@@ -539,11 +586,8 @@ final class StreamingAudioPlayer: @unchecked Sendable {
     self.currentRate = sampleRate
   }
 
-  private func attachConfigObserverLocked(to targetEngine: AVAudioEngine) {
-    if let old = configObserver {
-      NotificationCenter.default.removeObserver(old)
-      configObserver = nil
-    }
+  private func attachConfigObserverLocked(to targetEngine: AVAudioEngine) -> NSObjectProtocol? {
+    let old = configObserver
     configObserver = NotificationCenter.default.addObserver(
       forName: .AVAudioEngineConfigurationChange,
       object: targetEngine,
@@ -553,6 +597,7 @@ final class StreamingAudioPlayer: @unchecked Sendable {
         self?.handleConfigurationChange()
       }
     }
+    return old
   }
 
   private func detachEngineLocked() -> TeardownParts {

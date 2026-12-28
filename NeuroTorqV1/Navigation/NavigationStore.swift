@@ -152,6 +152,10 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   private var engineConfig = NavigationEngineConfig.default
   private var engine = NavigationEngine()
   private var poiCache: [String: (fetchedAt: Date, pois: [RoutePOI])] = [:]
+  private var activeBrandFilter: String?
+  private var routeGeneration: Int = 0
+  private var routeTask: Task<Void, Never>?
+  private var trafficRefreshTask: Task<Void, Never>?
   private var simDriver: SimulatedGPSDriver?
   private var currentOrigin: RouteWaypoint?
   private var currentDestination: RouteWaypoint?
@@ -192,6 +196,10 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   deinit {
     simTimer?.invalidate()
     watchdogTimer?.invalidate()
+    routeTask?.cancel()
+    trafficRefreshTask?.cancel()
+    locationManager.stopUpdatingLocation()
+    locationManager.delegate = nil
   }
 
   // MARK: - API Key & Location Permissions
@@ -201,7 +209,9 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   }
 
   func saveAPIKeyToKeychain(_ rawKey: String) {
-    NavigationKeychain.saveAPIKey(rawKey)
+    if !NavigationKeychain.saveAPIKey(rawKey) {
+      lastError = "Failed to save API key to Keychain."
+    }
     refreshAPIKeyStatus()
   }
 
@@ -222,39 +232,69 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   // MARK: - Route Lifecycle
 
   func startPreset(_ preset: NavigationPresetRoute) async {
-    options = preset.defaultOptions
+    let wasMuted = options.isMuted
+    var nextOptions = preset.defaultOptions
+    nextOptions.isMuted = wasMuted
     await startNavigation(
       origin: .coordinate(preset.origin.coordinate),
       destination: .coordinate(preset.destination.coordinate),
-      label: preset.name
+      label: preset.name,
+      optionsOverride: nextOptions
     )
   }
 
   func startNavigation(
     origin: RouteWaypoint?,
     destination: RouteWaypoint,
-    label: String? = nil
+    label: String? = nil,
+    optionsOverride: NavigationOptions? = nil
   ) async {
     lastError = nil
     let resolvedOrigin: RouteWaypoint
     if let origin {
       resolvedOrigin = origin
-    } else if let lastLocation {
+    } else if let lastLocation,
+              lastLocation.horizontalAccuracy >= 0,
+              abs(lastLocation.timestamp.timeIntervalSinceNow) <= 120
+    {
       resolvedOrigin = .coordinate(lastLocation.coordinate)
     } else {
-      lastError = "No origin GPS fix yet. Enable location or select a Mumbai preset."
+      if locationManager.authorizationStatus == .notDetermined {
+        locationManager.requestWhenInUseAuthorization()
+      } else if locationManager.authorizationStatus == .authorizedWhenInUse
+        || locationManager.authorizationStatus == .authorizedAlways
+      {
+        locationManager.requestLocation()
+      }
+      lastError = "No fresh origin GPS fix yet. Enable location or select a Mumbai preset."
       return
     }
 
-    currentOrigin = resolvedOrigin
-    currentDestination = destination
-    destinationLabel = label ?? destination.address ?? "Destination"
+    routeGeneration &+= 1
+    let gen = routeGeneration
+    routeTask?.cancel()
+    routeTask = nil
+    trafficRefreshTask?.cancel()
+    trafficRefreshTask = nil
+
+    let requestOptions = optionsOverride ?? options
+    if let optionsOverride {
+      options = optionsOverride
+    }
+    let resolvedLabel = label ?? destination.address ?? "Destination"
 
     guard let routes = await fetchRoutes(
       origin: resolvedOrigin,
       destination: destination,
-      reason: "trip_start"
-    ), let primary = routes.first else { return }
+      reason: "trip_start",
+      optionsOverride: requestOptions,
+      generation: gen,
+      allowPreempt: true
+    ), gen == routeGeneration, let primary = routes.first else { return }
+
+    currentOrigin = resolvedOrigin
+    currentDestination = destination
+    destinationLabel = resolvedLabel
 
     activateRoute(primary, alternates: Array(routes.dropFirst()), resetCooldown: true)
     beginTrackingLoops()
@@ -277,10 +317,16 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   }
 
   func stopNavigation() {
+    routeGeneration &+= 1
+    routeTask?.cancel()
+    routeTask = nil
+    trafficRefreshTask?.cancel()
+    trafficRefreshTask = nil
     stopSimulation()
     watchdogTimer?.invalidate()
     watchdogTimer = nil
     locationManager.stopUpdatingLocation()
+    disableBackgroundLocation()
     engine.clear()
     let wasNavigating = isNavigating
     isNavigating = false
@@ -310,6 +356,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     upcomingCurveDeg = nil
     progressFraction = 0
     poiCache.removeAll()
+    activeBrandFilter = nil
     classifiedPOIs = nil
     poiError = nil
     if wasNavigating {
@@ -319,24 +366,13 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
 
   func triggerReroute(reason: String, forceIgnoreCooldown: Bool = false, alreadyDispatched: Bool = false) {
     guard isNavigating, let destination = currentDestination else { return }
-    let now = Date()
-    if !alreadyDispatched {
-      guard forceIgnoreCooldown || engine.canTriggerManualReroute(at: now) else {
-        recordCueOnly(NavigationCue(
-          kind: .commandAck,
-          text: "Reroute cooling down to protect API quota.",
-          isTimeCritical: false
-        ))
-        return
-      }
-      engine.markRerouteDispatched(at: now)
-    }
+    guard !isFetchingRoute else { return }
 
     let originWaypoint: RouteWaypoint
     if let simDriver {
       let fix = simDriver.route.interpolate(atAlongM: simDriver.alongM)
       originWaypoint = .coordinate(fix.coordinate)
-    } else if let lastLocation {
+    } else if let lastLocation, lastLocation.horizontalAccuracy >= 0 {
       originWaypoint = .coordinate(lastLocation.coordinate)
     } else if let currentOrigin {
       originWaypoint = currentOrigin
@@ -344,9 +380,33 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       return
     }
 
-    Task { @MainActor [weak self] in
-      guard let self,
-            let routes = await self.fetchRoutes(origin: originWaypoint, destination: destination, reason: reason),
+    let now = Date()
+    if !alreadyDispatched {
+      guard forceIgnoreCooldown || engine.canTriggerManualReroute(at: now) else {
+        recordCueOnly(NavigationCue(
+          kind: .commandAck,
+          text: "Reroute cooling down to protect API quota.",
+          isTimeCritical: false
+        ), updateLastSpoken: false)
+        return
+      }
+      engine.markRerouteDispatched(at: now)
+    }
+
+    let gen = routeGeneration
+    routeTask?.cancel()
+    routeTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { if self.routeGeneration == gen { self.routeTask = nil } }
+      guard let routes = await self.fetchRoutes(
+              origin: originWaypoint,
+              destination: destination,
+              reason: reason,
+              generation: gen
+            ),
+            !Task.isCancelled,
+            self.routeGeneration == gen,
+            self.isNavigating,
             let primary = routes.first
       else { return }
       self.activateRoute(primary, alternates: Array(routes.dropFirst()), resetCooldown: false)
@@ -371,15 +431,17 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       poiError = "Start a route before searching along route."
       return nil
     }
-    activePOICategory = category
     poiError = nil
 
+    let gen = routeGeneration
     let cacheKey = category.id
     let now = Date()
     if !forceRefresh,
        let cached = poiCache[cacheKey],
        now.timeIntervalSince(cached.fetchedAt) <= Self.poiCacheTTLSec
     {
+      activePOICategory = category
+      activeBrandFilter = brandFilter
       let classified = RoutePOIClassifier.classify(
         cached.pois,
         category: category,
@@ -390,12 +452,14 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       return classified
     }
 
-    guard !isSearchingPOIs else { return classifiedPOIs }
+    guard !isSearchingPOIs else { return nil }
+    activePOICategory = category
+    activeBrandFilter = brandFilter
     isSearchingPOIs = true
     defer { isSearchingPOIs = false }
 
     let currentInterp = indexed.interpolate(atAlongM: engine.currentAlongRouteM)
-    let originCoord = lastLocation.flatMap { isSimulating ? nil : RouteLatLng($0.coordinate) }
+    let originCoord = lastLocation.flatMap { isSimulating || $0.horizontalAccuracy < 0 ? nil : RouteLatLng($0.coordinate) }
       ?? RouteLatLng(currentInterp.coordinate)
     let baselineRemDist = max(0, indexed.totalDistanceM - engine.currentAlongRouteM)
     let baselineRemDur = max(0, indexed.remainingDurationSec(atAlongM: engine.currentAlongRouteM))
@@ -409,6 +473,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
         baselineRemainingDurationSec: baselineRemDur,
         includeRatingAndOpenStatus: includePOIRatingAndOpenStatus
       )
+      guard routeGeneration == gen && isNavigating else { return nil }
       placesFetchCount += 1
       poiCache[cacheKey] = (fetchedAt: now, pois: pois)
       let classified = RoutePOIClassifier.classify(
@@ -420,6 +485,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       classifiedPOIs = classified
       return classified
     } catch {
+      guard routeGeneration == gen && isNavigating else { return nil }
       poiError = error.localizedDescription
       return nil
     }
@@ -507,6 +573,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     simDriver?.speedKmh = simSpeedKmh
     simDriver?.lateralOffsetM = simInjectOffRoute ? 80.0 : 0.0
     locationManager.stopUpdatingLocation()
+    disableBackgroundLocation()
     isSimulating = true
     simPlaying = true
     if lastError?.hasPrefix("Location ") == true {
@@ -514,11 +581,13 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     simTimer?.invalidate()
-    simTimer = Timer.scheduledTimer(withTimeInterval: Self.simTickIntervalSec, repeats: true) { [weak self] _ in
+    let timer = Timer.scheduledTimer(withTimeInterval: Self.simTickIntervalSec, repeats: true) { [weak self] _ in
       Task { @MainActor [weak self] in
         self?.stepSimulationTick()
       }
     }
+    RunLoop.main.add(timer, forMode: .common)
+    simTimer = timer
   }
 
   func pauseSimulation() {
@@ -535,11 +604,19 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   }
 
   func scrubSimulation(to fraction: Double) {
-    guard let indexed = engine.indexedRoute else { return }
-    if simDriver == nil {
-      simDriver = SimulatedGPSDriver(route: indexed, speedKmh: simSpeedKmh)
+    guard let activeRoute else { return }
+    let clamped = max(0, min(1, fraction))
+    if simDriver == nil || clamped < simProgress {
+      if let reloaded = engine.loadRoute(
+        activeRoute,
+        destinationLabel: destinationLabel,
+        highQualityPolyline: options.highQualityPolyline,
+        resetRerouteCooldown: false
+      ) {
+        simDriver = SimulatedGPSDriver(route: reloaded, speedKmh: simSpeedKmh)
+      }
     }
-    simDriver?.scrub(to: fraction)
+    simDriver?.scrub(to: clamped)
     simDriver?.lateralOffsetM = simInjectOffRoute ? 80.0 : 0.0
     simProgress = simDriver?.progressFraction ?? 0
     if let fix = simDriver?.step(dt: 0, timestamp: Date()) {
@@ -573,15 +650,20 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   }
 
   nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-    guard let latest = locations.last else { return }
+    guard let latest = locations.last(where: {
+      $0.horizontalAccuracy >= 0
+        && $0.horizontalAccuracy.isFinite
+        && $0.coordinate.latitude.isFinite
+        && $0.coordinate.longitude.isFinite
+    }) else { return }
     Task { @MainActor [weak self] in
       guard let self else { return }
       self.lastLocation = latest
       guard self.isNavigating && !self.isSimulating else { return }
       self.applyLocationFix(NavigationLocationInput(
         coordinate: latest.coordinate,
-        speedMps: latest.speed >= 0 ? latest.speed : nil,
-        horizontalAccuracyM: latest.horizontalAccuracy >= 0 ? latest.horizontalAccuracy : 999,
+        speedMps: (latest.speed >= 0 && latest.speed.isFinite) ? latest.speed : nil,
+        horizontalAccuracyM: latest.horizontalAccuracy,
         timestamp: latest.timestamp,
         isSimulated: false
       ))
@@ -607,23 +689,33 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   private func fetchRoutes(
     origin: RouteWaypoint,
     destination: RouteWaypoint,
-    reason: String
+    reason: String,
+    optionsOverride: NavigationOptions? = nil,
+    generation: Int? = nil,
+    allowPreempt: Bool = false
   ) async -> [RouteResult]? {
-    guard !isFetchingRoute else { return nil }
+    if isFetchingRoute && !allowPreempt { return nil }
+    let requestGen = generation ?? routeGeneration
     isFetchingRoute = true
-    defer { isFetchingRoute = false }
+    defer {
+      if requestGen == routeGeneration {
+        isFetchingRoute = false
+      }
+    }
     do {
       let routes = try await routesClient.computeRoutes(
         origin: origin,
         destination: destination,
-        options: options
+        options: optionsOverride ?? options
       )
+      guard requestGen == routeGeneration else { return nil }
       routeFetchCount += 1
       lastFetchAt = Date()
       lastFetchReason = reason
       lastError = nil
       return routes
     } catch {
+      guard requestGen == routeGeneration else { return nil }
       lastError = error.localizedDescription
       return nil
     }
@@ -650,6 +742,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     activeRouteSummary = route.summaryLabel
     lastTrafficRefreshAt = Date()
     poiCache.removeAll()
+    activeBrandFilter = nil
     classifiedPOIs = nil
     poiError = nil
     totalSteps = indexed.steps.count
@@ -723,34 +816,42 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     guard forceUI || now.timeIntervalSince(lastUiUpdateAt) >= Self.uiThrottleSec else { return }
     lastUiUpdateAt = now
 
-    snapshot = u.snapshot
-    currentStepIndex = u.currentStepIndex
-    totalSteps = u.totalSteps
-    currentStepInstruction = u.currentStepInstruction
-    nextManeuverLabel = u.nextManeuverLabel
-    etaDate = u.etaDate
-    remainingDurationSec = u.remainingDurationSec
-    remainingDistanceM = u.remainingDistanceM
-    distanceToNextStepM = u.distanceToNextStepM
-    timeToNextStepSec = u.timeToNextStepSec
-    effectiveSpeedKmh = u.effectiveSpeedKmh
-    speedSource = u.speedSource
-    distanceFromRouteM = u.distanceFromRouteM
-    isOffRoute = u.isOffRoute
-    isDeadReckoning = u.isDeadReckoning
-    onFlyover = u.onFlyover
-    upcomingFlyoverM = u.upcomingFlyoverM
-    jamAheadKm = u.jamAheadKm
-    upcomingCurveDeg = u.upcomingCurveDeg
-    progressFraction = u.progressFraction
-    pendingAlternate = engine.pendingAlternate
+    if snapshot != u.snapshot { snapshot = u.snapshot }
+    if currentStepIndex != u.currentStepIndex { currentStepIndex = u.currentStepIndex }
+    if totalSteps != u.totalSteps { totalSteps = u.totalSteps }
+    if currentStepInstruction != u.currentStepInstruction { currentStepInstruction = u.currentStepInstruction }
+    if nextManeuverLabel != u.nextManeuverLabel { nextManeuverLabel = u.nextManeuverLabel }
+    if etaDate != u.etaDate { etaDate = u.etaDate }
+    if remainingDurationSec != u.remainingDurationSec { remainingDurationSec = u.remainingDurationSec }
+    if remainingDistanceM != u.remainingDistanceM { remainingDistanceM = u.remainingDistanceM }
+    if distanceToNextStepM != u.distanceToNextStepM { distanceToNextStepM = u.distanceToNextStepM }
+    if timeToNextStepSec != u.timeToNextStepSec { timeToNextStepSec = u.timeToNextStepSec }
+    if effectiveSpeedKmh != u.effectiveSpeedKmh { effectiveSpeedKmh = u.effectiveSpeedKmh }
+    if speedSource != u.speedSource { speedSource = u.speedSource }
+    if distanceFromRouteM != u.distanceFromRouteM { distanceFromRouteM = u.distanceFromRouteM }
+    if isOffRoute != u.isOffRoute { isOffRoute = u.isOffRoute }
+    if isDeadReckoning != u.isDeadReckoning { isDeadReckoning = u.isDeadReckoning }
+    if onFlyover != u.onFlyover { onFlyover = u.onFlyover }
+    if upcomingFlyoverM != u.upcomingFlyoverM { upcomingFlyoverM = u.upcomingFlyoverM }
+    if jamAheadKm != u.jamAheadKm { jamAheadKm = u.jamAheadKm }
+    if upcomingCurveDeg != u.upcomingCurveDeg { upcomingCurveDeg = u.upcomingCurveDeg }
+    if progressFraction != u.progressFraction { progressFraction = u.progressFraction }
+    if pendingAlternate != engine.pendingAlternate { pendingAlternate = engine.pendingAlternate }
 
     if let cached = poiCache[activePOICategory.id] {
-      classifiedPOIs = RoutePOIClassifier.classify(
-        cached.pois,
-        category: activePOICategory,
-        currentAlongM: engine.currentAlongRouteM
-      )
+      if now.timeIntervalSince(cached.fetchedAt) <= Self.poiCacheTTLSec {
+        let updated = RoutePOIClassifier.classify(
+          cached.pois,
+          category: activePOICategory,
+          currentAlongM: engine.currentAlongRouteM,
+          brandFilter: activeBrandFilter
+        )
+        if classifiedPOIs != updated {
+          classifiedPOIs = updated
+        }
+      } else {
+        poiCache.removeValue(forKey: activePOICategory.id)
+      }
     }
   }
 
@@ -790,15 +891,29 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
   }
 
-  private func emitOrEnqueueCue(_ cue: NavigationCue) {
-    recordCueOnly(cue)
-    guard !options.isMuted || cue.kind == .commandAck else { return }
-    guard let onSpeakCue else { return }
+  private func emitOrEnqueueCue(_ cue: NavigationCue, recordInLog: Bool = true) {
+    guard !options.isMuted || cue.kind == .commandAck else {
+      if recordInLog { recordCueOnly(cue, updateLastSpoken: false) }
+      return
+    }
+    guard let onSpeakCue else {
+      if recordInLog { recordCueOnly(cue, updateLastSpoken: false) }
+      return
+    }
 
     let allowed = isSpeechAllowed?() ?? true
     guard allowed && !isSpeakingCue else {
-      deferredCueSlot.enqueueIfEligible(cue)
+      if !options.isMuted {
+        deferredCueSlot.enqueueIfEligible(cue)
+      }
+      if recordInLog { recordCueOnly(cue, updateLastSpoken: false) }
       return
+    }
+
+    if recordInLog {
+      recordCueOnly(cue, updateLastSpoken: true)
+    } else if cue.kind != .commandAck {
+      lastSpokenCue = cue
     }
 
     let dispatchID = UUID()
@@ -814,8 +929,8 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
   }
 
-  private func recordCueOnly(_ cue: NavigationCue) {
-    if cue.kind != .commandAck {
+  private func recordCueOnly(_ cue: NavigationCue, updateLastSpoken: Bool = true) {
+    if updateLastSpoken && cue.kind != .commandAck {
       lastSpokenCue = cue
     }
     cueLog.insert(cue, at: 0)
@@ -826,16 +941,21 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
 
   private func beginTrackingLoops() {
     watchdogTimer?.invalidate()
-    watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+    let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
       Task { @MainActor [weak self] in
         self?.handleWatchdogTick()
       }
     }
+    RunLoop.main.add(timer, forMode: .common)
+    watchdogTimer = timer
   }
 
   private func handleWatchdogTick() {
     guard isNavigating else { return }
     let now = Date()
+
+    // Prune expired POI cache entries.
+    poiCache = poiCache.filter { now.timeIntervalSince($0.value.fetchedAt) <= Self.poiCacheTTLSec }
 
     engine.clearExpiredAlternate(now: now)
     if pendingAlternate != engine.pendingAlternate {
@@ -848,7 +968,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
        (isSpeechAllowed?() ?? true),
        let queued = deferredCueSlot.dequeueIfValid(now: now)
     {
-      emitOrEnqueueCue(queued)
+      emitOrEnqueueCue(queued, recordInLog: false)
     }
 
     // Dead-reckoning during short real GPS drops.
@@ -867,16 +987,25 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
        let lastRefresh = lastTrafficRefreshAt,
        now.timeIntervalSince(lastRefresh) >= Self.trafficRefreshIntervalSec,
        let destination = currentDestination,
-       let lastLocation
+       let lastLocation,
+       lastLocation.horizontalAccuracy >= 0,
+       abs(lastLocation.timestamp.timeIntervalSinceNow) <= 120
     {
       lastTrafficRefreshAt = now
-      Task { @MainActor [weak self] in
-        guard let self,
-              let routes = await self.fetchRoutes(
+      let gen = routeGeneration
+      trafficRefreshTask?.cancel()
+      trafficRefreshTask = Task { @MainActor [weak self] in
+        guard let self else { return }
+        defer { if self.routeGeneration == gen { self.trafficRefreshTask = nil } }
+        guard let routes = await self.fetchRoutes(
                 origin: .coordinate(lastLocation.coordinate),
                 destination: destination,
-                reason: "traffic_refresh"
+                reason: "traffic_refresh",
+                generation: gen
               ),
+              !Task.isCancelled,
+              self.routeGeneration == gen,
+              self.isNavigating,
               let best = routes.first
         else { return }
         if let action = self.engine.considerAlternateRoute(best) {
@@ -905,5 +1034,10 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     guard modes.contains("location") else { return }
     locationManager.allowsBackgroundLocationUpdates = true
     locationManager.showsBackgroundLocationIndicator = true
+  }
+
+  private func disableBackgroundLocation() {
+    locationManager.allowsBackgroundLocationUpdates = false
+    locationManager.showsBackgroundLocationIndicator = false
   }
 }

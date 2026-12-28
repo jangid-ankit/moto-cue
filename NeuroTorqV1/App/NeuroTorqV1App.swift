@@ -113,7 +113,7 @@ final class AppContainer: ObservableObject {
   }
 
   func downloadAndPrepareAll() async {
-    guard !isPreparingStack && !isAnyLoading else { return }
+    guard !isAnyLoading else { return }
     isPreparingStack = true
     prepareError = nil
     prepareStatus = "Downloading & preparing voice stack…"
@@ -185,11 +185,19 @@ final class AppContainer: ObservableObject {
   }
 
   private func downloadAndLoadLLM(runtimeGpuLayers: Int32) async -> Bool {
+    var effectiveLayers = runtimeGpuLayers
     if llm.selectedBackend.requiresDownload && !llm.downloader.isPresent(llm.selectedBackend) {
       let downloaded = await llm.downloader.downloadAndWait(llm.selectedBackend)
       guard downloaded else { return false }
+      // Re-evaluate lock/background state after download completes so we never
+      // load Metal GPU while the screen locked during the download.
+      effectiveLayers = RideVoicePolicy.effectiveGpuLayers(
+        savedGpuLayers: llm.nGpuLayers,
+        isRideArmed: rideVoice.isRideVoiceArmed,
+        autoSwitchOnBackground: rideVoice.autoSwitchComputeOnBackground,
+        isAppActive: UIApplication.shared.applicationState == .active)
     }
-    await llm.loadSelectedBackend(runtimeGpuLayersOverride: runtimeGpuLayers)
+    await llm.loadSelectedBackend(runtimeGpuLayersOverride: effectiveLayers)
     return llm.isReady
   }
 }

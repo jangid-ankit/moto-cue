@@ -103,9 +103,11 @@ struct IndexedRoute: Sendable {
     if let hintIndex, lastSegment >= 0 {
       let lo = max(0, hintIndex - windowBack)
       let hi = min(lastSegment, hintIndex + windowAhead)
-      let local = projectRange(target, from: lo, to: hi)
-      if local.perpendicularDistanceM <= 60.0 {
-        return local
+      if lo <= hi {
+        let local = projectRange(target, from: lo, to: hi)
+        if local.perpendicularDistanceM <= 60.0 {
+          return local
+        }
       }
     }
     return projectRange(target, from: 0, to: max(0, lastSegment))
@@ -137,7 +139,7 @@ struct IndexedRoute: Sendable {
     let a = coordinates[idx]
     let b = coordinates[idx + 1]
     let lat = a.latitude + (b.latitude - a.latitude) * t
-    let lng = a.longitude + (b.longitude - a.longitude) * t
+    let lng = Self.wrapLongitude(a.longitude + Self.wrapDeltaLongitude(b.longitude - a.longitude) * t)
     let course = Self.bearingDegrees(from: a, to: b)
     return (CLLocationCoordinate2D(latitude: lat, longitude: lng), course, idx)
   }
@@ -232,7 +234,7 @@ struct IndexedRoute: Sendable {
 
   private func projectRange(_ target: RouteLatLng, from lo: Int, to hi: Int) -> RouteProjection {
     guard hi >= lo, coordinates.count >= 2 else {
-      return RouteProjection(matchedIndex: 0, alongRouteM: 0, perpendicularDistanceM: 0, segmentFraction: 0)
+      return RouteProjection(matchedIndex: 0, alongRouteM: 0, perpendicularDistanceM: .infinity, segmentFraction: 0)
     }
 
     var bestDistSq = Double.infinity
@@ -367,13 +369,22 @@ struct IndexedRoute: Sendable {
 
   private static func buildTrafficJamSegments(_ intervals: [SpeedReadingInterval]?, maxIndex: Int) -> [Range<Int>] {
     guard let intervals, maxIndex >= 1 else { return [] }
-    let ranges = intervals.compactMap { interval -> Range<Int>? in
+    let sorted = intervals.compactMap { interval -> Range<Int>? in
       guard interval.speed == .trafficJam else { return nil }
       let lo = max(0, min(maxIndex, interval.startPolylinePointIndex))
       let hi = max(lo + 1, min(maxIndex + 1, max(interval.endPolylinePointIndex, interval.startPolylinePointIndex + 1)))
       return lo..<hi
     }
-    return ranges.sorted { $0.lowerBound < $1.lowerBound }
+    .sorted { $0.lowerBound < $1.lowerBound }
+    var merged: [Range<Int>] = []
+    for seg in sorted {
+      if let last = merged.last, seg.lowerBound <= last.upperBound {
+        merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, seg.upperBound)
+      } else {
+        merged.append(seg)
+      }
+    }
+    return merged
   }
 
   /// Detects curves by measuring signed bearing delta over a chord window (~35 m) so
@@ -401,6 +412,9 @@ struct IndexedRoute: Sendable {
         ahead += 1
       }
       guard back < i, ahead > i else { continue }
+      guard (centerM - cumulativeDistancesM[back]) >= 1.0,
+            (cumulativeDistancesM[ahead] - centerM) >= 1.0
+      else { continue }
       let bIn = bearingDegrees(from: coordinates[back], to: coordinates[i])
       let bOut = bearingDegrees(from: coordinates[i], to: coordinates[ahead])
       let delta = signedAngleDeltaDegrees(from: bIn, to: bOut)
@@ -516,9 +530,9 @@ struct IndexedRoute: Sendable {
     let metersPerDegLng = metersPerDegLat * max(0.01, cos(refLatRad))
 
     let ax = 0.0, ay = 0.0
-    let bx = (b.longitude - a.longitude) * metersPerDegLng
+    let bx = wrapDeltaLongitude(b.longitude - a.longitude) * metersPerDegLng
     let by = (b.latitude - a.latitude) * metersPerDegLat
-    let px = (p.longitude - a.longitude) * metersPerDegLng
+    let px = wrapDeltaLongitude(p.longitude - a.longitude) * metersPerDegLng
     let py = (p.latitude - a.latitude) * metersPerDegLat
 
     let abx = bx - ax
@@ -533,5 +547,19 @@ struct IndexedRoute: Sendable {
     let dx = px - cx
     let dy = py - cy
     return (t, dx * dx + dy * dy)
+  }
+
+  private static func wrapDeltaLongitude(_ delta: Double) -> Double {
+    var d = delta.truncatingRemainder(dividingBy: 360.0)
+    if d > 180.0 { d -= 360.0 }
+    if d <= -180.0 { d += 360.0 }
+    return d
+  }
+
+  private static func wrapLongitude(_ lng: Double) -> Double {
+    var v = lng
+    while v > 180.0 { v -= 360.0 }
+    while v < -180.0 { v += 360.0 }
+    return v
   }
 }

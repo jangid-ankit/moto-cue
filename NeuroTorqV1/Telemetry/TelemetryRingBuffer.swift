@@ -216,9 +216,13 @@ enum BikePromptFormatter {
     if let avgRpm = stats.avgRpm { parts.append("avg \(avgRpm) RPM") }
     if let maxRpm = stats.maxRpm { parts.append("max \(maxRpm) RPM") }
     if let avgSpd = stats.avgSpeedKmh { parts.append(String(format: "avg speed %.1f km/h", avgSpd)) }
+    if let maxSpd = stats.maxSpeedKmh { parts.append("max speed \(maxSpd) km/h") }
+    if let avgMap = stats.avgMapKpa { parts.append(String(format: "avg MAP %.0f kPa", avgMap)) }
     if let avgKmpl = stats.avgKmpl { parts.append(String(format: "avg economy %.1f km/L", avgKmpl)) }
     if let avgFuel = stats.avgFuelLh { parts.append(String(format: "avg fuel rate %.2f L/h", avgFuel)) }
     if let maxOil = stats.maxOilTempC { parts.append(String(format: "max oil %.0f C", maxOil)) }
+    if let latestOil = stats.latestOilTempC { parts.append(String(format: "latest oil %.0f C", latestOil)) }
+    if let latestIat = stats.latestIatC { parts.append(String(format: "latest intake %.0f C", latestIat)) }
     if let avgStft = stats.avgStftPct {
       let sign = avgStft >= 0 ? "+" : ""
       parts.append(String(format: "avg fuel trim %@%.1f%%", sign, avgStft))

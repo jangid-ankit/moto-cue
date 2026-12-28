@@ -201,11 +201,11 @@ private struct ConsoleClusterPalette {
       rpmRedLit: .hex(0xC62828),
       rpmRedUnlit: .hex(0xF2B8B5),
       redlineText: .hex(0xB71C1C),
-      economyGreen: .hex(0x007F45),
+      economyGreen: .hex(0x0B7A43),
       oilHot: .hex(0xC62828),
-      amber: .hex(0xC27803),
-      flyover: .hex(0x7E22CE),
-      bannerBg: .hex(0x007F45),
+      amber: .hex(0x9A4306),
+      flyover: .hex(0x6D28D9),
+      bannerBg: .hex(0x0B7A43),
       bannerText: .hex(0xFFFFFF)
     )
   }
@@ -260,6 +260,8 @@ struct LiveConsoleView: View {
                 RoundedRectangle(cornerRadius: 10)
                   .stroke(palette.buttonBorder, lineWidth: 1)
               )
+              .frame(minWidth: 44, minHeight: 44)
+              .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .accessibilityLabel("Close live console")
@@ -275,6 +277,9 @@ struct LiveConsoleView: View {
 
           ConsoleTopControlsView(telemetry: telemetry, palette: palette)
         }
+
+        // 5s unlock Metal switch prompt (sits in layout flow so top controls stay tappable)
+        MetalSwitchPromptBanner(rideVoice: rideVoice, compactLandscape: true)
 
         // 10s Alternate-Route ENT Banner (zero height when inactive)
         ConsoleAltRouteBannerView(navigation: navigation, palette: palette)
@@ -324,11 +329,6 @@ struct LiveConsoleView: View {
         ConsoleVoiceCaptionView(llm: llm, tts: tts, palette: palette)
           .padding(.bottom, 52)
           .padding(.horizontal, 28)
-      }
-      .overlay(alignment: .top) {
-        MetalSwitchPromptBanner(rideVoice: rideVoice, compactLandscape: true)
-          .padding(.top, 6)
-          .padding(.horizontal, 16)
       }
     }
     .statusBarHidden(true)
@@ -473,7 +473,8 @@ private struct ConsoleVoiceChip: View {
       )
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("Voice and Honda status, tap to ask, mute, or cancel")
+    .accessibilityLabel(showHondaDot ? "\(hondaLabel), \(voiceLabel)" : voiceLabel)
+    .accessibilityHint("Tap to ask, mute, or cancel voice assistant")
   }
 }
 
@@ -482,6 +483,7 @@ private struct ConsoleVoiceChip: View {
 private struct ConsoleTopControlsView: View {
   @ObservedObject var telemetry: TelemetryStore
   let palette: ConsoleClusterPalette
+  @Environment(\.colorScheme) private var colorScheme
 
   private var linkLabel: String {
     if telemetry.connectedDeviceId != nil {
@@ -544,6 +546,8 @@ private struct ConsoleTopControlsView: View {
       }
       .buttonStyle(.plain)
 
+      let theme = AppTheme.make(for: colorScheme)
+      let logDisabled = (!connected || isMock) && !isRecording
       Button {
         if isRecording {
           telemetry.stopRideRecording()
@@ -553,17 +557,20 @@ private struct ConsoleTopControlsView: View {
       } label: {
         Text(isRecording ? "Stop log" : "Start log")
           .font(.system(size: 12, weight: .bold))
-          .foregroundStyle(isRecording ? palette.recordingText : palette.primaryText)
+          .foregroundStyle(logDisabled ? theme.disabledForeground : (isRecording ? palette.recordingText : palette.primaryText))
           .padding(.horizontal, 14)
           .frame(height: 36)
           .background(
-            isRecording ? palette.recordingBg : palette.primaryBg,
+            logDisabled ? theme.disabledBackground : (isRecording ? palette.recordingBg : palette.primaryBg),
             in: RoundedRectangle(cornerRadius: 10)
           )
-          .opacity((!connected || isMock) && !isRecording ? 0.38 : 1.0)
+          .overlay(
+            RoundedRectangle(cornerRadius: 10)
+              .stroke(logDisabled ? theme.disabledBorder : Color.clear, lineWidth: logDisabled ? 1 : 0)
+          )
       }
       .buttonStyle(.plain)
-      .disabled((!connected || isMock) && !isRecording)
+      .disabled(logDisabled)
     }
   }
 }
@@ -634,10 +641,12 @@ private struct ConsoleRPMBarView: View {
       }
 
       HStack(alignment: .bottom, spacing: 4) {
+        let redZoneStart = Int((ConsoleClusterMath.rpmRedline / ConsoleClusterMath.rpmMax * Double(ConsoleClusterMath.rpmBarCount)).rounded()) - 2
+        let amberZoneStart = max(0, redZoneStart - 4)
         ForEach(0..<ConsoleClusterMath.rpmBarCount, id: \.self) { index in
           let isLit = index < litBars
-          let isRedZone = index >= 20
-          let isAmberZone = index >= 16 && index < 20
+          let isRedZone = index >= redZoneStart
+          let isAmberZone = index >= amberZoneStart && index < redZoneStart
           let barHeight = 10.0 + (Double(index) / Double(ConsoleClusterMath.rpmBarCount - 1)) * 26.0
           let color: Color = isRedZone
             ? (isLit ? palette.rpmRedLit : palette.rpmRedUnlit)
@@ -937,11 +946,13 @@ private struct ConsoleNavStripView: View {
             Image(systemName: navigation.options.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
               .font(.system(size: 12, weight: .bold))
               .foregroundStyle(navigation.options.isMuted ? palette.amber : palette.rpmBlueLit)
-              .frame(width: 28, height: 26)
+              .frame(width: 30, height: 28)
               .background(
                 (navigation.options.isMuted ? palette.amber : palette.rpmBlueLit).opacity(0.16),
                 in: RoundedRectangle(cornerRadius: 7)
               )
+              .frame(minWidth: 44, minHeight: 40)
+              .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .accessibilityLabel(navigation.options.isMuted ? "Unmute navigation audio" : "Mute navigation audio")
@@ -1035,7 +1046,13 @@ private struct ConsoleVoiceCaptionView: View {
       hideTask?.cancel()
     }
     .onChange(of: llm.pipelineTurns.last?.id) { _, newId in
-      guard let newId, newId != baselineTurnId, let turn = llm.pipelineTurns.last else { return }
+      guard let newId else {
+        hideTask?.cancel()
+        baselineTurnId = nil
+        displayedText = nil
+        return
+      }
+      guard newId != baselineTurnId, let turn = llm.pipelineTurns.last else { return }
       baselineTurnId = newId
       displayedText = turn.responseText
       scheduleAutoHide()
@@ -1116,6 +1133,8 @@ private struct ConsoleTripBarView: View {
               RoundedRectangle(cornerRadius: 10)
                 .stroke(palette.buttonBorder, lineWidth: 1)
             )
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Reset trip counters")

@@ -11,6 +11,7 @@ struct BluetoothTelemetryView: View {
   private var theme: AppTheme { AppTheme.make(for: colorScheme) }
 
   var body: some View {
+    let _ = telemetry.uiTick
     NavigationStack {
       List {
         bikeConnectionsSection
@@ -22,9 +23,11 @@ struct BluetoothTelemetryView: View {
       .navigationBarTitleDisplayMode(.inline)
       .sheet(isPresented: $showScanSheet) {
         OBD2ScanSheet(telemetry: telemetry)
+          .applyAppAppearance()
       }
       .sheet(isPresented: $showDiagnosticsSheet) {
         BikeDiagnosticsSheet(honda: honda, telemetry: telemetry)
+          .applyAppAppearance()
       }
       .onAppear { telemetry.beginTelemetryDisplay() }
       .onDisappear { telemetry.endTelemetryDisplay() }
@@ -82,7 +85,7 @@ struct BluetoothTelemetryView: View {
         if let err = telemetry.errorMessage {
           Text(err)
             .font(.caption)
-            .foregroundStyle(.red)
+            .foregroundStyle(theme.danger)
         }
       }
 
@@ -92,8 +95,8 @@ struct BluetoothTelemetryView: View {
             telemetry.startScan()
             showScanSheet = true
           }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.small)
+          .font(.caption.weight(.semibold))
+          .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
 
           if telemetry.lastAdapter != nil {
             Button(telemetry.connectingDeviceId != nil ? "Cancel" : "Reconnect") {
@@ -103,15 +106,15 @@ struct BluetoothTelemetryView: View {
                 telemetry.reconnectLastAdapter()
               }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .font(.caption.weight(.semibold))
+            .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
           }
         } else {
           Button("Disconnect", role: .destructive) {
             telemetry.disconnect()
           }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
+          .font(.caption.weight(.semibold))
+          .buttonStyle(CrispBorderedButtonStyle(tint: theme.danger, compact: true, cornerRadius: 8))
         }
 
         Button(telemetry.isMockMode ? "Stop Mock" : "Mock Ride") {
@@ -121,8 +124,8 @@ struct BluetoothTelemetryView: View {
             telemetry.startMockSession()
           }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
       }
     }
   }
@@ -167,8 +170,8 @@ struct BluetoothTelemetryView: View {
           Button("Refill") {
             telemetry.refillTank()
           }
-          .buttonStyle(.bordered)
-          .controlSize(.mini)
+          .font(.caption2.weight(.semibold))
+          .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
         }
         ProgressView(value: fraction)
           .tint(telemetry.fuelTank.remainingL <= telemetry.fuelTank.reserveL ? theme.warning : theme.success)
@@ -190,7 +193,7 @@ struct BluetoothTelemetryView: View {
           compact: true,
           cornerRadius: 8
         ))
-        .disabled(telemetry.connectedDeviceId == nil || telemetry.isMockMode)
+        .disabled((telemetry.connectedDeviceId == nil || telemetry.isMockMode) && !telemetry.isRecording)
 
         if let hc = telemetry.healthCheck {
           Text("MIL: \(hc.milOn == true ? "ON" : "OFF") (\(hc.dtcCount ?? 0) DTC)")
@@ -224,6 +227,7 @@ struct BluetoothTelemetryView: View {
               Image(systemName: "square.and.arrow.up")
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Share \(ride.fileName)")
           }
           .swipeActions {
             Button(role: .destructive) {
@@ -271,6 +275,7 @@ private struct OBD2ScanSheet: View {
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
+    let _ = telemetry.uiTick
     NavigationStack {
       List {
         Section {
@@ -291,7 +296,8 @@ private struct OBD2ScanSheet: View {
               telemetry.startScan()
             }
           }
-          .controlSize(.small)
+          .font(.caption.weight(.semibold))
+          .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
         }
 
         Section("Nearby Devices (\(telemetry.devices.count))") {
@@ -331,6 +337,7 @@ private struct OBD2ScanSheet: View {
             telemetry.stopScan()
             dismiss()
           }
+          .bold()
         }
       }
     }
