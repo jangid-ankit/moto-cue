@@ -12,12 +12,15 @@ struct LeanRideView: View {
   let honda: HondaBTUStore
   let telemetry: TelemetryStore
   let rideVoice: RideVoiceCoordinator
+  let onOpenLiveConsole: () -> Void
   let onOpenDeveloperLab: () -> Void
 
+  @Environment(\.colorScheme) private var colorScheme
   @State private var showSettingsSheet = false
   @State private var showSystemPromptSheet = false
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     NavigationStack {
       VStack(spacing: 10) {
         CompactBikeHeaderView(
@@ -26,7 +29,7 @@ struct LeanRideView: View {
           rideVoice: rideVoice
         )
 
-        GlanceTelemetryStrip(telemetry: telemetry)
+        GlanceTelemetryStrip(telemetry: telemetry, displayClock: telemetry.displayClock)
 
         FirstRunDownloadBanner(
           app: app,
@@ -55,10 +58,18 @@ struct LeanRideView: View {
       }
       .padding(.horizontal)
       .padding(.bottom, 8)
+      .background(theme.canvasBackground.ignoresSafeArea())
       .navigationTitle("Ride")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItemGroup(placement: .topBarTrailing) {
+          Button {
+            onOpenLiveConsole()
+          } label: {
+            Image(systemName: "speedometer")
+          }
+          .accessibilityLabel("Open landscape live console")
+
           Button {
             showSettingsSheet = true
           } label: {
@@ -154,28 +165,32 @@ private struct CompactBikeHeaderView: View {
   let honda: HondaBTUStore
   let telemetry: TelemetryStore
   let rideVoice: RideVoiceCoordinator
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     HStack(spacing: 6) {
       CompactHondaPill(honda: honda)
-      CompactOBD2Pill(telemetry: telemetry)
+      CompactOBD2Pill(telemetry: telemetry, displayClock: telemetry.displayClock)
       Spacer(minLength: 4)
       CompactVoicePhasePill(rideVoice: rideVoice)
     }
     .padding(.horizontal, 8)
     .padding(.vertical, 6)
-    .background(.quaternary.opacity(0.35), in: Capsule())
+    .background(theme.surfaceSubtle, in: Capsule())
+    .overlay(Capsule().stroke(theme.border, lineWidth: 0.75))
   }
 }
 
 private struct CompactHondaPill: View {
   @ObservedObject var honda: HondaBTUStore
+  @Environment(\.colorScheme) private var colorScheme
 
-  private var dotColor: Color {
-    if honda.snapshot.isReady { return .green }
-    if honda.snapshot.isConnected { return .blue }
-    if honda.snapshot.enabled { return .orange }
-    return .secondary
+  private func dotColor(theme: AppTheme) -> Color {
+    if honda.snapshot.isReady { return theme.success }
+    if honda.snapshot.isConnected { return theme.accentBlue }
+    if honda.snapshot.enabled { return theme.warning }
+    return theme.textTertiary
   }
 
   private var shortStatus: String {
@@ -187,6 +202,7 @@ private struct CompactHondaPill: View {
   }
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     Button {
       if honda.snapshot.canRequestMode && !honda.snapshot.isReady {
         honda.requestPhoneMode()
@@ -196,30 +212,37 @@ private struct CompactHondaPill: View {
     } label: {
       HStack(spacing: 5) {
         Circle()
-          .fill(dotColor)
+          .fill(dotColor(theme: theme))
           .frame(width: 8, height: 8)
         Text("CB350RS")
           .font(.caption2.bold())
+          .foregroundStyle(theme.textPrimary)
+          .lineLimit(1)
+          .minimumScaleFactor(0.8)
         Text(shortStatus)
           .font(.caption2)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(theme.textSecondary)
           .lineLimit(1)
       }
       .padding(.horizontal, 8)
       .padding(.vertical, 5)
-      .background(.background.opacity(0.55), in: Capsule())
+      .background(theme.surface, in: Capsule())
+      .overlay(Capsule().stroke(theme.border.opacity(0.8), lineWidth: 0.5))
     }
     .buttonStyle(.plain)
+    .accessibilityHint(honda.snapshot.canRequestMode && !honda.snapshot.isReady ? "Requests phone mode on the bike" : "Toggles Honda handlebar switch connection")
   }
 }
 
 private struct CompactOBD2Pill: View {
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
+  @Environment(\.colorScheme) private var colorScheme
 
-  private var dotColor: Color {
-    if telemetry.connectedDeviceId != nil { return .green }
-    if telemetry.connectingDeviceId != nil || telemetry.reconnecting { return .orange }
-    return .secondary
+  private func dotColor(theme: AppTheme) -> Color {
+    if telemetry.connectedDeviceId != nil { return theme.success }
+    if telemetry.connectingDeviceId != nil || telemetry.reconnecting { return theme.warning }
+    return theme.textTertiary
   }
 
   private var shortStatus: String {
@@ -233,11 +256,15 @@ private struct CompactOBD2Pill: View {
   }
 
   var body: some View {
+    let _ = displayClock.tick
+    let theme = AppTheme.make(for: colorScheme)
     Button {
       if telemetry.connectingDeviceId != nil {
         telemetry.cancelConnect()
       } else if telemetry.connectedDeviceId != nil {
         telemetry.disconnect()
+      } else if telemetry.isScanning {
+        telemetry.stopScan()
       } else if telemetry.lastAdapter != nil {
         telemetry.reconnectLastAdapter()
       } else {
@@ -246,38 +273,42 @@ private struct CompactOBD2Pill: View {
     } label: {
       HStack(spacing: 5) {
         Circle()
-          .fill(dotColor)
+          .fill(dotColor(theme: theme))
           .frame(width: 8, height: 8)
         Text("OBD2")
           .font(.caption2.bold())
+          .foregroundStyle(theme.textPrimary)
+          .lineLimit(1)
+          .minimumScaleFactor(0.8)
         Text(shortStatus)
           .font(.caption2)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(theme.textSecondary)
           .lineLimit(1)
       }
       .padding(.horizontal, 8)
       .padding(.vertical, 5)
-      .background(.background.opacity(0.55), in: Capsule())
+      .background(theme.surface, in: Capsule())
+      .overlay(Capsule().stroke(theme.border.opacity(0.8), lineWidth: 0.5))
     }
     .buttonStyle(.plain)
+    .accessibilityHint("Connects, disconnects, or stops scanning for the OBD2 adapter")
   }
 }
 
 private struct CompactVoicePhasePill: View {
   @ObservedObject var rideVoice: RideVoiceCoordinator
+  @Environment(\.colorScheme) private var colorScheme
 
-  private var tintColor: Color {
+  private func tintColor(theme: AppTheme) -> Color {
     switch rideVoice.ridePhase {
     case .listeningGated, .listeningTurn, .listeningFollowUp:
-      return .blue
+      return theme.accentBlue
     case .entReady:
-      return .green
-    case .speaking, .thinking, .activatingAudio, .arming:
-      return .orange
-    case .waitingBikeReconnect:
-      return .yellow
+      return theme.success
+    case .speaking, .thinking, .activatingAudio, .arming, .waitingBikeReconnect:
+      return theme.warning
     case .off:
-      return .secondary
+      return theme.textSecondary
     }
   }
 
@@ -297,18 +328,20 @@ private struct CompactVoicePhasePill: View {
   }
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
+    let tint = tintColor(theme: theme)
     HStack(spacing: 4) {
       Image(systemName: rideVoice.isRideVoiceArmed ? "waveform.circle.fill" : "waveform.circle")
-        .foregroundStyle(tintColor)
+        .foregroundStyle(tint)
         .font(.caption)
       Text(shortLabel)
         .font(.caption2.bold())
-        .foregroundStyle(rideVoice.isRideVoiceArmed ? .primary : .secondary)
+        .foregroundStyle(rideVoice.isRideVoiceArmed ? theme.textPrimary : theme.textSecondary)
         .lineLimit(1)
     }
     .padding(.horizontal, 8)
     .padding(.vertical, 5)
-    .background(tintColor.opacity(rideVoice.isRideVoiceArmed ? 0.16 : 0.12), in: Capsule())
+    .background(tint.opacity(rideVoice.isRideVoiceArmed ? 0.16 : 0.10), in: Capsule())
   }
 }
 
@@ -316,9 +349,12 @@ private struct CompactVoicePhasePill: View {
 
 private struct GlanceTelemetryStrip: View {
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
+    let theme = AppTheme.make(for: colorScheme)
     if telemetry.connectedDeviceId != nil {
       let rpmText = telemetry.metrics[0x0C]?.numericValue.map { "\(Int($0.rounded()))" } ?? "—"
       let speedText = telemetry.metrics[0x0D]?.numericValue.map { "\(Int($0.rounded()))" } ?? "—"
@@ -348,13 +384,14 @@ private struct GlanceTelemetryStrip: View {
             Spacer()
             Label("REC", systemImage: "record.circle.fill")
               .font(.caption2.bold())
-              .foregroundStyle(.red)
+              .foregroundStyle(theme.danger)
           }
         }
       }
       .padding(.horizontal, 12)
       .padding(.vertical, 10)
-      .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 14))
+      .background(theme.surface, in: RoundedRectangle(cornerRadius: 14))
+      .overlay(RoundedRectangle(cornerRadius: 14).stroke(theme.border, lineWidth: 0.75))
       .onAppear { telemetry.beginTelemetryDisplay() }
       .onDisappear { telemetry.endTelemetryDisplay() }
     }
@@ -364,16 +401,19 @@ private struct GlanceTelemetryStrip: View {
 private struct GlanceCell: View {
   let label: String
   let value: String
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     VStack(spacing: 2) {
       Text(value)
         .font(.title3.weight(.bold).monospacedDigit())
+        .foregroundStyle(theme.textPrimary)
         .lineLimit(1)
         .minimumScaleFactor(0.75)
       Text(label)
         .font(.caption2)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(theme.textSecondary)
         .lineLimit(1)
     }
     .frame(maxWidth: .infinity)
@@ -388,6 +428,7 @@ private struct FirstRunDownloadBanner: View {
   @ObservedObject var llm: LLMSession
   @ObservedObject var tts: TTSSession
   @ObservedObject var downloader: GGUFDownloader
+  @Environment(\.colorScheme) private var colorScheme
 
   private var shouldShow: Bool {
     guard !app.isStackReady else { return false }
@@ -419,23 +460,30 @@ private struct FirstRunDownloadBanner: View {
 
   var body: some View {
     if shouldShow {
+      let theme = AppTheme.make(for: colorScheme)
+      let iconName: String = app.prepareError != nil
+        ? "exclamationmark.triangle.fill"
+        : (app.isPreparingStack ? "arrow.down.circle.fill" : "square.and.arrow.down")
+
       VStack(alignment: .leading, spacing: 8) {
         HStack {
-          Image(systemName: app.isPreparingStack ? "arrow.down.circle.fill" : "square.and.arrow.down")
-            .foregroundStyle(app.prepareError != nil ? .red : .accentColor)
+          Image(systemName: iconName)
+            .foregroundStyle(app.prepareError != nil ? theme.danger : theme.accentBlue)
           Text(app.isPreparingStack ? "Preparing Voice Stack…" : "Download Voice Stack (~1.2 GB)")
             .font(.subheadline.bold())
+            .foregroundStyle(theme.textPrimary)
           Spacer()
         }
 
         Text(activeDetail)
           .font(.caption)
-          .foregroundStyle(app.prepareError != nil ? .red : .secondary)
+          .foregroundStyle(app.prepareError != nil ? theme.danger : theme.textSecondary)
           .lineLimit(2)
 
         if app.isPreparingStack || downloader.isDownloading || stt.downloadProgress != nil || tts.downloadProgress != nil {
           if let progress = activeProgress, progress > 0 {
             ProgressView(value: min(1, max(0, progress)))
+              .tint(theme.accentBlue)
           } else {
             ProgressView()
               .frame(maxWidth: .infinity, alignment: .leading)
@@ -448,20 +496,21 @@ private struct FirstRunDownloadBanner: View {
             Button("Cancel", role: .cancel) {
               downloader.cancel()
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .font(.caption.weight(.semibold))
+            .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
           } else {
             Button(app.prepareError != nil ? "Retry Download" : "Download & Prepare") {
               Task { await app.downloadAndPrepareAll() }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(app.isPreparingStack)
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
+            .disabled(app.isAnyLoading)
           }
         }
       }
       .padding(12)
-      .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+      .background(theme.surface, in: RoundedRectangle(cornerRadius: 14))
+      .overlay(RoundedRectangle(cornerRadius: 14).stroke(theme.border, lineWidth: 0.75))
     }
   }
 }
@@ -489,23 +538,25 @@ private struct LeanTurnListView: View {
   @ObservedObject var stt: STTSession
   @ObservedObject var llm: LLMSession
   @ObservedObject var tts: TTSSession
+  @Environment(\.colorScheme) private var colorScheme
 
   @AppStorage("ui.showTimingDetails") private var showTimingDetails: Bool = false
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 10) {
         if llm.pipelineTurns.isEmpty && !llm.isGenerating && !(stt.isRecording && !stt.liveText.isEmpty) {
           VStack(spacing: 6) {
             Image(systemName: "waveform")
               .font(.title2)
-              .foregroundStyle(.secondary.opacity(0.6))
+              .foregroundStyle(theme.textSecondary.opacity(0.75))
             Text("Ready to ride")
               .font(.headline)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(theme.textSecondary)
             Text("Tap Start Ride Voice below, then ask about RPM, speed, oil temp, fuel range, or your last ride.")
               .font(.callout)
-              .foregroundStyle(.tertiary)
+              .foregroundStyle(theme.textTertiary)
               .multilineTextAlignment(.center)
           }
           .frame(maxWidth: .infinity)
@@ -516,41 +567,49 @@ private struct LeanTurnListView: View {
         if stt.isRecording && !stt.liveText.isEmpty {
           Text(stt.liveText)
             .font(.callout.italic())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(theme.textPrimary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
-            .background(.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+            .background(theme.liveDraftBg, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(theme.accentBlue.opacity(0.35), lineWidth: 0.75))
         }
 
         if llm.isGenerating {
           VStack(alignment: .leading, spacing: 4) {
             Text(tts.isReady ? "Speaking…" : "Answering…")
-              .font(.caption2)
-              .foregroundStyle(.secondary)
+              .font(.caption2.bold())
+              .foregroundStyle(theme.success)
             Text(llm.streamingText.isEmpty ? "…" : llm.streamingText)
               .font(.body)
+              .foregroundStyle(theme.textPrimary)
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(12)
-          .background(.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+          .background(theme.assistantTurnBg, in: RoundedRectangle(cornerRadius: 12))
+          .overlay(RoundedRectangle(cornerRadius: 12).stroke(theme.success.opacity(0.35), lineWidth: 0.75))
         }
 
         ForEach(llm.pipelineTurns.reversed()) { turn in
           VStack(alignment: .leading, spacing: 6) {
             Text(turn.query)
               .font(.subheadline.weight(.semibold))
-              .foregroundStyle(.secondary)
+              .foregroundStyle(theme.textSecondary)
             Text(turn.responseText)
               .font(.body)
+              .foregroundStyle(theme.textPrimary)
             HStack(spacing: 8) {
               if let ttfa = turn.totalToFirstAudioMs {
                 Text(String(format: "TTFA %.0f ms", ttfa))
                   .bold()
-                  .foregroundStyle(ttfa <= 600 ? .green : (ttfa <= 1000 ? .orange : .red))
+                  .foregroundStyle(ttfa <= 600 ? theme.success : (ttfa <= 1000 ? theme.warning : theme.danger))
               } else {
                 Text(String(format: "E2E %.0f ms", turn.totalToFirstSentenceMs))
                   .bold()
-                  .foregroundStyle(turn.totalToFirstSentenceMs <= 600 ? .green : .orange)
+                  .foregroundStyle(
+                    turn.totalToFirstSentenceMs <= 600
+                      ? theme.success
+                      : (turn.totalToFirstSentenceMs <= 1000 ? theme.warning : theme.danger)
+                  )
               }
               if turn.usedFastPath {
                 Text("Fast-Path")
@@ -564,11 +623,12 @@ private struct LeanTurnListView: View {
               }
             }
             .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(theme.textSecondary)
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(12)
-          .background(.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
+          .background(theme.userTurnBg, in: RoundedRectangle(cornerRadius: 14))
+          .overlay(RoundedRectangle(cornerRadius: 14).stroke(theme.border, lineWidth: 0.75))
         }
       }
       .padding(.vertical, 4)
@@ -585,6 +645,7 @@ private struct RideActionDock: View {
   @ObservedObject var tts: TTSSession
   @ObservedObject var downloader: GGUFDownloader
   @ObservedObject var rideVoice: RideVoiceCoordinator
+  @Environment(\.colorScheme) private var colorScheme
 
   private var isListeningActive: Bool {
     switch rideVoice.ridePhase {
@@ -595,15 +656,21 @@ private struct RideActionDock: View {
     }
   }
 
-  private var primaryTint: Color {
-    if !rideVoice.isRideVoiceArmed { return .green }
-    return isListeningActive ? .blue : .red
+  private func primaryTint(theme: AppTheme) -> Color {
+    if !rideVoice.isRideVoiceArmed { return theme.success }
+    return isListeningActive ? theme.accentBlue : theme.danger
+  }
+
+  private var hasStopSpeakingButton: Bool {
+    llm.isGenerating || tts.isSpeaking
   }
 
   private var primaryLabel: String {
     if !rideVoice.isRideVoiceArmed { return "Start Ride Voice" }
-    if rideVoice.ridePhase == .listeningFollowUp { return "Follow-Up · Stop" }
-    return "Stop Ride Voice"
+    if rideVoice.ridePhase == .listeningFollowUp {
+      return hasStopSpeakingButton ? "End · 8s" : "Follow-Up · Stop"
+    }
+    return hasStopSpeakingButton ? "Stop" : "Stop Ride Voice"
   }
 
   private var isPrimaryDisabled: Bool {
@@ -613,14 +680,15 @@ private struct RideActionDock: View {
   }
 
   var body: some View {
-    HStack(spacing: 10) {
+    let theme = AppTheme.make(for: colorScheme)
+    HStack(spacing: 8) {
       Button {
         rideVoice.toggleRideVoice()
       } label: {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
           if app.isAnyLoading {
             ProgressView()
-              .tint(.white)
+              .tint(isPrimaryDisabled ? theme.disabledForeground : theme.filledActionForeground)
           } else {
             Image(systemName: rideVoice.isRideVoiceArmed ? "stop.circle.fill" : "figure.motorcycling")
               .font(.title3)
@@ -628,17 +696,16 @@ private struct RideActionDock: View {
           Text(app.isAnyLoading ? "Preparing…" : primaryLabel)
             .font(.headline)
             .lineLimit(1)
-            .minimumScaleFactor(0.85)
+            .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, minHeight: 56)
       }
-      .buttonStyle(.borderedProminent)
-      .tint(primaryTint)
+      .buttonStyle(CrispProminentButtonStyle(tint: primaryTint(theme: theme), compact: true, cornerRadius: 12))
       .disabled(isPrimaryDisabled)
 
-      secondaryActionButton
+      secondaryActionButton(theme: theme)
 
-      if llm.isGenerating || tts.isSpeaking {
+      if hasStopSpeakingButton {
         Button(role: .destructive) {
           llm.cancelGeneration()
           Task { await tts.stopSpeaking() }
@@ -646,16 +713,16 @@ private struct RideActionDock: View {
         } label: {
           Image(systemName: "speaker.slash.fill")
             .font(.title3)
-            .frame(minWidth: 52, minHeight: 56)
+            .frame(minWidth: 48, minHeight: 56)
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(CrispProminentButtonStyle(tint: theme.danger, compact: true, cornerRadius: 12))
         .accessibilityLabel("Stop speaking")
       }
     }
   }
 
   @ViewBuilder
-  private var secondaryActionButton: some View {
+  private func secondaryActionButton(theme: AppTheme) -> some View {
     if rideVoice.audioEngineMode == .entOnDemand && rideVoice.isRideVoiceArmed {
       Button {
         rideVoice.triggerEntTap()
@@ -665,11 +732,16 @@ private struct RideActionDock: View {
           systemImage: rideVoice.ridePhase == .entReady ? "mic.badge.plus" : "xmark.circle.fill"
         )
         .font(.subheadline.bold())
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
         .frame(minHeight: 56)
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 4)
       }
-      .buttonStyle(.borderedProminent)
-      .tint(rideVoice.ridePhase == .entReady ? .blue : .orange)
+      .buttonStyle(CrispProminentButtonStyle(
+        tint: rideVoice.ridePhase == .entReady ? theme.accentBlue : theme.warning,
+        compact: true,
+        cornerRadius: 12
+      ))
     } else if rideVoice.audioEngineMode == .alwaysOnGated && rideVoice.isRideVoiceArmed {
       Button {
         stt.setMuted(!stt.isMicMuted)
@@ -679,11 +751,18 @@ private struct RideActionDock: View {
           systemImage: stt.isMicMuted ? "mic.slash.fill" : "mic.fill"
         )
         .font(.subheadline.bold())
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
         .frame(minHeight: 56)
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 4)
       }
-      .buttonStyle(.borderedProminent)
-      .tint(stt.isMicMuted ? .orange : .secondary)
+      .buttonStyle(CrispProminentButtonStyle(
+        tint: stt.isMicMuted ? theme.warning : theme.surfaceSubtle,
+        foreground: stt.isMicMuted ? theme.filledActionForeground : theme.textPrimary,
+        borderColor: stt.isMicMuted ? nil : theme.border,
+        compact: true,
+        cornerRadius: 12
+      ))
     } else if !rideVoice.isRideVoiceArmed && rideVoice.audioEngineMode == .alwaysOnGated {
       Button {
         Task { await rideVoice.toggleForegroundVoiceAgent() }
@@ -693,12 +772,17 @@ private struct RideActionDock: View {
           systemImage: stt.isRecording ? "pause.circle.fill" : "mic.circle.fill"
         )
         .font(.subheadline.bold())
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
         .frame(minHeight: 56)
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 4)
       }
-      .buttonStyle(.borderedProminent)
-      .tint(stt.isRecording ? .orange : .accentColor)
-      .disabled(!stt.isReadyForMic || !llm.isReady || app.isAnyLoading)
+      .buttonStyle(CrispProminentButtonStyle(
+        tint: stt.isRecording ? theme.warning : theme.accentBlue,
+        compact: true,
+        cornerRadius: 12
+      ))
+      .disabled(app.isAnyLoading)
     }
   }
 }

@@ -8,16 +8,32 @@ struct VoiceAndComputeSettingsSheet: View {
   @ObservedObject var rideVoice: RideVoiceCoordinator
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var colorScheme
+  @State private var pendingSwitchToMetal = false
   @AppStorage("lab.pipeline.autoLoadOnLaunch") private var autoLoadOnLaunch: Bool = false
   @AppStorage("ui.showTimingDetails") private var showTimingDetails: Bool = false
   @AppStorage("ui.developerLabEnabled") private var developerLabEnabled: Bool = false
+  @AppStorage(AppAppearance.storageKey) private var appearanceRaw: String = AppAppearance.system.rawValue
+  @AppStorage(AppAppearance.consoleAlwaysDarkKey) private var consoleAlwaysDark: Bool = false
+
+  private var theme: AppTheme { AppTheme.make(for: colorScheme) }
+  private var selectedAppearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .system }
 
   private var isAnyLoading: Bool {
     app.isAnyLoading
   }
 
-  private var isStackReady: Bool {
-    stt.isReadyForMic && llm.isReady && tts.isReady
+  private var needsLoadOrSync: Bool {
+    app.stackLoadPlan(forceReload: false).needsAnyAction
+  }
+
+  private var isLLMActuallyOnCPUWhilePreferringMetal: Bool {
+    !isAnyLoading
+      && !pendingSwitchToMetal
+      && llm.selectedBackend == .llamaLFM3Q4_0
+      && llm.nGpuLayers > 0
+      && llm.loadedBackend != nil
+      && llm.activeRuntimeGpuLayers == 0
   }
 
   private var isZeroGPUPresetActive: Bool {
@@ -32,6 +48,7 @@ struct VoiceAndComputeSettingsSheet: View {
       && llm.nGpuLayers > 0
       && tts.selectedBackend == .phonon31mANE
       && tts.phononMimiMode == .fp16Fused
+      && !isLLMActuallyOnCPUWhilePreferringMetal
   }
 
   var body: some View {
@@ -50,6 +67,7 @@ struct VoiceAndComputeSettingsSheet: View {
             .bold()
         }
       }
+      .preferredColorScheme(selectedAppearance.colorScheme)
     }
   }
 
@@ -68,72 +86,66 @@ struct VoiceAndComputeSettingsSheet: View {
           value: llm.loadedBackend?.shortName ?? "—",
           subtitle: llm.isLoading || llm.isSwitchingCompute
             ? "loading…"
-            : (llm.loadedBackend != nil ? llm.activeComputeTag : (llm.nGpuLayers == 0 ? "CPU" : "Metal"))
+            : (isLLMActuallyOnCPUWhilePreferringMetal
+              ? "CPU (pref: M)"
+              : (llm.loadedBackend != nil ? llm.activeComputeTag : (llm.nGpuLayers == 0 ? "CPU" : "Metal")))
         )
         MetricTile(
           title: "TTS",
           value: tts.loadedBackend?.shortName ?? "Off",
           subtitle: tts.isLoading ? "loading…" : tts.activeComputeTag
         )
-        MetricTile(
-          title: "RAM",
-          value: String(format: "%.0f MB", MemorySampler.currentFootprintMB()),
-          subtitle: ThermalHelper.label()
-        )
+        SystemResourceTile()
       }
       .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
 
       HStack(spacing: 8) {
-        Button {
+        BalancedActionButton(
+          title: "Zero-GPU",
+          systemImage: "lock.shield",
+          isPrimary: isZeroGPUPresetActive,
+          tint: isZeroGPUPresetActive ? theme.success : theme.textPrimary
+        ) {
           applyPreset(zeroGPU: true)
-        } label: {
-          Label("Zero-GPU", systemImage: "lock.shield")
-            .font(.caption.bold())
-            .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(isZeroGPUPresetActive ? .green : .secondary.opacity(0.35))
-        .foregroundStyle(isZeroGPUPresetActive ? Color.white : Color.primary)
-        .controlSize(.small)
-        .disabled(isAnyLoading || stt.isRecording || llm.isGenerating || rideVoice.isRideVoiceArmed)
+        .disabled(isAnyLoading || llm.isGenerating)
 
-        Button {
+        BalancedActionButton(
+          title: "Fast Metal",
+          systemImage: "bolt.fill",
+          isPrimary: isFastMetalPresetActive,
+          isPreferredOnly: isLLMActuallyOnCPUWhilePreferringMetal,
+          tint: (isFastMetalPresetActive || isLLMActuallyOnCPUWhilePreferringMetal) ? theme.warning : theme.textPrimary
+        ) {
           applyPreset(zeroGPU: false)
-        } label: {
-          Label("Fast Metal", systemImage: "bolt.fill")
-            .font(.caption.bold())
-            .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(isFastMetalPresetActive ? .orange : .secondary.opacity(0.35))
-        .foregroundStyle(isFastMetalPresetActive ? Color.white : Color.primary)
-        .controlSize(.small)
-        .disabled(isAnyLoading || stt.isRecording || llm.isGenerating || rideVoice.isRideVoiceArmed)
+        .disabled(isAnyLoading || llm.isGenerating)
 
-        Button {
-          Task { await app.loadAllModels() }
-        } label: {
-          if isAnyLoading {
-            ProgressView()
-              .controlSize(.small)
-              .frame(minWidth: 68)
-          } else {
-            Text(isStackReady ? "Reload" : "Load All")
-              .font(.caption.bold())
-              .frame(minWidth: 68)
-          }
+        BalancedActionButton(
+          title: isAnyLoading ? "Loading" : (needsLoadOrSync ? "Load All" : "Reload"),
+          systemImage: "arrow.clockwise",
+          unselectedBackground: theme.surface,
+          isLoading: isAnyLoading
+        ) {
+          Task { await app.loadAllModels(forceReload: !needsLoadOrSync) }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
         .disabled(isAnyLoading || stt.isRecording || llm.isGenerating)
+      }
+
+      if isLLMActuallyOnCPUWhilePreferringMetal {
+        Text("Running on CPU now (Metal preference saved). Tap Fast Metal to switch back.")
+          .font(.caption2)
+          .foregroundStyle(theme.warning)
+          .fixedSize(horizontal: false, vertical: true)
       }
 
       Toggle(isOn: $rideVoice.autoSwitchComputeOnBackground) {
         VStack(alignment: .leading, spacing: 2) {
           Text("Auto-Switch GPU↔CPU")
-          Text("Uses Metal in foreground and CPU while locked/backgrounded.")
+          Text("Drops to CPU on lock; 5s Metal prompt on unlock. Off keeps rides CPU-only.")
             .font(.caption2)
             .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
 
@@ -175,6 +187,28 @@ struct VoiceAndComputeSettingsSheet: View {
 
   private var displayAndDeveloperSection: some View {
     Section("Display & Developer") {
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Appearance")
+          .font(.subheadline)
+        Picker("Appearance", selection: $appearanceRaw) {
+          ForEach(AppAppearance.allCases) { option in
+            Text(option.label).tag(option.rawValue)
+          }
+        }
+        .pickerStyle(.segmented)
+      }
+
+      if selectedAppearance != .dark {
+        Toggle(isOn: $consoleAlwaysDark) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Keep Live Console Dark")
+            Text("Always uses OLED black, even when System is Light.")
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+          }
+        }
+      }
+
       Toggle("Show Timing Details", isOn: $showTimingDetails)
       Toggle(isOn: $developerLabEnabled) {
         VStack(alignment: .leading, spacing: 2) {
@@ -201,9 +235,33 @@ struct VoiceAndComputeSettingsSheet: View {
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.trailing)
       }
+      LabeledContent("Last Switch") {
+        Text(llm.lastComputeSwitch)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.trailing)
+      }
+      if !llm.computeSwitchLog.isEmpty {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Switch History (n_gpu=\(llm.activeRuntimeGpuLayers))")
+            .font(.caption2.bold())
+            .foregroundStyle(.secondary)
+          ForEach(Array(llm.computeSwitchLog.enumerated()), id: \.offset) { _, entry in
+            Text(entry)
+              .font(.caption2.monospacedDigit())
+              .foregroundStyle(.secondary)
+          }
+        }
+      }
       LabeledContent("STT") {
         Text(stt.status)
           .font(.caption)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.trailing)
+      }
+      LabeledContent("Mic") {
+        Text(stt.micDiagnosticSummary)
+          .font(.caption2.monospaced())
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.trailing)
       }
@@ -219,11 +277,73 @@ struct VoiceAndComputeSettingsSheet: View {
   }
 
   private func applyPreset(zeroGPU: Bool) {
+    rideVoice.dismissMetalSwitchPrompt()
+    let willHotSwitchLLMOnly =
+      llm.loadedBackend == .llamaLFM3Q4_0
+      && stt.isReadyForMic
+      && tts.isReady
+      && tts.loadedBackend == .phonon31mANE
+      && tts.phononMimiMode == .fp16Fused
+    let canHotSwitch = willHotSwitchLLMOnly || ((stt.isRecording || rideVoice.isRideVoiceArmed) && llm.loadedBackend == .llamaLFM3Q4_0)
+    let isAppActive = UIApplication.shared.applicationState == .active
+    let predictedLayers = RideVoicePolicy.effectiveGpuLayers(
+      savedGpuLayers: zeroGPU ? 0 : 99,
+      isRideArmed: rideVoice.isRideVoiceArmed,
+      autoSwitchOnBackground: rideVoice.autoSwitchComputeOnBackground,
+      isAppActive: isAppActive
+    )
+    let shouldHoldMetalFlag = !zeroGPU
+      && canHotSwitch
+      && predictedLayers > 0
+      && llm.activeRuntimeGpuLayers == 0
+    if shouldHoldMetalFlag {
+      pendingSwitchToMetal = true
+    } else if zeroGPU {
+      pendingSwitchToMetal = false
+    }
+
     llm.selectedBackend = .llamaLFM3Q4_0
     llm.nGpuLayers = zeroGPU ? 0 : 99
     llm.cpuThreads = 4
     tts.selectedBackend = .phonon31mANE
     tts.phononMimiMode = .fp16Fused
-    Task { await app.loadAllModels() }
+
+    if canHotSwitch {
+      if !zeroGPU && rideVoice.isRideVoiceArmed && !rideVoice.autoSwitchComputeOnBackground {
+        pendingSwitchToMetal = false
+        llm.status = "Saved Metal preference · stays CPU while Ride Voice armed (enable Auto-Switch for foreground Metal)."
+        return
+      }
+      let reason = zeroGPU ? "Manual Zero-GPU" : "Manual Fast Metal"
+      Task {
+        defer { pendingSwitchToMetal = false }
+        await llm.switchRuntimeGpuLayers(predictedLayers, reason: reason)
+      }
+      return
+    }
+
+    pendingSwitchToMetal = false
+    guard !stt.isRecording && !rideVoice.isRideVoiceArmed else { return }
+    Task { await app.loadAllModels(forceReload: false) }
+  }
+}
+
+private struct SystemResourceTile: View {
+  @State private var ramMB: Double = MemorySampler.currentFootprintMB()
+  @State private var thermal: String = ThermalHelper.label()
+
+  var body: some View {
+    MetricTile(
+      title: "RAM",
+      value: String(format: "%.0f MB", ramMB),
+      subtitle: thermal
+    )
+    .task {
+      while !Task.isCancelled {
+        ramMB = MemorySampler.currentFootprintMB()
+        thermal = ThermalHelper.label()
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+      }
+    }
   }
 }

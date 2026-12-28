@@ -1,0 +1,103 @@
+{
+  "routes": [
+    {
+      "distanceMeters": 12450,
+      "duration": "1245s",
+      "staticDuration": "980s",
+      "description": "Western Express Hwy",
+      "routeLabels": ["DEFAULT_ROUTE"],
+      "polyline": {
+        "encodedPolyline": "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
+      },
+      "polylineDetails": {
+        "flyoverInfo": [
+          {
+            "flyoverPresence": "EXISTS",
+            "polylinePointIndex": {
+              "endIndex": 1
+            }
+          },
+          {
+            "flyoverPresence": "DOES_NOT_EXIST",
+            "polylinePointIndex": {
+              "startIndex": 1,
+              "endIndex": 2
+            }
+          }
+        ]
+      },
+      "travelAdvisory": {
+        "speedReadingIntervals": [
+          {
+            "endPolylinePointIndex": 1,
+            "speed": "TRAFFIC_JAM"
+          },
+          {
+            "startPolylinePointIndex": 1,
+            "endPolylinePointIndex": 2,
+            "speed": "SLOW"
+          }
+        ]
+      },
+      "legs": [
+        {
+          "distanceMeters": 12450,
+          "duration": "1245s",
+          "steps": [
+            {
+              "distanceMeters": 5400,
+              "staticDuration": "410s",
+              "startLocation": {
+                "latLng": { "latitude": 38.5, "longitude": -120.2 }
+              },
+              "endLocation": {
+                "latLng": { "latitude": 40.7, "longitude": -120.95 }
+              },
+              "polyline": {
+                "encodedPolyline": "_p~iF~ps|U_ulLnnqC"
+              },
+              "navigationInstruction": {
+                "maneuver": "DEPART",
+                "instructions": "Head north on\nWestern Express Hwy"
+              }
+            },
+            {
+              "distanceMeters": 7050,
+              "staticDuration": "570s",
+              "startLocation": {
+                "latLng": { "latitude": 40.7, "longitude": -120.95 }
+              },
+              "endLocation": {
+                "latLng": { "latitude": 43.252, "longitude": -126.453 }
+              },
+              "polyline": {
+                "encodedPolyline": "_~|lF~`~uV_mqNvxq`@"
+              },
+              "navigationInstruction": {
+                "maneuver": "TURN_LEFT",
+                "instructions": "Turn left onto Marine Drive"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "distanceMeters": 13100,
+      "duration": "1060s",
+      "staticDuration": "1010s",
+      "description": "Coastal Road",
+      "routeLabels": ["DEFAULT_ROUTE_ALTERNATE"],
+      "polyline": {
+        "encodedPolyline": "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
+      },
+      "legs": [
+        {
+          "distanceMeters": 13100,
+          "duration": "1060s",
+          "steps": []
+        }
+      ]
+    }
+  ]
+}

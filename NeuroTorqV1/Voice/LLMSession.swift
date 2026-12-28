@@ -22,6 +22,70 @@ struct PipelineTurnRecord: Identifiable, Sendable {
   var totalToFirstAudioMs: Double? { ttsTTFAMs }
 }
 
+final class BackgroundTaskLease: @unchecked Sendable {
+  private let lock = NSLock()
+  private var taskId: UIBackgroundTaskIdentifier
+  private var onExpire: (@MainActor () -> Void)?
+
+  private init(taskId: UIBackgroundTaskIdentifier, onExpire: (@MainActor () -> Void)?) {
+    self.taskId = taskId
+    self.onExpire = onExpire
+  }
+
+  static func begin(name: String, onExpire: (@MainActor () -> Void)? = nil) -> BackgroundTaskLease {
+    let lease = BackgroundTaskLease(taskId: .invalid, onExpire: onExpire)
+    weak let weakLease = lease
+    let id = UIApplication.shared.beginBackgroundTask(withName: name) {
+      // UIKit requires endBackgroundTask(_:) to run synchronously before the
+      // expiration handler returns.
+      weakLease?.expireSynchronously()
+    }
+    lease.setTaskId(id)
+    return lease
+  }
+
+  var isActive: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return taskId != .invalid
+  }
+
+  private func setTaskId(_ id: UIBackgroundTaskIdentifier) {
+    lock.lock()
+    taskId = id
+    lock.unlock()
+  }
+
+  private func expireSynchronously() {
+    lock.lock()
+    let expiredId = taskId
+    taskId = .invalid
+    let callback = onExpire
+    onExpire = nil
+    lock.unlock()
+    guard expiredId != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(expiredId)
+    if let callback {
+      Task { @MainActor in callback() }
+    }
+  }
+
+  func end() {
+    lock.lock()
+    let endedId = taskId
+    taskId = .invalid
+    onExpire = nil
+    lock.unlock()
+    guard endedId != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(endedId)
+  }
+}
+
+private enum PendingRuntimeAction: Equatable, Sendable {
+  case switchGpuLayers(Int32, reason: String)
+  case unloadIdle(reason: String)
+}
+
 @MainActor
 final class LLMSession: ObservableObject {
   @Published var selectedBackend: LLMBackendKind = .llamaLFM3Q4_0 {
@@ -78,7 +142,10 @@ final class LLMSession: ObservableObject {
   }
 
   @Published private(set) var loadedBackend: LLMBackendKind?
+  @Published private(set) var loadedCpuThreads: Int32?
   @Published private(set) var activeRuntimeGpuLayers: Int32 = 99
+  @Published private(set) var lastComputeSwitch: String = "—"
+  @Published private(set) var computeSwitchLog: [String] = []
   @Published private(set) var isLoading: Bool = false
   @Published private(set) var isGenerating: Bool = false
   @Published private(set) var isSweeping: Bool = false
@@ -95,8 +162,42 @@ final class LLMSession: ObservableObject {
 
   let downloader = GGUFDownloader()
   private var backend: (any LLMGenerating)?
+  private var pendingRuntimeAction: PendingRuntimeAction?
+  private var backgroundLease: BackgroundTaskLease?
   private var currentTurnAccumulatedText: String = ""
+  private var activeTurnID: UUID?
   private var isAppActive: Bool { UIApplication.shared.applicationState == .active }
+
+  private static let switchTimeFormatter: DateFormatter = {
+    let fmt = DateFormatter()
+    fmt.dateFormat = "HH:mm:ss"
+    return fmt
+  }()
+
+  var hasOrLoadingGGUF: Bool {
+    loadedBackend?.requiresDownload == true
+      || ((isLoading || isSwitchingCompute) && selectedBackend.requiresDownload)
+  }
+
+  func beginBackgroundLeaseIfNeeded(name: String) {
+    guard hasOrLoadingGGUF || backgroundLease?.isActive == true else { return }
+    guard backgroundLease?.isActive != true else { return }
+    backgroundLease = BackgroundTaskLease.begin(name: name) { [weak self] in
+      self?.backgroundLease = nil
+    }
+  }
+
+  func releaseBackgroundLeaseIfIdle() {
+    guard !isLoading && !isSwitchingCompute && pendingRuntimeAction == nil else { return }
+    backgroundLease?.end()
+    backgroundLease = nil
+  }
+
+  nonisolated static func normalizedComputeTag(from computeLabel: String, fallback: String) -> String {
+    if computeLabel.hasPrefix("CPU") { return "CPU" }
+    if computeLabel.hasPrefix("Metal") { return "Metal GPU" }
+    return fallback
+  }
 
   var currentConfig: LLMConfig {
     makeConfig(nGpuLayers: activeRuntimeGpuLayers)
@@ -134,9 +235,13 @@ final class LLMSession: ObservableObject {
       return
     }
 
-    let targetLayers = runtimeGpuLayersOverride ?? nGpuLayers
-    await unloadCurrent()
+    var targetLayers = runtimeGpuLayersOverride ?? nGpuLayers
+    if kind.requiresDownload && !isAppActive {
+      targetLayers = 0
+    }
+    let requestedThreads = cpuThreads
     isLoading = true
+    await unloadCurrent()
     let loadComputeLabel = kind.requiresDownload ? (targetLayers == 0 ? "CPU" : "Metal GPU") : kind.computeTag
     status = "Loading \(kind.shortName) (\(loadComputeLabel))…"
 
@@ -148,82 +253,245 @@ final class LLMSession: ObservableObject {
       instance = FoundationModelsBackend()
     }
 
+    var followUpAction: PendingRuntimeAction?
+
     do {
       let modelPath = downloader.fileURL(for: kind)?.path
       let loaded = try await instance.load(modelPath: modelPath, config: makeConfig(nGpuLayers: targetLayers))
-      backend = instance
-      loadedBackend = kind
-      activeRuntimeGpuLayers = targetLayers
-      lastLoadMs = loaded.loadMs
-      modelMemoryDeltaMB = loaded.memDeltaMB
-      currentMemoryMB = loaded.totalMemMB
 
-      if usePrefixCache && kind != .appleFoundationModels {
-        status = "Prewarming KV cache prefix…"
-        let warm = try await instance.prewarm(systemPrompt: systemPrompt)
-        lastPrewarmMs = warm.prefillMs
-        status = String(
-          format: "Ready: %@ %@ (load %.0f ms, prefix %d tok / %.0f ms, +%.0f MB)",
-          kind.shortName, loadComputeLabel, loaded.loadMs, warm.prefillTokens, warm.prefillMs, loaded.memDeltaMB
-        )
-      } else {
-        lastPrewarmMs = nil
-        status = String(
-          format: "Ready: %@ %@ (load %.0f ms, +%.0f MB)",
-          kind.shortName, loadComputeLabel, loaded.loadMs, loaded.memDeltaMB
-        )
+      // If the device entered background/lock mid-load, skip Metal prewarm entirely
+      // to avoid GPU background command errors (Error 6) and wasted prefill work.
+      if let pending = pendingRuntimeAction {
+        switch pending {
+        case .unloadIdle(let reason):
+          pendingRuntimeAction = nil
+          instance.requestCancel()
+          await instance.unload()
+          backend = nil
+          loadedBackend = nil
+          loadedCpuThreads = nil
+          lastPrewarmMs = nil
+          currentMemoryMB = MemorySampler.currentFootprintMB()
+          recordComputeSwitch("Unloaded · \(reason)")
+          status = "LLM unloaded (\(reason))"
+          isLoading = false
+          releaseBackgroundLeaseIfIdle()
+          return
+        case .switchGpuLayers(let pendingLayers, _):
+          if kind.requiresDownload && pendingLayers != targetLayers {
+            pendingRuntimeAction = nil
+            followUpAction = pending
+            backend = instance
+            loadedBackend = kind
+            loadedCpuThreads = requestedThreads
+            activeRuntimeGpuLayers = targetLayers
+            lastLoadMs = loaded.loadMs
+            modelMemoryDeltaMB = loaded.memDeltaMB
+            currentMemoryMB = loaded.totalMemMB
+            isLoading = false
+          }
+        }
+      }
+
+      if followUpAction == nil {
+        backend = instance
+        loadedBackend = kind
+        loadedCpuThreads = kind.requiresDownload ? requestedThreads : nil
+        activeRuntimeGpuLayers = targetLayers
+        lastLoadMs = loaded.loadMs
+        modelMemoryDeltaMB = loaded.memDeltaMB
+        currentMemoryMB = loaded.totalMemMB
+
+        let skipUnsafeMetalPrewarm = kind.requiresDownload && targetLayers > 0 && !isAppActive
+        if usePrefixCache && kind != .appleFoundationModels && !skipUnsafeMetalPrewarm {
+          status = "Prewarming KV cache prefix…"
+          let warm = try await instance.prewarm(systemPrompt: systemPrompt)
+          lastPrewarmMs = warm.prefillMs
+          status = String(
+            format: "Ready: %@ %@ (load %.0f ms, prefix %d tok / %.0f ms, +%.0f MB)",
+            kind.shortName, loadComputeLabel, loaded.loadMs, warm.prefillTokens, warm.prefillMs, loaded.memDeltaMB
+          )
+        } else if skipUnsafeMetalPrewarm {
+          lastPrewarmMs = nil
+          followUpAction = .switchGpuLayers(0, reason: "Entered background mid-load")
+        } else {
+          lastPrewarmMs = nil
+          status = String(
+            format: "Ready: %@ %@ (load %.0f ms, +%.0f MB)",
+            kind.shortName, loadComputeLabel, loaded.loadMs, loaded.memDeltaMB
+          )
+        }
       }
     } catch {
       loadedBackend = nil
+      loadedCpuThreads = nil
       backend = nil
+      pendingRuntimeAction = nil
       status = "Load failed: \(error.localizedDescription)"
     }
+
     isLoading = false
+    let nextAction = followUpAction ?? pendingRuntimeAction
+    pendingRuntimeAction = nil
+    if let nextAction {
+      await performRuntimeAction(nextAction)
+    } else {
+      releaseBackgroundLeaseIfIdle()
+    }
   }
 
   /// Safely quiesces an active Metal/CPU model and reloads with `targetLayers` without modifying
-  /// the user's saved `nGpuLayers` preference. Used by Auto-Switch and Ride Voice safety.
+  /// the user's saved `nGpuLayers` preference. Coalesces overlapping requests so lock-screen
+  /// transitions are never dropped while a load or previous switch is in flight.
   func switchRuntimeGpuLayers(_ targetLayers: Int32, reason: String) async {
-    guard let loadedBackend, loadedBackend.requiresDownload else { return }
-    guard activeRuntimeGpuLayers != targetLayers else { return }
-    guard !isLoading && !isSwitchingCompute else { return }
-    guard let modelPath = downloader.fileURL(for: loadedBackend)?.path else { return }
+    let action = PendingRuntimeAction.switchGpuLayers(targetLayers, reason: reason)
+    if isLoading || isSwitchingCompute {
+      pendingRuntimeAction = action
+      return
+    }
+    await performRuntimeAction(action)
+  }
+
+  /// Unloads a resident GGUF model when entering idle background (Ride Voice off & mic off)
+  /// instead of wastefully reloading onto CPU before iOS suspends the app.
+  func requestIdleUnload(reason: String) async {
+    let action = PendingRuntimeAction.unloadIdle(reason: reason)
+    if isLoading || isSwitchingCompute {
+      pendingRuntimeAction = action
+      if isGenerating {
+        backend?.requestCancel()
+      }
+      return
+    }
+    await performRuntimeAction(action)
+  }
+
+  private func performRuntimeAction(_ initialAction: PendingRuntimeAction) async {
+    guard !isSwitchingCompute else {
+      pendingRuntimeAction = initialAction
+      return
+    }
 
     isSwitchingCompute = true
-    defer { isSwitchingCompute = false }
-
-    if isGenerating {
-      backend?.requestCancel()
+    defer {
+      isSwitchingCompute = false
+      releaseBackgroundLeaseIfIdle()
     }
-    await backend?.unload()
-    backend = nil
 
-    let label = targetLayers == 0 ? "CPU" : "Metal GPU"
-    status = "Switching to \(label) (\(reason))…"
+    var nextAction: PendingRuntimeAction? = initialAction
+    while let action = nextAction {
+      nextAction = nil
+      switch action {
+      case .unloadIdle(let reason):
+        pendingRuntimeAction = nil
+        guard loadedBackend?.requiresDownload == true else {
+          break
+        }
+        await unloadCurrent()
+        recordComputeSwitch("Unloaded · \(reason)")
+        status = "LLM unloaded (\(reason))"
 
-    let instance = LlamaLFM3Backend(kind: loadedBackend)
-    do {
-      let loaded = try await instance.load(modelPath: modelPath, config: makeConfig(nGpuLayers: targetLayers))
-      backend = instance
-      activeRuntimeGpuLayers = targetLayers
-      lastLoadMs = loaded.loadMs
-      modelMemoryDeltaMB = loaded.memDeltaMB
-      currentMemoryMB = loaded.totalMemMB
+      case .switchGpuLayers(let targetLayers, let reason):
+        guard let activeBackendKind = self.loadedBackend, activeBackendKind.requiresDownload else {
+          pendingRuntimeAction = nil
+          break
+        }
+        if activeRuntimeGpuLayers == targetLayers {
+          if let pending = pendingRuntimeAction {
+            pendingRuntimeAction = nil
+            nextAction = pending
+          }
+          continue
+        }
+        guard let modelPath = downloader.fileURL(for: activeBackendKind)?.path else {
+          pendingRuntimeAction = nil
+          break
+        }
 
-      if usePrefixCache {
-        let warm = try await instance.prewarm(systemPrompt: systemPrompt)
-        lastPrewarmMs = warm.prefillMs
+        if isGenerating {
+          backend?.requestCancel()
+        }
+        await backend?.unload()
+        backend = nil
+
+        let label = targetLayers == 0 ? "CPU" : "Metal GPU"
+        let requestedThreads = cpuThreads
+        status = "Switching to \(label) (\(reason))…"
+
+        let instance = LlamaLFM3Backend(kind: activeBackendKind)
+        do {
+          let loaded = try await instance.load(modelPath: modelPath, config: makeConfig(nGpuLayers: targetLayers))
+
+          if let pending = pendingRuntimeAction {
+            switch pending {
+            case .unloadIdle(let unloadReason):
+              pendingRuntimeAction = nil
+              instance.requestCancel()
+              await instance.unload()
+              self.loadedBackend = nil
+              self.loadedCpuThreads = nil
+              self.lastPrewarmMs = nil
+              self.currentMemoryMB = MemorySampler.currentFootprintMB()
+              recordComputeSwitch("Unloaded · \(unloadReason)")
+              status = "LLM unloaded (\(unloadReason))"
+              continue
+            case .switchGpuLayers(let pendingLayers, _):
+              if pendingLayers != targetLayers {
+                instance.requestCancel()
+                await instance.unload()
+                pendingRuntimeAction = nil
+                nextAction = pending
+                continue
+              }
+            }
+          }
+
+          backend = instance
+          loadedCpuThreads = requestedThreads
+          activeRuntimeGpuLayers = targetLayers
+          lastLoadMs = loaded.loadMs
+          modelMemoryDeltaMB = loaded.memDeltaMB
+          currentMemoryMB = loaded.totalMemMB
+
+          if usePrefixCache && (targetLayers == 0 || isAppActive) && pendingRuntimeAction == nil {
+            let warm = try await instance.prewarm(systemPrompt: systemPrompt)
+            lastPrewarmMs = warm.prefillMs
+          }
+          recordComputeSwitch("\(label) · \(reason)")
+          status = "\(label) ready (\(reason))"
+        } catch {
+          self.loadedBackend = nil
+          self.loadedCpuThreads = nil
+          self.backend = nil
+          pendingRuntimeAction = nil
+          recordComputeSwitch("Failed -> \(label) (\(reason))")
+          status = "Compute switch failed: \(error.localizedDescription)"
+          break
+        }
+
+        if let pending = pendingRuntimeAction {
+          pendingRuntimeAction = nil
+          nextAction = pending
+        }
       }
-      status = "\(label) ready (\(reason))"
-    } catch {
-      self.loadedBackend = nil
-      self.backend = nil
-      status = "Compute switch failed: \(error.localizedDescription)"
     }
   }
 
+  func recordComputeSwitch(_ summary: String) {
+    lastComputeSwitch = summary
+    let line = "\(Self.switchTimeFormatter.string(from: Date()))  \(summary)"
+    computeSwitchLog.insert(line, at: 0)
+    if computeSwitchLog.count > 6 {
+      computeSwitchLog.removeLast()
+    }
+    print("COMPUTE_SWITCH: \(line)")
+  }
+
   func prewarmPrefix() async {
-    guard let backend, !isGenerating && !isLoading else { return }
+    guard let backend, !isGenerating && !isLoading && !isSwitchingCompute else { return }
+    if loadedBackend?.requiresDownload == true && activeRuntimeGpuLayers > 0 && !isAppActive {
+      return
+    }
     isLoading = true
     status = "Prewarming system prompt KV cache…"
     do {
@@ -234,6 +502,12 @@ final class LLMSession: ObservableObject {
       status = "Prewarm failed: \(error.localizedDescription)"
     }
     isLoading = false
+    if let nextAction = pendingRuntimeAction {
+      pendingRuntimeAction = nil
+      await performRuntimeAction(nextAction)
+    } else {
+      releaseBackgroundLeaseIfIdle()
+    }
   }
 
   func unloadCurrent() async {
@@ -243,6 +517,8 @@ final class LLMSession: ObservableObject {
     }
     backend = nil
     loadedBackend = nil
+    loadedCpuThreads = nil
+    lastPrewarmMs = nil
     streamingText = ""
     currentMemoryMB = MemorySampler.currentFootprintMB()
   }
@@ -252,7 +528,7 @@ final class LLMSession: ObservableObject {
     status = "Cancelled."
   }
 
-  func sendCustomPrompt(telemetry: TelemetryStore? = nil) async {
+  func sendCustomPrompt(telemetry: TelemetryStore? = nil, navigation: NavigationStore? = nil) async {
     let query = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !query.isEmpty else { return }
     customPrompt = ""
@@ -261,7 +537,8 @@ final class LLMSession: ObservableObject {
         query: query,
         snap: store.liveSnapshot,
         ringBuffer: store.ringBuffer,
-        recentRides: store.rides)
+        recentRides: store.rides,
+        navSnapshot: navigation?.currentSnapshot)
     }
     _ = await runSingle(query: query, turnContext: turnCtx)
   }
@@ -290,20 +567,63 @@ final class LLMSession: ObservableObject {
     sttLatencyMs: Double,
     tts: TTSSession? = nil,
     telemetry: TelemetryStore? = nil,
+    navigation: NavigationStore? = nil,
     configureAudioSessionForTTS: Bool = true,
     onBeforeTTSSpeak: (() async -> Void)? = nil,
     muteMic: ((Bool) -> Void)? = nil
   ) async {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
+    if DeterministicIntentRouter.isFillerOnlyUtterance(trimmed) {
+      print("PIPELINE: ignored filler fragment: \(trimmed)")
+      if isAppActive { status = "Ignored filler: \"\(trimmed)\"" }
+      return
+    }
     guard !isGenerating else {
       print("PIPELINE: skipped overlapping transcript while generating: \(trimmed)")
       return
     }
 
+    let utilityAnswer = DeterministicIntentRouter.tryUtilityAnswer(query: trimmed)
+    let navIntent = utilityAnswer == nil ? navigation.flatMap { nav in
+      DeterministicIntentRouter.tryNavigationIntent(
+        query: trimmed,
+        navSnapshot: nav.currentSnapshot,
+        etaDate: nav.etaDate,
+        lastSpokenCue: nav.lastSpokenCue?.text)
+    } : nil
     let snap = telemetry?.liveSnapshot
     let rides = telemetry?.rides ?? []
-    let deterministic = snap.flatMap {
+    var poiDeterministic: DeterministicAnswer?
+    var dynamicPOIContext: String?
+
+    if utilityAnswer == nil && navIntent == nil,
+       let navigation, navigation.isNavigating,
+       let poiIntent = DeterministicIntentRouter.parsePOISearchIntent(trimmed)
+    {
+      let poiSet = await navigation.fetchAndClassifyPOIs(
+        category: poiIntent.category,
+        brandFilter: poiIntent.brandFilter
+      )
+      if let poiSet {
+        if poiIntent.isAnalytical {
+          dynamicPOIContext = RoutePOIClassifier.formatForPrompt(poiSet)
+        } else {
+          poiDeterministic = DeterministicAnswer(
+            intent: "poi_\(poiIntent.category.label.lowercased())",
+            text: RoutePOIClassifier.formatSpokenAnswer(poiSet, brandFilter: poiIntent.brandFilter)
+          )
+        }
+      } else if navigation.poiError != nil, !poiIntent.isAnalytical {
+        // Keep raw HTTP errors in navigation.poiError for the Nav tab; speak a brief fallback.
+        poiDeterministic = DeterministicAnswer(
+          intent: "poi_error",
+          text: "Couldn't search along the route right now."
+        )
+      }
+    }
+
+    let deterministic = utilityAnswer ?? navIntent?.answer ?? poiDeterministic ?? snap.flatMap {
       DeterministicIntentRouter.tryDeterministicAnswer(
         query: trimmed,
         snap: $0,
@@ -317,8 +637,7 @@ final class LLMSession: ObservableObject {
     }
 
     let turnClockStart = Date()
-    let firstAudioLock = NSLock()
-    var firstAudioElapsedMs: Double?
+    let firstAudioBox = FirstAudioTimestampBox()
     let ttsAvailable = tts?.isReady == true
 
     var liveTTS: (any TTSLiveStream)?
@@ -339,11 +658,7 @@ final class LLMSession: ObservableObject {
       }
       do {
         liveTTS = try await tts.openLiveStream(configureAudioSession: configureAudioSessionForTTS) {
-          firstAudioLock.lock()
-          if firstAudioElapsedMs == nil {
-            firstAudioElapsedMs = sttLatencyMs + Date().timeIntervalSince(turnClockStart) * 1000.0
-          }
-          firstAudioLock.unlock()
+          firstAudioBox.recordIfUnset(sttLatencyMs + Date().timeIntervalSince(turnClockStart) * 1000.0)
         }
       } catch {
         status = "TTS open error: \(error.localizedDescription)"
@@ -385,9 +700,13 @@ final class LLMSession: ObservableObject {
         }
       }
 
-      firstAudioLock.lock()
-      let ttfa = firstAudioElapsedMs
-      firstAudioLock.unlock()
+      if let navCommand = navIntent?.command, let navigation {
+        Task { @MainActor in
+          navigation.execute(navCommand)
+        }
+      }
+
+      let ttfa = firstAudioBox.value
 
       let updated = PipelineTurnRecord(
         query: trimmed,
@@ -415,13 +734,15 @@ final class LLMSession: ObservableObject {
       return
     }
 
-    // Standard LFM3 / FM path with ephemeral bike telemetry context
+    // Standard LFM3 / FM path with ephemeral bike telemetry + compact nav JSON + optional POI context
     let turnContext = telemetry.flatMap { store in
       BikePromptFormatter.buildEphemeralTurnContext(
         query: trimmed,
         snap: store.liveSnapshot,
         ringBuffer: store.ringBuffer,
-        recentRides: store.rides)
+        recentRides: store.rides,
+        navSnapshot: navigation?.currentSnapshot,
+        poiContext: dynamicPOIContext ?? navigation?.currentPOIPromptBlock())
     }
 
     let chunkerBox = PhraseChunkerBox()
@@ -457,7 +778,7 @@ final class LLMSession: ObservableObject {
       tokPerSec: metrics.decodeTokPerSec,
       combinedMemoryMB: MemorySampler.currentFootprintMB(),
       thermalState: metrics.thermalStateLabel,
-      computeTag: activeComputeTag,
+      computeTag: Self.normalizedComputeTag(from: metrics.computeLabel, fallback: activeComputeTag),
       usedFastPath: false
     )
     let recordID = initialRecord.id
@@ -481,9 +802,7 @@ final class LLMSession: ObservableObject {
       }
     }
 
-    firstAudioLock.lock()
-    let totalToFirstAudio = firstAudioElapsedMs
-    firstAudioLock.unlock()
+    let totalToFirstAudio = firstAudioBox.value
 
     let record = PipelineTurnRecord(
       query: trimmed,
@@ -497,7 +816,7 @@ final class LLMSession: ObservableObject {
       tokPerSec: metrics.decodeTokPerSec,
       combinedMemoryMB: MemorySampler.currentFootprintMB(),
       thermalState: metrics.thermalStateLabel,
-      computeTag: activeComputeTag,
+      computeTag: Self.normalizedComputeTag(from: metrics.computeLabel, fallback: activeComputeTag),
       usedFastPath: false
     )
     if let idx = pipelineTurns.firstIndex(where: { $0.id == recordID }) {
@@ -526,12 +845,17 @@ final class LLMSession: ObservableObject {
     onFullTextUpdate: ((String) -> Void)? = nil
   ) async -> LLMTurnMetrics? {
     guard let backend, !isGenerating else { return nil }
+    let turnID = UUID()
+    activeTurnID = turnID
     isGenerating = true
     currentTurnAccumulatedText = ""
     if isAppActive || !streamingText.isEmpty {
       streamingText = ""
     }
     defer {
+      if activeTurnID == turnID {
+        activeTurnID = nil
+      }
       isGenerating = false
       currentTurnAccumulatedText = ""
       currentMemoryMB = MemorySampler.currentFootprintMB()
@@ -540,7 +864,7 @@ final class LLMSession: ObservableObject {
     do {
       let raw = try await backend.generate(query: query, turnContext: turnContext, config: currentConfig) { [weak self] delta in
         Task { @MainActor in
-          guard let self else { return }
+          guard let self, self.activeTurnID == turnID else { return }
           self.currentTurnAccumulatedText += delta
           let full = self.currentTurnAccumulatedText
           if self.isAppActive {
@@ -704,8 +1028,26 @@ final class LLMSession: ObservableObject {
   }
 }
 
-private final class PhraseChunkerBox: @unchecked Sendable {
+@MainActor
+private final class PhraseChunkerBox {
   private var chunker = StreamingPhraseChunker()
   func consume(fullText: String) -> String? { chunker.consume(fullText: fullText) }
   func flushRemainder(fullText: String) -> String? { chunker.flushRemainder(fullText: fullText) }
+}
+
+private final class FirstAudioTimestampBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var _value: Double?
+
+  func recordIfUnset(_ elapsedMs: Double) {
+    lock.lock()
+    if _value == nil { _value = elapsedMs }
+    lock.unlock()
+  }
+
+  var value: Double? {
+    lock.lock()
+    defer { lock.unlock() }
+    return _value
+  }
 }

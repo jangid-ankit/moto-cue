@@ -3,9 +3,12 @@ import SwiftUI
 struct BluetoothTelemetryView: View {
   @ObservedObject var honda: HondaBTUStore
   @ObservedObject var telemetry: TelemetryStore
+  @Environment(\.colorScheme) private var colorScheme
 
   @State private var showScanSheet = false
   @State private var showDiagnosticsSheet = false
+
+  private var theme: AppTheme { AppTheme.make(for: colorScheme) }
 
   var body: some View {
     NavigationStack {
@@ -19,9 +22,11 @@ struct BluetoothTelemetryView: View {
       .navigationBarTitleDisplayMode(.inline)
       .sheet(isPresented: $showScanSheet) {
         OBD2ScanSheet(telemetry: telemetry)
+          .applyAppAppearance()
       }
       .sheet(isPresented: $showDiagnosticsSheet) {
         BikeDiagnosticsSheet(honda: honda, telemetry: telemetry)
+          .applyAppAppearance()
       }
       .onAppear { telemetry.beginTelemetryDisplay() }
       .onDisappear { telemetry.endTelemetryDisplay() }
@@ -58,8 +63,8 @@ struct BluetoothTelemetryView: View {
       Button("Request Phone Mode") {
         honda.requestPhoneMode()
       }
-      .buttonStyle(.borderedProminent)
-      .controlSize(.small)
+      .font(.subheadline.weight(.semibold))
+      .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
       .disabled(!honda.snapshot.canRequestMode)
 
       Divider()
@@ -69,9 +74,7 @@ struct BluetoothTelemetryView: View {
           Text("OBD2 Adapter")
             .font(.subheadline.bold())
           Spacer()
-          Text(obdBadgeText)
-            .font(.caption.monospaced())
-            .foregroundStyle(telemetry.connectedDeviceId != nil ? .green : .secondary)
+          OBD2LiveBadge(telemetry: telemetry, displayClock: telemetry.displayClock, theme: theme)
         }
         Text(telemetry.statusMessage)
           .font(.caption)
@@ -79,7 +82,7 @@ struct BluetoothTelemetryView: View {
         if let err = telemetry.errorMessage {
           Text(err)
             .font(.caption)
-            .foregroundStyle(.red)
+            .foregroundStyle(theme.danger)
         }
       }
 
@@ -89,8 +92,8 @@ struct BluetoothTelemetryView: View {
             telemetry.startScan()
             showScanSheet = true
           }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.small)
+          .font(.caption.weight(.semibold))
+          .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
 
           if telemetry.lastAdapter != nil {
             Button(telemetry.connectingDeviceId != nil ? "Cancel" : "Reconnect") {
@@ -100,15 +103,15 @@ struct BluetoothTelemetryView: View {
                 telemetry.reconnectLastAdapter()
               }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .font(.caption.weight(.semibold))
+            .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
           }
         } else {
           Button("Disconnect", role: .destructive) {
             telemetry.disconnect()
           }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
+          .font(.caption.weight(.semibold))
+          .buttonStyle(CrispBorderedButtonStyle(tint: theme.danger, compact: true, cornerRadius: 8))
         }
 
         Button(telemetry.isMockMode ? "Stop Mock" : "Mock Ride") {
@@ -118,19 +121,10 @@ struct BluetoothTelemetryView: View {
             telemetry.startMockSession()
           }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
       }
     }
-  }
-
-  private var obdBadgeText: String {
-    if telemetry.connectedDeviceId != nil {
-      return telemetry.isMockMode ? "Mock 5.0 Hz" : String(format: "%.1f Hz", telemetry.sweepHz)
-    }
-    if telemetry.connectingDeviceId != nil { return "Connecting…" }
-    if telemetry.reconnecting { return "Reconnecting…" }
-    return "Disconnected"
   }
 
   // MARK: - Tank & Ride Recording
@@ -143,33 +137,7 @@ struct BluetoothTelemetryView: View {
       }
       .pickerStyle(.segmented)
 
-      let capacity = max(telemetry.fuelTank.capacityL, 0.1)
-      let fraction = min(1.0, max(0.0, telemetry.fuelTank.remainingL / capacity))
-      let estRangeKm = LiveContextSnapshot.estimateConservativeRangeKm(
-        remainingL: telemetry.fuelTank.remainingL,
-        avgKmpl: telemetry.activeRide?.avgKmpl ?? 35.0,
-        reserveL: telemetry.fuelTank.reserveL
-      )
-
-      VStack(alignment: .leading, spacing: 6) {
-        HStack {
-          Text(String(format: "Tank: %.1f / %.0f L", telemetry.fuelTank.remainingL, telemetry.fuelTank.capacityL))
-            .font(.subheadline.monospacedDigit().bold())
-          if let range = estRangeKm {
-            Text("· ~\(range) km")
-              .font(.caption.monospacedDigit())
-              .foregroundStyle(.secondary)
-          }
-          Spacer()
-          Button("Refill") {
-            telemetry.refillTank()
-          }
-          .buttonStyle(.bordered)
-          .controlSize(.mini)
-        }
-        ProgressView(value: fraction)
-          .tint(telemetry.fuelTank.remainingL <= telemetry.fuelTank.reserveL ? .orange : .green)
-      }
+      LiveTankStatusView(telemetry: telemetry, displayClock: telemetry.displayClock, theme: theme)
 
       Toggle("Keep Screen Awake", isOn: $telemetry.keepScreenAwake)
 
@@ -181,15 +149,18 @@ struct BluetoothTelemetryView: View {
             telemetry.startRideRecording()
           }
         }
-        .buttonStyle(.borderedProminent)
-        .tint(telemetry.isRecording ? .red : .green)
-        .controlSize(.small)
-        .disabled(telemetry.connectedDeviceId == nil || telemetry.isMockMode)
+        .font(.subheadline.weight(.semibold))
+        .buttonStyle(CrispProminentButtonStyle(
+          tint: telemetry.isRecording ? theme.danger : theme.success,
+          compact: true,
+          cornerRadius: 8
+        ))
+        .disabled((telemetry.connectedDeviceId == nil || telemetry.isMockMode) && !telemetry.isRecording)
 
         if let hc = telemetry.healthCheck {
           Text("MIL: \(hc.milOn == true ? "ON" : "OFF") (\(hc.dtcCount ?? 0) DTC)")
             .font(.caption.monospaced())
-            .foregroundStyle(hc.milOn == true ? .red : .secondary)
+            .foregroundStyle(hc.milOn == true ? theme.danger : theme.textSecondary)
         }
       }
     }
@@ -218,6 +189,7 @@ struct BluetoothTelemetryView: View {
               Image(systemName: "square.and.arrow.up")
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Share \(ride.fileName)")
           }
           .swipeActions {
             Button(role: .destructive) {
@@ -260,6 +232,65 @@ struct BluetoothTelemetryView: View {
   }
 }
 
+private struct OBD2LiveBadge: View {
+  let telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
+  let theme: AppTheme
+
+  private var text: String {
+    if telemetry.connectedDeviceId != nil {
+      return telemetry.isMockMode ? "Mock 5.0 Hz" : String(format: "%.1f Hz", telemetry.sweepHz)
+    }
+    if telemetry.connectingDeviceId != nil { return "Connecting…" }
+    if telemetry.reconnecting { return "Reconnecting…" }
+    return "Disconnected"
+  }
+
+  var body: some View {
+    let _ = displayClock.tick
+    Text(text)
+      .font(.caption.monospaced())
+      .foregroundStyle(telemetry.connectedDeviceId != nil ? theme.success : theme.textSecondary)
+  }
+}
+
+private struct LiveTankStatusView: View {
+  let telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
+  let theme: AppTheme
+
+  var body: some View {
+    let _ = displayClock.tick
+    let capacity = max(telemetry.fuelTank.capacityL, 0.1)
+    let fraction = min(1.0, max(0.0, telemetry.fuelTank.remainingL / capacity))
+    let estRangeKm = LiveContextSnapshot.estimateConservativeRangeKm(
+      remainingL: telemetry.fuelTank.remainingL,
+      avgKmpl: telemetry.activeRide?.avgKmpl ?? 35.0,
+      reserveL: telemetry.fuelTank.reserveL
+    )
+
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Text(String(format: "Tank: %.1f / %.0f L", telemetry.fuelTank.remainingL, telemetry.fuelTank.capacityL))
+          .font(.subheadline.monospacedDigit().bold())
+        if let range = estRangeKm {
+          Text("· ~\(range) km")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+        Spacer()
+        Button("Refill") {
+          telemetry.refillTank()
+        }
+        .font(.caption2.weight(.semibold))
+        .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
+      }
+      ProgressView(value: fraction)
+        .tint(telemetry.fuelTank.remainingL <= telemetry.fuelTank.reserveL ? theme.warning : theme.success)
+    }
+  }
+}
+
 private struct OBD2ScanSheet: View {
   @ObservedObject var telemetry: TelemetryStore
   @Environment(\.dismiss) private var dismiss
@@ -285,7 +316,8 @@ private struct OBD2ScanSheet: View {
               telemetry.startScan()
             }
           }
-          .controlSize(.small)
+          .font(.caption.weight(.semibold))
+          .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
         }
 
         Section("Nearby Devices (\(telemetry.devices.count))") {
@@ -325,6 +357,7 @@ private struct OBD2ScanSheet: View {
             telemetry.stopScan()
             dismiss()
           }
+          .bold()
         }
       }
     }

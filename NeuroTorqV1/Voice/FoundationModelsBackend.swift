@@ -23,6 +23,8 @@ final class FoundationModelsBackend: LLMGenerating, @unchecked Sendable {
 
   private let lock = NSLock()
   private var _isCancelled = false
+  private var _isLoaded = false
+  private var _loadGeneration: UInt64 = 0
   private var _warmedSystemPrompt: String?
   private var _storedSession: Any?
 
@@ -56,10 +58,12 @@ final class FoundationModelsBackend: LLMGenerating, @unchecked Sendable {
       if config.usePrefixCache {
         session.prewarm()
       }
-      lock.lock()
-      _storedSession = session
-      _warmedSystemPrompt = config.usePrefixCache ? config.systemPrompt : nil
-      lock.unlock()
+      lock.withLock {
+        _storedSession = session
+        _isLoaded = true
+        _loadGeneration &+= 1
+        _warmedSystemPrompt = config.usePrefixCache ? config.systemPrompt : nil
+      }
 
       let loadMs = Date().timeIntervalSince(t0) * 1000.0
       let memAfter = MemorySampler.currentFootprintMB()
@@ -75,10 +79,10 @@ final class FoundationModelsBackend: LLMGenerating, @unchecked Sendable {
       let t0 = Date()
       let session = LanguageModelSession(model: .default, instructions: systemPrompt)
       session.prewarm()
-      lock.lock()
-      _storedSession = session
-      _warmedSystemPrompt = systemPrompt
-      lock.unlock()
+      lock.withLock {
+        _storedSession = session
+        _warmedSystemPrompt = systemPrompt
+      }
       let ms = Date().timeIntervalSince(t0) * 1000.0
       return (0, ms)
     }
@@ -95,6 +99,7 @@ final class FoundationModelsBackend: LLMGenerating, @unchecked Sendable {
     #if canImport(FoundationModels)
     if #available(iOS 26.0, *) {
       isCancelled = false
+      let gen = lock.withLock { _loadGeneration }
       let turnStart = Date()
 
       let session: LanguageModelSession
@@ -145,13 +150,18 @@ final class FoundationModelsBackend: LLMGenerating, @unchecked Sendable {
         peakMemMB = max(peakMemMB, MemorySampler.currentFootprintMB())
       }
 
-      if config.usePrefixCache {
-        let next = LanguageModelSession(model: .default, instructions: config.systemPrompt)
-        next.prewarm()
-        lock.lock()
-        _storedSession = next
-        _warmedSystemPrompt = config.systemPrompt
-        lock.unlock()
+      if config.usePrefixCache && !isCancelled {
+        let stillValid = lock.withLock { _isLoaded && _loadGeneration == gen }
+        if stillValid {
+          let next = LanguageModelSession(model: .default, instructions: config.systemPrompt)
+          next.prewarm()
+          lock.withLock {
+            if _isLoaded && _loadGeneration == gen {
+              _storedSession = next
+              _warmedSystemPrompt = config.systemPrompt
+            }
+          }
+        }
       }
 
       let totalMs = Date().timeIntervalSince(turnStart) * 1000.0
@@ -181,17 +191,20 @@ final class FoundationModelsBackend: LLMGenerating, @unchecked Sendable {
   }
 
   func resetPrefix() async {
-    lock.lock()
-    _storedSession = nil
-    _warmedSystemPrompt = nil
-    lock.unlock()
+    lock.withLock {
+      _storedSession = nil
+      _warmedSystemPrompt = nil
+    }
   }
 
   func unload() async {
-    lock.lock()
-    _storedSession = nil
-    _warmedSystemPrompt = nil
-    lock.unlock()
+    lock.withLock {
+      _isCancelled = true
+      _isLoaded = false
+      _loadGeneration &+= 1
+      _storedSession = nil
+      _warmedSystemPrompt = nil
+    }
   }
 
   #if canImport(FoundationModels)

@@ -687,6 +687,7 @@ final class ELM327CommandQueue {
   private var pending: [Pending] = []
   private var active: Pending?
   private var activeStartMs: Int64 = 0
+  private var activeToken: UInt64 = 0
   private var activeTimer: DispatchWorkItem?
   private var disconnected = false
 
@@ -769,9 +770,11 @@ final class ELM327CommandQueue {
     frameBuffer.clear()
     let start = nowMs()
     activeStartMs = start
+    activeToken &+= 1
+    let token = activeToken
 
     let timer = DispatchWorkItem { [weak self] in
-      guard let self, let current = self.active, current.command == next.command, self.activeStartMs == start else {
+      guard let self, let current = self.active, self.activeToken == token else {
         return
       }
       let partial = self.frameBuffer.peek()
@@ -797,7 +800,7 @@ final class ELM327CommandQueue {
     writer(payload) { [weak self] error in
       guard let self else { return }
       self.queue.async {
-        guard error != nil, let current = self.active, self.activeStartMs == start else { return }
+        guard error != nil, let current = self.active, self.activeToken == token else { return }
         self.activeTimer?.cancel()
         self.activeTimer = nil
         self.active = nil
@@ -908,7 +911,8 @@ final class ELM327CommandQueue {
           return finish(protocolName: nil)
         }
         if step.command == "ATZ" {
-          self.queue.asyncAfter(deadline: .now() + .milliseconds(300)) {
+          self.queue.asyncAfter(deadline: .now() + .milliseconds(300)) { [weak self] in
+            guard let self, !self.disconnected else { return finish(protocolName: nil) }
             runStep(index: index + 1)
           }
         } else {

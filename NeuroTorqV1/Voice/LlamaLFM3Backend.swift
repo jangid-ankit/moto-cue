@@ -29,8 +29,15 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
   private let queue = DispatchQueue(label: "com.ankit.neurotorq.llm.llama", qos: .userInitiated)
   private let cancelLock = NSLock()
   private var _isCancelled = false
+  private var _cancelGeneration: UInt64 = 0
 
-  private var backendReady = false
+  private static let initBackendOnce: Void = {
+    // Skip ggml-metal's periodic MTLResidencySet keep-alive timer (`___ggml_metal_rsets_init_block_invoke`),
+    // which otherwise polls continuously (~1.1–2.3% CPU on A18) even when running CPU-only or locked.
+    setenv("GGML_METAL_NO_RESIDENCY", "1", 1)
+    llama_backend_init()
+  }()
+
   private var model: OpaquePointer?
   private var lctx: OpaquePointer?
   private var vocab: OpaquePointer?
@@ -58,8 +65,23 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
     }
   }
 
+  private func captureCancelGeneration() -> UInt64 {
+    cancelLock.lock()
+    defer { cancelLock.unlock() }
+    return _cancelGeneration
+  }
+
+  private func isCancelled(for generation: UInt64) -> Bool {
+    cancelLock.lock()
+    defer { cancelLock.unlock() }
+    return _isCancelled || _cancelGeneration != generation
+  }
+
   func requestCancel() {
-    isCancelled = true
+    cancelLock.lock()
+    _isCancelled = true
+    _cancelGeneration &+= 1
+    cancelLock.unlock()
   }
 
   func load(modelPath: String?, config: LLMConfig) async throws -> (loadMs: Double, memDeltaMB: Double, totalMemMB: Double) {
@@ -68,10 +90,7 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
       queue.async {
         do {
           self.unloadLocked()
-          if !self.backendReady {
-            llama_backend_init()
-            self.backendReady = true
-          }
+          _ = Self.initBackendOnce
 
           let memBefore = MemorySampler.currentFootprintMB()
           let t0 = Date()
@@ -83,8 +102,12 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
             throw LlamaBackendError.modelLoadFailed(modelPath)
           }
           self.model = loaded
-          self.vocab = llama_model_get_vocab(loaded)
-          self.tokImEnd = Self.findToken(vocab: self.vocab!, piece: "<|im_end|>")
+          guard let vocab = llama_model_get_vocab(loaded) else {
+            self.unloadLocked()
+            throw LlamaBackendError.contextInitFailed
+          }
+          self.vocab = vocab
+          self.tokImEnd = Self.findToken(vocab: vocab, piece: "<|im_end|>")
 
           let cpuThreads = max(1, min(8, config.cpuThreads))
           var cparams = llama_context_default_params()
@@ -132,13 +155,15 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
     config: LLMConfig,
     onDelta: @escaping @Sendable (String) -> Void
   ) async throws -> LLMTurnMetrics {
-    try await withCheckedThrowingContinuation { continuation in
+    let callGen = captureCancelGeneration()
+    return try await withCheckedThrowingContinuation { continuation in
       queue.async {
         do {
           let metrics = try self.runGenerationLocked(
             query: query,
             turnContext: turnContext,
             config: config,
+            cancelGeneration: callGen,
             onDelta: onDelta)
           continuation.resume(returning: metrics)
         } catch {
@@ -242,10 +267,35 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
     query: String,
     turnContext: String?,
     config: LLMConfig,
+    cancelGeneration: UInt64,
     onDelta: @Sendable (String) -> Void
   ) throws -> LLMTurnMetrics {
     guard let lctx, let vocab else { throw LlamaBackendError.notLoaded }
-    isCancelled = false
+    cancelLock.lock()
+    let cancelledBeforeStart = _cancelGeneration != cancelGeneration
+    if !cancelledBeforeStart {
+      _isCancelled = false
+    }
+    cancelLock.unlock()
+    if cancelledBeforeStart {
+      return LLMTurnMetrics(
+        backend: kind,
+        computeLabel: config.nGpuLayers == 0 ? "CPU (n_gpu=0, t=\(config.cpuThreads))" : "Metal GPU (ngl=\(config.nGpuLayers))",
+        query: query,
+        responseText: "",
+        isWarmPrefix: false,
+        sttLatencyMs: nil,
+        prefillTokens: 0,
+        prefillMs: 0,
+        ttftMs: 0,
+        firstSentenceMs: nil,
+        totalMs: 0,
+        outputTokens: 0,
+        peakMemoryMB: MemorySampler.currentFootprintMB(),
+        thermalStateLabel: ThermalHelper.label(),
+        timestamp: Date()
+      )
+    }
     let turnStart = Date()
 
     let prefixInfo: (tokens: Int, ms: Double, wasWarm: Bool)
@@ -307,7 +357,7 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
     var peakMemMB = MemorySampler.currentFootprintMB()
 
     for step in 0..<config.maxTokens {
-      if isCancelled { break }
+      if isCancelled(for: cancelGeneration) { break }
       let token = llama_sampler_sample(sampler, lctx, -1)
       llama_sampler_accept(sampler, token)
 

@@ -191,6 +191,12 @@ enum BikePromptFormatter {
       if let avgKmpl = snap.rideAvgKmpl {
         rideText += String(format: ", avg %.1f km/L", avgKmpl)
       }
+      if let avgSpd = snap.rideAvgSpeedKmh {
+        rideText += ", avg speed \(Int(avgSpd.rounded())) km/h"
+      }
+      if let maxSpd = snap.rideMaxSpeedKmh {
+        rideText += ", max speed \(Int(maxSpd.rounded())) km/h"
+      }
       if let avgRpm = snap.rideAvgRpm {
         rideText += ", avg \(Int(avgRpm.rounded())) RPM"
       }
@@ -210,9 +216,13 @@ enum BikePromptFormatter {
     if let avgRpm = stats.avgRpm { parts.append("avg \(avgRpm) RPM") }
     if let maxRpm = stats.maxRpm { parts.append("max \(maxRpm) RPM") }
     if let avgSpd = stats.avgSpeedKmh { parts.append(String(format: "avg speed %.1f km/h", avgSpd)) }
+    if let maxSpd = stats.maxSpeedKmh { parts.append("max speed \(maxSpd) km/h") }
+    if let avgMap = stats.avgMapKpa { parts.append(String(format: "avg MAP %.0f kPa", avgMap)) }
     if let avgKmpl = stats.avgKmpl { parts.append(String(format: "avg economy %.1f km/L", avgKmpl)) }
     if let avgFuel = stats.avgFuelLh { parts.append(String(format: "avg fuel rate %.2f L/h", avgFuel)) }
     if let maxOil = stats.maxOilTempC { parts.append(String(format: "max oil %.0f C", maxOil)) }
+    if let latestOil = stats.latestOilTempC { parts.append(String(format: "latest oil %.0f C", latestOil)) }
+    if let latestIat = stats.latestIatC { parts.append(String(format: "latest intake %.0f C", latestIat)) }
     if let avgStft = stats.avgStftPct {
       let sign = avgStft >= 0 ? "+" : ""
       parts.append(String(format: "avg fuel trim %@%.1f%%", sign, avgStft))
@@ -258,25 +268,43 @@ enum BikePromptFormatter {
     return "RECENT SAVED RIDES (\(subset.count) of \(requested) requested): \(formatRecentRidesSummary(subset))"
   }
 
+  static func formatNavigationSnapshotForPrompt(_ nav: NavigationSnapshot) -> String {
+    "NAVIGATION_JSON: \(nav.toCompactJSON())"
+  }
+
   static func buildEphemeralTurnContext(
     query: String,
     snap: LiveContextSnapshot,
     ringBuffer: TelemetryRingBuffer,
     recentRides: [RideSummary],
+    navSnapshot: NavigationSnapshot? = nil,
+    poiContext: String? = nil,
     nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
   ) -> String? {
     let windowSec = DeterministicIntentRouter.parseRequestedWindowSeconds(query)
     let pastLimit = DeterministicIntentRouter.parseRequestedPastRidesLimit(query)
     let isBikeQuery = DeterministicIntentRouter.isBikeTelemetryQuery(query)
+    let isNavQuery = DeterministicIntentRouter.isNavigationQuery(query)
+    let hasNav = navSnapshot?.active == true
     let hasLiveOrRides = snap.connected || snap.riding || !recentRides.isEmpty
 
-    guard hasLiveOrRides && (isBikeQuery || windowSec != nil || pastLimit != nil) else {
+    guard (hasLiveOrRides && (isBikeQuery || windowSec != nil || pastLimit != nil))
+      || (hasNav && (isNavQuery || isBikeQuery))
+      || (poiContext?.isEmpty == false && isNavQuery)
+    else {
       return nil
     }
 
     var blocks: [String] = []
-    if isBikeQuery || snap.connected {
+    let wantsBikeBlock = isBikeQuery || windowSec != nil || (!hasNav && snap.connected)
+    if hasLiveOrRides && wantsBikeBlock {
       blocks.append(formatLiveSnapshotForPrompt(snap))
+    }
+    if let navSnapshot, navSnapshot.active {
+      blocks.append(formatNavigationSnapshotForPrompt(navSnapshot))
+    }
+    if let poiContext, !poiContext.isEmpty, (isNavQuery || isBikeQuery) {
+      blocks.append(poiContext)
     }
     if let windowSec {
       let stats = ringBuffer.computeWindowStats(windowSeconds: windowSec, nowMs: nowMs)

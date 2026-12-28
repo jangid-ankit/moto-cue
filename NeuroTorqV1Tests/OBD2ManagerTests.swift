@@ -102,6 +102,7 @@ final class OBD2ManagerTests: XCTestCase {
     let stopExp = expectation(description: "stopRide")
     logger.stopRide(endedAtMs: 1_700_000_063_000) { summary in
       XCTAssertEqual(summary?.endedAtMs, 1_700_000_063_000)
+      XCTAssertEqual(summary?.rowCount, 2)
       XCTAssertEqual(summary?.maxRpm, 4000)
       XCTAssertEqual(summary?.maxSpeedKmh, 60)
       XCTAssertEqual(summary?.maxOilTempC, 82)

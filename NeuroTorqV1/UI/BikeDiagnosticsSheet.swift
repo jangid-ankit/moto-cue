@@ -3,11 +3,21 @@ import SwiftUI
 struct BikeDiagnosticsSheet: View {
   @ObservedObject var honda: HondaBTUStore
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject private var displayClock: TelemetryDisplayClock
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var colorScheme
   @State private var rawCommandInput = "ATRV"
   @State private var rawCommandOutput = ""
   @State private var isSendingRaw = false
+
+  init(honda: HondaBTUStore, telemetry: TelemetryStore) {
+    self.honda = honda
+    self.telemetry = telemetry
+    self._displayClock = ObservedObject(wrappedValue: telemetry.displayClock)
+  }
+
+  private var theme: AppTheme { AppTheme.make(for: colorScheme) }
 
   var body: some View {
     NavigationStack {
@@ -31,12 +41,13 @@ struct BikeDiagnosticsSheet: View {
   }
 
   private var connectionSummarySection: some View {
-    Section("OBD2 Link Summary") {
+    let _ = displayClock.tick
+    return Section("OBD2 Link Summary") {
       LabeledContent("Status", value: telemetry.statusMessage)
       if let err = telemetry.errorMessage {
         Text(err)
           .font(.caption)
-          .foregroundStyle(.red)
+          .foregroundStyle(theme.danger)
       }
       LabeledContent("BLE State", value: telemetry.bleState)
       LabeledContent("Phase", value: telemetry.phase)
@@ -52,7 +63,7 @@ struct BikeDiagnosticsSheet: View {
       if let hc = telemetry.healthCheck {
         LabeledContent("MIL / DTC") {
           Text("\(hc.milOn == true ? "ON" : "OFF") (\(hc.dtcCount ?? 0) DTC)")
-            .foregroundStyle(hc.milOn == true ? .red : .secondary)
+            .foregroundStyle(hc.milOn == true ? theme.danger : theme.textSecondary)
         }
       }
     }
@@ -76,8 +87,8 @@ struct BikeDiagnosticsSheet: View {
             isSendingRaw = false
           }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
         .disabled(isSendingRaw || telemetry.connectedDeviceId == nil || telemetry.isMockMode)
       }
       if telemetry.connectedDeviceId == nil || telemetry.isMockMode {
@@ -94,7 +105,8 @@ struct BikeDiagnosticsSheet: View {
   }
 
   private var supportedPidsSection: some View {
-    Section("Supported PIDs (\(telemetry.supportedPids.count))") {
+    let _ = displayClock.tick
+    return Section("Supported PIDs (\(telemetry.supportedPids.count))") {
       let sortedMetrics = telemetry.supportedPids.compactMap { telemetry.metrics[$0] }
       if sortedMetrics.isEmpty {
         Text("No active OBD2 PIDs.")
@@ -136,8 +148,8 @@ struct BikeDiagnosticsSheet: View {
       Button("Simulate ENT Tap") {
         honda.simulateEntShortTap()
       }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
+      .font(.caption.weight(.semibold))
+      .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
 
       if honda.snapshot.recent.isEmpty {
         Text("No recent ENT packets.")

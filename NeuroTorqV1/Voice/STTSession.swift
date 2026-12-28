@@ -90,6 +90,13 @@ final class STTSession: ObservableObject {
   static let bikeKeytermsPreset =
     "RPM, oil temperature, coolant, fuel economy, range, last ride, toll, BP, HP, BPCL, Highway Dhaba, Nandi Hills, Sadahalli, mechanic, Starbucks, Rani Cross"
 
+  /// Appended dynamically via `setKeyterms` ONLY while navigation is active.
+  static let navigationKeyterms: [String] = [
+    "ETA", "flyover", "reroute", "traffic", "destination",
+    "mute nav", "avoid tolls", "avoid highways",
+    "petrol", "fuel station", "hospital", "cafe",
+  ]
+
   @Published private(set) var loadedSingleThreadORT: Bool = false
   @Published private(set) var loadedKeytermCount: Int = 0
   let gatePreRollMs: Int = 400
@@ -148,6 +155,10 @@ final class STTSession: ObservableObject {
     ]
   }
 
+  deinit {
+    for obs in appStateObservers { NotificationCenter.default.removeObserver(obs) }
+  }
+
   @Published private(set) var cachedModels: Set<STTModelOption> = []
   @Published private(set) var loadedModel: STTModelOption?
   @Published private(set) var isLoading: Bool = false
@@ -171,6 +182,7 @@ final class STTSession: ObservableObject {
   var onLineCompleted: ((CompletedLineRecord) -> Void)?
 
   @Published private(set) var isMicMuted: Bool = false
+  @Published private(set) var isUserSpeaking: Bool = false
   let micMeter = MicMeterState()
 
   private var transcriber: Transcriber?
@@ -178,6 +190,8 @@ final class STTSession: ObservableObject {
   private let audioPump = MicAudioPump()
   private var lineStartTimes: [UInt64: Date] = [:]
   private var lineFirstPartialMs: [UInt64: Double] = [:]
+  private var lastConfigureAudioSession: Bool = true
+  private var lastBypassGate: Bool = false
 
   private static let twoCitiesRemoteURL = URL(
     string: "https://github.com/moonshine-ai/moonshine/raw/main/test-assets/two_cities.wav")!
@@ -221,9 +235,16 @@ final class STTSession: ObservableObject {
 
   func applyDynamicKeyterms(_ terms: [String]) {
     guard let transcriber, let loadedModel, loadedModel.isStreaming else { return }
+    var seen = Set<String>()
     let clean = terms
       .map { $0.replacingOccurrences(of: ",", with: " ").trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
+      .filter { term in
+        guard !term.isEmpty else { return false }
+        let key = term.lowercased()
+        guard !seen.contains(key) else { return false }
+        seen.insert(key)
+        return true
+      }
     do {
       try transcriber.setKeyterms(clean)
       loadedKeytermCount = clean.count
@@ -282,14 +303,18 @@ final class STTSession: ObservableObject {
 
       let loadStart = Date()
       let useSingleThreadORT = singleThreadORT
-      let loadedTranscriber = try await Task.detached(priority: .userInitiated) {
-        Self.applyORTThreadingEnv(singleThread: useSingleThreadORT)
-        return try Transcriber(
-          modelPath: directory.path,
-          modelArch: model.arch,
-          options: options.isEmpty ? nil : options
+      // Apply ORT threading env on main thread before spawning detached work (setenv is not thread-safe).
+      Self.applyORTThreadingEnv(singleThread: useSingleThreadORT)
+      let loadedBox = try await Task.detached(priority: .userInitiated) {
+        SendableTranscriberBox(
+          value: try Transcriber(
+            modelPath: directory.path,
+            modelArch: model.arch,
+            options: options.isEmpty ? nil : options
+          )
         )
       }.value
+      let loadedTranscriber = loadedBox.value
       let stream = try createAttachedStream(transcriber: loadedTranscriber, interval: interval)
       let loadMs = Date().timeIntervalSince(loadStart) * 1000.0
       let memAfter = MemorySampler.currentFootprintMB()
@@ -371,6 +396,8 @@ final class STTSession: ObservableObject {
 
       let pump = audioPump
       pump.reset(stream: freshStream)
+      lastConfigureAudioSession = configureAudioSession
+      lastBypassGate = bypassGate
       syncGateConfig(forceAlwaysOpen: bypassGate)
       isMicMuted = false
       micMeter.reset(gateOpen: bypassGate || micGateMode == .alwaysOn, resetCount: true)
@@ -379,7 +406,12 @@ final class STTSession: ObservableObject {
       let fgFlag = foregroundFlag
       try StreamingAudioPlayer.shared.startMicCapture(
         targetSampleRate: 16000,
-        configureAudioSession: configureAudioSession
+        configureAudioSession: configureAudioSession,
+        onNeedsRestart: { [weak self] reason in
+          Task { @MainActor [weak self] in
+            self?.restartMicCapturePreservingStream(reason: reason)
+          }
+        }
       ) { [weak self] samples, sr in
         if let telemetry = pump.enqueue(samples, sampleRate: sr), fgFlag.isActive {
           Task { @MainActor [weak self] in
@@ -417,7 +449,10 @@ final class STTSession: ObservableObject {
     liveText = ""
     StreamingAudioPlayer.shared.stopMicCapture()
     audioPump.stopAndFlush()
+    lineStartTimes.removeAll()
+    lineFirstPartialMs.removeAll()
     isMicMuted = false
+    isUserSpeaking = false
     currentMemoryMB = MemorySampler.currentFootprintMB()
   }
 
@@ -427,6 +462,86 @@ final class STTSession: ObservableObject {
     if muted && micGateMode == .rmsGate {
       micMeter.update(level: 0, rmsDB: nil, gateOpen: false, didOpen: false)
     }
+  }
+
+  /// Checks Always-On duplex mic health on lock/unlock transitions and rebuilds capture
+  /// while preserving the active Moonshine stream & `onLineCompleted` callback if stalled.
+  func verifyMicCaptureAliveAfterLifecycleChange(staleThresholdSec: TimeInterval? = 2.5) {
+    guard isRecording, lastConfigureAudioSession else { return }
+    if let issue = StreamingAudioPlayer.shared.micHealthIssue(staleThresholdSec: staleThresholdSec) {
+      restartMicCapturePreservingStream(reason: issue)
+    }
+  }
+
+  func restartMicCapturePreservingStream(reason: String) {
+    guard isRecording, let transcriber, lastConfigureAudioSession else { return }
+    let pump = audioPump
+    let fgFlag = foregroundFlag
+    let diag = pump.diagnosticSnapshot()
+    let shouldRebuildStream = !diag.lastStreamError.isEmpty || micStream == nil
+    if shouldRebuildStream {
+      // Stop audio capture & flush the serial audio queue before closing the old native stream
+      // so `addAudio` can never race with `close()`.
+      StreamingAudioPlayer.shared.stopMicCapture()
+      pump.stopAndFlush()
+      micStream?.close()
+      micStream = nil
+      lineStartTimes.removeAll()
+      lineFirstPartialMs.removeAll()
+      isUserSpeaking = false
+      guard let freshStream = try? createAttachedStream(transcriber: transcriber, interval: updateInterval) else {
+        isRecording = false
+        status = "Mic recovery failed (stream init)."
+        return
+      }
+      micStream = freshStream
+      pump.reset(stream: freshStream)
+      syncGateConfig(forceAlwaysOpen: lastBypassGate)
+      do {
+        try freshStream.start()
+      } catch {
+        isRecording = false
+        status = "Mic recovery failed (stream start): \(error.localizedDescription)"
+        return
+      }
+    }
+
+    do {
+      try StreamingAudioPlayer.shared.startMicCapture(
+        targetSampleRate: 16000,
+        configureAudioSession: true,
+        onNeedsRestart: { [weak self] nextReason in
+          Task { @MainActor [weak self] in
+            self?.restartMicCapturePreservingStream(reason: nextReason)
+          }
+        }
+      ) { [weak self] samples, sr in
+        if let telemetry = pump.enqueue(samples, sampleRate: sr), fgFlag.isActive {
+          Task { @MainActor [weak self] in
+            self?.micMeter.update(
+              level: telemetry.level,
+              rmsDB: telemetry.rmsDB,
+              gateOpen: telemetry.gateOpen,
+              didOpen: telemetry.didOpenGate
+            )
+          }
+        }
+      }
+      print("STT: recovered mic capture (\(reason), rebuiltStream=\(shouldRebuildStream))")
+    } catch {
+      status = "Mic recovery error (\(reason)): \(error.localizedDescription)"
+    }
+  }
+
+  var micDiagnosticSummary: String {
+    let hub = StreamingAudioPlayer.shared.micDebugSummary
+    let pump = audioPump.diagnosticSnapshot()
+    let errPart = pump.lastStreamError.isEmpty ? "" : " err=\(pump.lastStreamError)"
+    return String(
+      format: "rec=%d mute=%d gate=%d db=%.0f sent=%d lines=%d %@%@",
+      isRecording ? 1 : 0, isMicMuted ? 1 : 0, pump.gateOpen ? 1 : 0, pump.lastRMSDB,
+      pump.deliveredChunks, lines.count, hub, errPart
+    )
   }
 
   func resetGateStats() {
@@ -487,6 +602,7 @@ final class STTSession: ObservableObject {
 
   private func handleEvent(_ event: TranscriptEvent, receivedAt: Date) {
     if let started = event as? LineStarted {
+      isUserSpeaking = true
       lineStartTimes[started.line.lineId] = receivedAt
       lineFirstPartialMs.removeValue(forKey: started.line.lineId)
       audioPump.noteLineStarted(started.line.lineId)
@@ -506,6 +622,7 @@ final class STTSession: ObservableObject {
       let id = completed.line.lineId
       let partialMs = lineFirstPartialMs.removeValue(forKey: id)
       lineStartTimes.removeValue(forKey: id)
+      isUserSpeaking = !lineStartTimes.isEmpty
       audioPump.noteLineCompleted(id)
       if !liveText.isEmpty {
         liveText = ""
@@ -599,9 +716,9 @@ final class STTSession: ObservableObject {
 
         benchmarkStatus = "Benchmarking \(model.displayName)…"
         let use1T = singleThreadORT
+        Self.applyORTThreadingEnv(singleThread: use1T)
         let result = try await Task.detached(priority: .userInitiated) {
-          Self.applyORTThreadingEnv(singleThread: use1T)
-          return try Self.executeWavBenchmark(
+          try Self.executeWavBenchmark(
             model: model,
             modelDir: dir,
             wavSamples: wavData.audioData,
@@ -666,11 +783,14 @@ final class STTSession: ObservableObject {
     var memPeak = memAfterLoad
     defer { transcriber.close() }
 
+    let listenerLock = NSLock()
     var latencies: [UInt32] = []
     var linesText: [String] = []
     var heardError: Error?
 
     try transcriber.addListener { event in
+      listenerLock.lock()
+      defer { listenerLock.unlock() }
       if let completed = event as? LineCompleted {
         latencies.append(completed.line.lastTranscriptionLatencyMs)
         if !completed.line.text.isEmpty {
@@ -813,6 +933,9 @@ private final class MicAudioPump: @unchecked Sendable {
   private var gateOpen: Bool = true
   private var gateOpenedAt: TimeInterval = 0
   private var lastSpeechTime: TimeInterval = 0
+  private var lastRMSDB: Float = -90
+  private var deliveredChunks: Int = 0
+  private var lastStreamError: String = ""
 
   var hasActiveStream: Bool {
     lock.lock()
@@ -870,7 +993,16 @@ private final class MicAudioPump: @unchecked Sendable {
     gateOpenedAt = 0
     lastSpeechTime = 0
     lastLevelReportTime = 0
+    lastRMSDB = -90
+    deliveredChunks = 0
+    lastStreamError = ""
     lock.unlock()
+  }
+
+  func diagnosticSnapshot() -> (gateOpen: Bool, lastRMSDB: Float, deliveredChunks: Int, lastStreamError: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    return (gateOpen, lastRMSDB, deliveredChunks, lastStreamError)
   }
 
   func setMuted(_ muted: Bool) {
@@ -906,6 +1038,7 @@ private final class MicAudioPump: @unchecked Sendable {
     var gateOpenReport: Bool?
 
     lock.lock()
+    lastRMSDB = rmsDB
     let muted = isMuted
     if !muted {
       if !gateEnabled {
@@ -1029,14 +1162,43 @@ private final class MicAudioPump: @unchecked Sendable {
     var runRate: Int32?
     for chunk in batch {
       if let rate = runRate, rate != chunk.sampleRate {
-        try? stream.addAudio(runAudio, sampleRate: rate)
+        do {
+          try stream.addAudio(runAudio, sampleRate: rate)
+          recordStreamSuccess()
+        } catch {
+          recordStreamError(error.localizedDescription)
+        }
         runAudio.removeAll(keepingCapacity: true)
       }
       runAudio.append(contentsOf: chunk.audio)
       runRate = chunk.sampleRate
     }
     if let rate = runRate, !runAudio.isEmpty {
-      try? stream.addAudio(runAudio, sampleRate: rate)
+      do {
+        try stream.addAudio(runAudio, sampleRate: rate)
+        recordStreamSuccess()
+      } catch {
+        recordStreamError(error.localizedDescription)
+      }
     }
   }
+
+  private func recordStreamSuccess() {
+    lock.lock()
+    deliveredChunks += 1
+    if !lastStreamError.isEmpty {
+      lastStreamError = ""
+    }
+    lock.unlock()
+  }
+
+  private func recordStreamError(_ message: String) {
+    lock.lock()
+    lastStreamError = message
+    lock.unlock()
+  }
+}
+
+private struct SendableTranscriberBox: @unchecked Sendable {
+  let value: Transcriber
 }

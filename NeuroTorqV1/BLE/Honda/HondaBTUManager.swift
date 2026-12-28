@@ -255,6 +255,7 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
     guard enabled else { return }
     guard central.state == .poweredOn else {
+      isReconnectingSession = false
       reset()
       bike = nil
       update(
@@ -288,7 +289,6 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
     guard let central else { return }
     central.stopScan()
     bike = p
-    defaults.set(p.identifier.uuidString, forKey: "honda.id")
     p.delegate = self
     update("Connecting")
     if p.state == .connected {
@@ -439,6 +439,7 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
       try HondaKeychain.save(key, for: p.identifier)
     case .validate(let session) where c === channels[.source]:
       _ = try HondaCrypto.checkValidationResponse(value, key: session)
+      defaults.set(p.identifier.uuidString, forKey: "honda.id")
       pairingAllowed = false
       phase = .subscribing
       update("Setting up buttons")

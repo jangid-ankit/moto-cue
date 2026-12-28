@@ -4,39 +4,48 @@ struct ComponentLabView: View {
   @ObservedObject var stt: STTSession
   @ObservedObject var llm: LLMSession
   @ObservedObject var tts: TTSSession
-  @ObservedObject var telemetry: TelemetryStore
+  let telemetry: TelemetryStore
+  var embedInNavigationStack: Bool = true
 
   @State private var selectedSection = 0
 
   var body: some View {
-    NavigationStack {
-      VStack(spacing: 8) {
-        Picker("Component", selection: $selectedSection) {
-          Text("STT").tag(0)
-          Text("LLM").tag(1)
-          Text("TTS").tag(2)
-        }
-        .pickerStyle(.segmented)
-        .padding(.horizontal)
-
-        if selectedSection == 0 {
-          STTLabPane(session: stt)
-        } else if selectedSection == 1 {
-          LLMLabPane(llm: llm, telemetry: telemetry)
-        } else {
-          TTSLabPane(tts: tts)
-        }
+    let content = VStack(spacing: 8) {
+      Picker("Component", selection: $selectedSection) {
+        Text("STT").tag(0)
+        Text("LLM").tag(1)
+        Text("TTS").tag(2)
       }
-      .navigationTitle("Component Lab")
-      .navigationBarTitleDisplayMode(.inline)
+      .pickerStyle(.segmented)
+      .padding(.horizontal)
+
+      if selectedSection == 0 {
+        STTLabPane(session: stt)
+      } else if selectedSection == 1 {
+        LLMLabPane(llm: llm, telemetry: telemetry)
+      } else {
+        TTSLabPane(tts: tts)
+      }
+    }
+
+    if embedInNavigationStack {
+      NavigationStack {
+        content
+          .navigationTitle("Component Lab")
+          .navigationBarTitleDisplayMode(.inline)
+      }
+    } else {
+      content
     }
   }
 }
 
 private struct STTLabPane: View {
   @ObservedObject var session: STTSession
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     Form {
       Section("Model & Tuning") {
         Picker("Model", selection: $session.selectedModel) {
@@ -61,17 +70,23 @@ private struct STTLabPane: View {
           .font(.caption)
           .lineLimit(2...4)
 
-        HStack {
-          Button(session.isLoading ? "Loading…" : (session.loadedModel == session.selectedModel ? "Reload" : "Load")) {
+        HStack(spacing: 8) {
+          BalancedActionButton(
+            title: session.isLoading ? "Loading…" : (session.loadedModel == session.selectedModel ? "Reload" : "Load"),
+            systemImage: session.loadedModel == session.selectedModel ? "arrow.clockwise" : "arrow.down.circle",
+            isPrimary: true,
+            isLoading: session.isLoading
+          ) {
             Task { await session.loadSelectedModel() }
           }
-          .buttonStyle(.borderedProminent)
           .disabled(session.isLoading || session.isRecording)
 
-          Button("Apply Keyterms Live") {
+          BalancedActionButton(
+            title: "Apply Keyterms",
+            systemImage: "text.badge.checkmark"
+          ) {
             session.applyDynamicKeyterms(session.parsedKeyterms)
           }
-          .buttonStyle(.bordered)
           .disabled(!session.isReadyForMic || !session.selectedModel.isStreaming)
         }
         Text(session.status)
@@ -84,11 +99,14 @@ private struct STTLabPane: View {
         if session.isRecording {
           MicMeterBarView(meter: session.micMeter, isMicMuted: session.isMicMuted, gateMode: session.micGateMode)
         }
-        Button(session.isRecording ? "Stop Mic" : "Start Mic") {
+        BalancedActionButton(
+          title: session.isRecording ? "Stop Mic" : "Start Mic",
+          systemImage: session.isRecording ? "stop.fill" : "mic.fill",
+          isPrimary: true,
+          tint: session.isRecording ? theme.danger : theme.accentBlue
+        ) {
           session.toggleRecording()
         }
-        .buttonStyle(.borderedProminent)
-        .tint(session.isRecording ? .red : .accentColor)
         .disabled(!session.isReadyForMic)
 
         if !session.liveText.isEmpty {
@@ -111,9 +129,11 @@ private struct STTLabPane: View {
 
 private struct LLMLabPane: View {
   @ObservedObject var llm: LLMSession
-  @ObservedObject var telemetry: TelemetryStore
+  let telemetry: TelemetryStore
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     Form {
       Section("Backend & Compute") {
         Picker("Backend", selection: $llm.selectedBackend) {
@@ -129,21 +149,24 @@ private struct LLMLabPane: View {
             if llm.downloader.isDownloading {
               ProgressView(value: llm.downloader.progress)
               Button("Cancel") { llm.downloader.cancel() }
-                .controlSize(.small)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
             } else if !present {
               Button("Download GGUF") {
                 llm.downloader.download(llm.selectedBackend)
               }
-              .buttonStyle(.borderedProminent)
+              .font(.caption.weight(.semibold))
+              .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
             } else {
               Text(String(format: "Downloaded (%.0f MB)", llm.downloader.diskSizeMB(for: llm.selectedBackend) ?? 0))
                 .font(.caption)
-                .foregroundStyle(.green)
+                .foregroundStyle(theme.success)
               Spacer()
               Button("Delete", role: .destructive) {
                 llm.downloader.delete(llm.selectedBackend)
               }
-              .font(.caption)
+              .font(.caption.weight(.semibold))
+              .buttonStyle(CrispBorderedButtonStyle(tint: theme.danger, compact: true, cornerRadius: 8))
             }
           }
           Picker("Compute", selection: $llm.nGpuLayers) {
@@ -158,23 +181,31 @@ private struct LLMLabPane: View {
         Stepper("Max Tokens: \(llm.maxTokens)", value: $llm.maxTokens, in: 24...256, step: 16)
         Toggle("Hybrid Prefix Cache", isOn: $llm.usePrefixCache)
 
-        HStack {
-          Button(llm.isLoading ? "Loading…" : "Load LLM") {
+        HStack(spacing: 8) {
+          BalancedActionButton(
+            title: llm.isLoading ? "Loading…" : "Load LLM",
+            systemImage: "arrow.clockwise",
+            isPrimary: true,
+            isLoading: llm.isLoading
+          ) {
             Task { await llm.loadSelectedBackend() }
           }
-          .buttonStyle(.borderedProminent)
           .disabled(llm.isLoading || llm.isGenerating)
 
-          Button("4 Bike Queries") {
+          BalancedActionButton(
+            title: "4 Queries",
+            systemImage: "play.fill"
+          ) {
             Task { await llm.runBikeQuerySweep(repeatCount: 1) }
           }
-          .buttonStyle(.bordered)
           .disabled(!llm.isReady || llm.isGenerating)
 
-          Button("Copy MD") {
+          BalancedActionButton(
+            title: "Copy MD",
+            systemImage: "doc.on.doc"
+          ) {
             llm.copyMarkdownReport()
           }
-          .buttonStyle(.bordered)
           .disabled(llm.results.isEmpty)
         }
         Text(llm.status)
@@ -188,7 +219,8 @@ private struct LLMLabPane: View {
           Button("Send") {
             Task { await llm.sendCustomPrompt(telemetry: telemetry) }
           }
-          .buttonStyle(.borderedProminent)
+          .font(.subheadline.weight(.semibold))
+          .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
           .disabled(!llm.isReady || llm.isGenerating)
         }
         if !llm.streamingText.isEmpty {
@@ -238,23 +270,31 @@ private struct TTSLabPane: View {
           }
         }
 
-        HStack {
-          Button(tts.isLoading ? "Loading…" : "Load TTS") {
+        HStack(spacing: 8) {
+          BalancedActionButton(
+            title: tts.isLoading ? "Loading…" : "Load TTS",
+            systemImage: "arrow.clockwise",
+            isPrimary: true,
+            isLoading: tts.isLoading
+          ) {
             Task { await tts.loadSelectedBackend() }
           }
-          .buttonStyle(.borderedProminent)
           .disabled(tts.isLoading || tts.isSpeaking)
 
-          Button("4 Bike Replies") {
+          BalancedActionButton(
+            title: "4 Replies",
+            systemImage: "play.fill"
+          ) {
             Task { await tts.runBenchmarkSweep() }
           }
-          .buttonStyle(.bordered)
           .disabled(!tts.isReady || tts.isSpeaking)
 
-          Button("Copy MD") {
+          BalancedActionButton(
+            title: "Copy MD",
+            systemImage: "doc.on.doc"
+          ) {
             tts.copyMarkdownReport()
           }
-          .buttonStyle(.bordered)
           .disabled(tts.results.isEmpty)
         }
         Text(tts.status)
@@ -264,10 +304,13 @@ private struct TTSLabPane: View {
 
       Section("Speak Custom Text") {
         TextField("Text to speak", text: $tts.customText, axis: .vertical)
-        Button("Speak") {
+        BalancedActionButton(
+          title: "Speak",
+          systemImage: "waveform",
+          isPrimary: true
+        ) {
           Task { await tts.speakCustomText() }
         }
-        .buttonStyle(.borderedProminent)
         .disabled(!tts.isReady || tts.isSpeaking)
 
         ForEach(tts.results.reversed()) { r in
@@ -286,60 +329,74 @@ private struct TTSLabPane: View {
 
 struct STTBenchmarkView: View {
   @ObservedObject var session: STTSession
+  var embedInNavigationStack: Bool = true
 
   var body: some View {
-    NavigationStack {
-      List {
-        Section("two_cities.wav Benchmark") {
-          Toggle("Include Non-Streaming Models", isOn: $session.includeNonStreamingInSweep)
-          HStack {
-            Button("Bench Selected") {
-              Task { await session.benchmarkSelectedModel() }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(session.isBenchmarking || session.isLoading)
-
-            Button("Sweep All") {
-              Task { await session.benchmarkSweep() }
-            }
-            .buttonStyle(.bordered)
-            .disabled(session.isBenchmarking || session.isLoading)
-
-            Button("Copy MD") {
-              session.copyMarkdownReport()
-            }
-            .buttonStyle(.bordered)
-            .disabled(session.benchmarkResults.isEmpty)
+    let list = List {
+      Section("two_cities.wav Benchmark") {
+        Toggle("Include Non-Streaming Models", isOn: $session.includeNonStreamingInSweep)
+        HStack(spacing: 8) {
+          BalancedActionButton(
+            title: "Bench",
+            systemImage: "gauge.with.dots.needle.67percent",
+            isPrimary: true
+          ) {
+            Task { await session.benchmarkSelectedModel() }
           }
-          if !session.benchmarkStatus.isEmpty {
-            Text(session.benchmarkStatus)
-              .font(.caption)
-              .foregroundStyle(.secondary)
+          .disabled(session.isBenchmarking || session.isLoading)
+
+          BalancedActionButton(
+            title: "Sweep All",
+            systemImage: "play.fill"
+          ) {
+            Task { await session.benchmarkSweep() }
           }
+          .disabled(session.isBenchmarking || session.isLoading)
+
+          BalancedActionButton(
+            title: "Copy MD",
+            systemImage: "doc.on.doc"
+          ) {
+            session.copyMarkdownReport()
+          }
+          .disabled(session.benchmarkResults.isEmpty)
         }
+        if !session.benchmarkStatus.isEmpty {
+          Text(session.benchmarkStatus)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
 
-        Section("Results") {
-          ForEach(session.benchmarkResults) { res in
-            VStack(alignment: .leading, spacing: 4) {
-              HStack {
-                Text(res.model.displayName).font(.subheadline.bold())
-                Spacer()
-                Text(String(format: "Avg %.0f ms", res.avgLatencyMs))
-                  .font(.subheadline.monospacedDigit().bold())
-              }
-              Text(String(
-                format: "Load %.0f ms · Min/Max %u–%u ms · RTF %.3f · +%.1f MB (Peak %.1f MB) · %d kt",
-                res.loadMs, res.minLatencyMs, res.maxLatencyMs, res.rtf,
-                res.modelMemoryDeltaMB, res.memoryPeakMB, res.keytermCount
-              ))
-              .font(.caption2.monospacedDigit())
-              .foregroundStyle(.secondary)
+      Section("Results") {
+        ForEach(session.benchmarkResults) { res in
+          VStack(alignment: .leading, spacing: 4) {
+            HStack {
+              Text(res.model.displayName).font(.subheadline.bold())
+              Spacer()
+              Text(String(format: "Avg %.0f ms", res.avgLatencyMs))
+                .font(.subheadline.monospacedDigit().bold())
             }
+            Text(String(
+              format: "Load %.0f ms · Min/Max %u–%u ms · RTF %.3f · +%.1f MB (Peak %.1f MB) · %d kt",
+              res.loadMs, res.minLatencyMs, res.maxLatencyMs, res.rtf,
+              res.modelMemoryDeltaMB, res.memoryPeakMB, res.keytermCount
+            ))
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
           }
         }
       }
-      .navigationTitle("STT Benchmark")
-      .navigationBarTitleDisplayMode(.inline)
+    }
+
+    if embedInNavigationStack {
+      NavigationStack {
+        list
+          .navigationTitle("STT Benchmark")
+          .navigationBarTitleDisplayMode(.inline)
+      }
+    } else {
+      list
     }
   }
 }
