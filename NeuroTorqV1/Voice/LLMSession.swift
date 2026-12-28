@@ -538,7 +538,7 @@ final class LLMSession: ObservableObject {
         snap: store.liveSnapshot,
         ringBuffer: store.ringBuffer,
         recentRides: store.rides,
-        navSnapshot: navigation?.snapshot)
+        navSnapshot: navigation?.currentSnapshot)
     }
     _ = await runSingle(query: query, turnContext: turnCtx)
   }
@@ -588,7 +588,7 @@ final class LLMSession: ObservableObject {
     let navIntent = utilityAnswer == nil ? navigation.flatMap { nav in
       DeterministicIntentRouter.tryNavigationIntent(
         query: trimmed,
-        navSnapshot: nav.snapshot,
+        navSnapshot: nav.currentSnapshot,
         etaDate: nav.etaDate,
         lastSpokenCue: nav.lastSpokenCue?.text)
     } : nil
@@ -741,7 +741,7 @@ final class LLMSession: ObservableObject {
         snap: store.liveSnapshot,
         ringBuffer: store.ringBuffer,
         recentRides: store.rides,
-        navSnapshot: navigation?.snapshot,
+        navSnapshot: navigation?.currentSnapshot,
         poiContext: dynamicPOIContext ?? navigation?.currentPOIPromptBlock())
     }
 

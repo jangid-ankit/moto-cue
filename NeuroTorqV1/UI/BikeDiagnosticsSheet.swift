@@ -3,12 +3,19 @@ import SwiftUI
 struct BikeDiagnosticsSheet: View {
   @ObservedObject var honda: HondaBTUStore
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject private var displayClock: TelemetryDisplayClock
 
   @Environment(\.dismiss) private var dismiss
   @Environment(\.colorScheme) private var colorScheme
   @State private var rawCommandInput = "ATRV"
   @State private var rawCommandOutput = ""
   @State private var isSendingRaw = false
+
+  init(honda: HondaBTUStore, telemetry: TelemetryStore) {
+    self.honda = honda
+    self.telemetry = telemetry
+    self._displayClock = ObservedObject(wrappedValue: telemetry.displayClock)
+  }
 
   private var theme: AppTheme { AppTheme.make(for: colorScheme) }
 
@@ -34,7 +41,7 @@ struct BikeDiagnosticsSheet: View {
   }
 
   private var connectionSummarySection: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
     return Section("OBD2 Link Summary") {
       LabeledContent("Status", value: telemetry.statusMessage)
       if let err = telemetry.errorMessage {
@@ -98,7 +105,7 @@ struct BikeDiagnosticsSheet: View {
   }
 
   private var supportedPidsSection: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
     return Section("Supported PIDs (\(telemetry.supportedPids.count))") {
       let sortedMetrics = telemetry.supportedPids.compactMap { telemetry.metrics[$0] }
       if sortedMetrics.isEmpty {

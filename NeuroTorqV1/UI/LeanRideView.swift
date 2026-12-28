@@ -29,7 +29,7 @@ struct LeanRideView: View {
           rideVoice: rideVoice
         )
 
-        GlanceTelemetryStrip(telemetry: telemetry)
+        GlanceTelemetryStrip(telemetry: telemetry, displayClock: telemetry.displayClock)
 
         FirstRunDownloadBanner(
           app: app,
@@ -171,7 +171,7 @@ private struct CompactBikeHeaderView: View {
     let theme = AppTheme.make(for: colorScheme)
     HStack(spacing: 6) {
       CompactHondaPill(honda: honda)
-      CompactOBD2Pill(telemetry: telemetry)
+      CompactOBD2Pill(telemetry: telemetry, displayClock: telemetry.displayClock)
       Spacer(minLength: 4)
       CompactVoicePhasePill(rideVoice: rideVoice)
     }
@@ -236,6 +236,7 @@ private struct CompactHondaPill: View {
 
 private struct CompactOBD2Pill: View {
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
   @Environment(\.colorScheme) private var colorScheme
 
   private func dotColor(theme: AppTheme) -> Color {
@@ -255,7 +256,7 @@ private struct CompactOBD2Pill: View {
   }
 
   var body: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
     let theme = AppTheme.make(for: colorScheme)
     Button {
       if telemetry.connectingDeviceId != nil {
@@ -348,10 +349,11 @@ private struct CompactVoicePhasePill: View {
 
 private struct GlanceTelemetryStrip: View {
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
   @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
     let theme = AppTheme.make(for: colorScheme)
     if telemetry.connectedDeviceId != nil {
       let rpmText = telemetry.metrics[0x0C]?.numericValue.map { "\(Int($0.rounded()))" } ?? "—"

@@ -32,6 +32,9 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
   private var _cancelGeneration: UInt64 = 0
 
   private static let initBackendOnce: Void = {
+    // Skip ggml-metal's periodic MTLResidencySet keep-alive timer (`___ggml_metal_rsets_init_block_invoke`),
+    // which otherwise polls continuously (~1.1–2.3% CPU on A18) even when running CPU-only or locked.
+    setenv("GGML_METAL_NO_RESIDENCY", "1", 1)
     llama_backend_init()
   }()
 

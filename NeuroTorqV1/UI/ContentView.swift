@@ -70,6 +70,17 @@ struct ContentView: View {
           .tag(4)
       }
     }
+    .onAppear {
+      app.navigation.setNavTabVisible(selectedTab == 1 && !showLiveConsole)
+      app.navigation.setConsoleNavVisible(showLiveConsole)
+    }
+    .onChange(of: selectedTab) { _, tab in
+      app.navigation.setNavTabVisible(tab == 1 && !showLiveConsole)
+    }
+    .onChange(of: showLiveConsole) { _, open in
+      app.navigation.setConsoleNavVisible(open)
+      app.navigation.setNavTabVisible(selectedTab == 1 && !open)
+    }
     .onChange(of: developerLabEnabled) { _, enabled in
       if !enabled && selectedTab >= 3 {
         selectedTab = 0

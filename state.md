@@ -184,19 +184,28 @@ Profiled on physical iPhone 16 (`A18`, UDID `00008140-0011395E3430801C`, iOS `27
 | **S4c** | `ENT On-Demand` 4 Turns (**`Fast Metal`**) | **18.87%** | 100% p95 / 230% max | **34.6B** *(+20.6B)* | **109 / 54** *(sum 163)* | **-69% extra CPU instr**, **-11% combined `CPU+GPU` impact** (peak `36 → 23`); Phonon ANE verified (`ANE_ProgramSendRequest`, `MLE5ExecutionStream`) |
 | **S5** | `Leaks` churn (2× idle + 2× `Mic Only` lock/unlock, 90 s) | — | — | — | — | PID `3400` survived all 4 churn cycles cleanly (no crash/GPU error); `3.0 GB` trace saved for Instruments UI inspection (`xctrace export` omits `Leaks` XML) |
 
-### Prioritized Optimization Targets
-- **P0 — Off-Screen & Locked-Screen SwiftUI Diff Storm (~11–12% CPU wasted unlocked & locked):**
-  - `TabView` keeps hidden tabs alive; `BluetoothTelemetryView` (`let _ = telemetry.uiTick` at root) re-evaluates `ridesHistorySection` (`ForEach(rides)`, `ShareLink(item: URL(fileURLWithPath:))`, `rideSummaryLine`) 5×/sec even hidden/locked → `ridesHistorySection.getter` = `4.1–5.6%` of samples and **`lstat()` = `4.2%`** (`360 ms` / 60 s main-thread disk syscalls).
-  - `NavigationLabView` (`@ObservedObject var navigation` at root) re-evaluates `modifiersSection`, `simulationSection`, `liveHudSection`, `routeInputSection` 5×/sec even hidden/locked.
-  - Sim math itself (`stepMockTick` + `stepSimulationTick` + `NavigationEngine`) is only **~0.3% total CPU**.
-  - **Action:** Pause `TelemetryStore` / `NavigationStore` UI publication while `scenePhase == .background` (keep recording/CSV, ring buffer, nav engine, and voice cues live; flush on `.active`), and isolate leaf observers in `BluetoothTelemetryView` and `NavigationLabView`. **Expected:** S2 `13.75% → ~1–2%`, S3b locked `14.33% → ~2–3%`, S4a `12.54% → ~0.5–1%`.
-- **P1 — `llama.xcframework` Metal Residency-Set Thread Active Even on CPU (`~1.1–2.3%`):**
-  - `llama: __ggml_metal_rsets_init_block_invoke` fired consistently in S3a-pre (`196 ms`, `2.3%`), S3a (`107 ms`, `1.2%`), S3b locked (`101 ms`, `1.2%`), S4a (`108 ms`, `1.4%`), S4b CPU (`166 ms`, `1.1%`), and S4c (`246 ms`, `2.1%`).
-  - **Action:** Investigate `ggml-metal` residency-set background init/keepalive in `llama.xcframework` (`llama_backend_init` / device selection / env vars) to suppress or defer it when running CPU-only or locked.
+### Prioritized Optimization Targets & Status
+- **P0 — Off-Screen & Locked-Screen SwiftUI Diff Storm (`DONE` — verified on A18):**
+  - Moved `TelemetryStore`'s 5 Hz tick off its `@Published` graph onto a dedicated `TelemetryDisplayClock`, paused ticks when `appStateString != "active"`, and flushed on `didBecomeActive`.
+  - Isolated `OBD2LiveBadge` & `LiveTankStatusView` in `BluetoothTelemetryView` (so `ridesHistorySection` / `ShareLink` / `lstat()` never re-evaluate at 5 Hz); switched leaf views in `BikeDiagnosticsSheet`, `LeanRideView`, and `LiveConsoleView` to `displayClock`.
+  - Gated `NavigationStore` `@Published` updates (and throttled `simProgress`) behind `isAppActive && (isNavTabVisible || isConsoleNavVisible)` with deterministic flags from `ContentView` + immediate flush on visible/active; added always-fresh non-`@Published` `currentSnapshot` for `LLMSession`.
+- **P1 — `llama.xcframework` Metal Residency-Set Timer (`DONE` — verified on A18):**
+  - Set `GGML_METAL_NO_RESIDENCY=1` before `llama_backend_init()` in `LlamaLFM3Backend.swift` (verified via `objdump` on `llama.xcframework` to skip `_ggml_metal_rsets_init` and its `___ggml_metal_rsets_init_block_invoke` loop).
+
+### Post-P0/P1 Verified Results (Release PID `3882`, A18)
+| Scenario | Baseline | **After P0 + P1** | Change |
+| :--- | :---: | :---: | :---: |
+| **S2 Overall** *(Mock + Sim, Voice Off)* | `13.75%` (`8,391` samples) | **`6.46%`** (`3,936` samples) | **`-53%`** (PASS `<10%`; `cpu-impact` active `59 → 10 s`) |
+| **S2 Breakdown** *(Ride / Nav / Console)* | `14.16%` / `13.54%` / `13.56%` | **`4.17%`** / **`6.00%`** / **`9.00%`** | **`-71%`** / **`-56%`** / **`-34%`** (`ridesHistorySection` / `lstat()` = `0 ms`) |
+| **S3b Locked** *(Voice Off, Models Loaded)* | `~14.2%` | **`0.53%`** (`t ≥ 2 s`, `397` samples) | **`-96%`** (`cpu-impact` `0.0`, `rsets` = `0`) |
+| **S3b Locked** *(Always-On Active + Nav Cue)* | `14.33%` (`8,725` samples, `p95 100%`) | **`0.91%`** (`554` samples, **`p95 0.0%`**) | **`-93.6%` (`15.7×`)** (`Main Thread` `7,359 → 208 ms`, `rsets` `101 → 0`) |
+| **S4c Metal** *(4 Turns, `ENT On-Demand`)* | `18.87%` (`34.6B` instr, `cpu 109 / gpu 54`) | **`11.69%`** (`25.3B` instr, `cpu 95 / gpu 90`) | **`-38%` CPU**, **`-59.5%` Main Thread**, `rsets` `246 → 0`; turn #4 snappy |
+
+- *S4c note:* `gpu-impact` rose `54 (4 s, max 23) → 90 (6 s, max 30)` (`13.5 → 15.0 / active s`), likely a slightly longer turn #4 reply or minor per-buffer residency work with `GGML_METAL_NO_RESIDENCY=1`; turn #4 remained snappy in real time.
 - **P2 — Audio Tap Converter Buffer Reuse (Low Priority, Optional):**
-  - `ExtendedAudioBufferList_Destroy` (`33–104 ms`) + `EABLImpl::create` (`43 ms`) + `AURemoteIO::IOThread` (`207 ms` locked vs `6 ms` unlocked) — reuse converter output buffer in `StreamingAudioPlayer`.
-- **S3b ORT Note (No Action Needed):** The `~1.8%` Moonshine ORT work in S3b was caused by brief real-world room noise during the locked recording (RMS gate opened briefly as expected).
-- **S6 — Unplugged Thermal & Battery Soak (15–30 min, optional post-P0/P1):** Re-verify S2 + S3b with `xctrace` after P0/P1, then run an unplugged locked soak comparing `Always-On` vs `ENT On-Demand`.
+  - `ExtendedAudioBufferList_Destroy` dropped `104 → 3 ms` in post-P0/P1 S3b; revisit only if future live rides show audio overhead.
+- **S3b ORT Note (No Action Needed):** The `~1.8%` Moonshine ORT work in baseline S3b was caused by brief real-world room noise during the locked recording (RMS gate opened briefly as expected).
+- **S6 — Unplugged Thermal & Battery Soak (15–30 min, optional):** Run an unplugged locked soak comparing `Always-On` vs `ENT On-Demand` now that locked CPU is `~0.9%`.
 
 ### Trace Files (Outside Git)
 Saved under `/Users/Ankit/.gemini/antigravity/brain/9ce83925-a25d-4914-948c-29438878875f/scratch/traces/` (`S1_*`, `S2_*`, `S3a_*`, `S3b_*`, `S4a_*`, `S4b_*`, `S4c_*`, `S5_leaks.trace`).

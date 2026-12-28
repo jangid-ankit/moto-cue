@@ -275,7 +275,7 @@ struct LiveConsoleView: View {
 
           Spacer(minLength: 6)
 
-          ConsoleTopControlsView(telemetry: telemetry, palette: palette)
+          ConsoleTopControlsView(telemetry: telemetry, displayClock: telemetry.displayClock, palette: palette)
         }
 
         // 5s unlock Metal switch prompt (sits in layout flow so top controls stay tappable)
@@ -285,13 +285,14 @@ struct LiveConsoleView: View {
         ConsoleAltRouteBannerView(navigation: navigation, palette: palette)
 
         // 24-Segment Progressive RPM Shift Bar
-        ConsoleRPMBarView(telemetry: telemetry, palette: palette)
+        ConsoleRPMBarView(telemetry: telemetry, displayClock: telemetry.displayClock, palette: palette)
 
         // Hero Split (Responsive height so nav strip never clips)
         GeometryReader { geo in
           HStack(spacing: 0) {
             ConsoleSpeedView(
               telemetry: telemetry,
+              displayClock: telemetry.displayClock,
               navigation: navigation,
               availableHeight: geo.size.height,
               palette: palette
@@ -306,6 +307,7 @@ struct LiveConsoleView: View {
 
             ConsoleEconomyBlock(
               telemetry: telemetry,
+              displayClock: telemetry.displayClock,
               navigation: navigation,
               availableHeight: geo.size.height,
               palette: palette
@@ -320,7 +322,7 @@ struct LiveConsoleView: View {
         ConsoleNavStripView(navigation: navigation, palette: palette)
 
         // Bottom Trip Strip + Reset
-        ConsoleTripBarView(telemetry: telemetry, palette: palette)
+        ConsoleTripBarView(telemetry: telemetry, displayClock: telemetry.displayClock, palette: palette)
       }
       .padding(.horizontal, 16)
       .padding(.top, 8)
@@ -482,6 +484,7 @@ private struct ConsoleVoiceChip: View {
 
 private struct ConsoleTopControlsView: View {
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
   let palette: ConsoleClusterPalette
   @Environment(\.colorScheme) private var colorScheme
 
@@ -497,7 +500,7 @@ private struct ConsoleTopControlsView: View {
   }
 
   var body: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
     let connected = telemetry.connectedDeviceId != nil
     let isMock = telemetry.isMockMode
     let isRecording = telemetry.isRecording
@@ -618,10 +621,11 @@ private struct ConsoleAltRouteBannerView: View {
 
 private struct ConsoleRPMBarView: View {
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
   let palette: ConsoleClusterPalette
 
   var body: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
     let rpm = telemetry.connectedDeviceId != nil ? telemetry.ringBuffer.getLatest()?.rpm : nil
     let litBars = ConsoleClusterMath.litRpmBars(for: rpm)
     let rpmText = rpm.map { Int($0.rounded()).formatted() } ?? "—"
@@ -669,12 +673,13 @@ private struct ConsoleRPMBarView: View {
 
 private struct ConsoleSpeedView: View {
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
   @ObservedObject var navigation: NavigationStore
   let availableHeight: CGFloat
   let palette: ConsoleClusterPalette
 
   var body: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
     let reading = ConsoleClusterMath.resolveSpeed(
       ecuConnected: telemetry.connectedDeviceId != nil,
       ecuSpeedKmh: telemetry.ringBuffer.getLatest()?.speedKmh,
@@ -716,12 +721,13 @@ private struct ConsoleSpeedView: View {
 
 private struct ConsoleEconomyBlock: View {
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
   @ObservedObject var navigation: NavigationStore
   let availableHeight: CGFloat
   let palette: ConsoleClusterPalette
 
   var body: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
     let latest = telemetry.connectedDeviceId != nil ? telemetry.ringBuffer.getLatest() : nil
     let kmpl = latest?.kmpl
     let fuelLh = latest?.fuelRateLh
@@ -1080,10 +1086,11 @@ private struct ConsoleVoiceCaptionView: View {
 
 private struct ConsoleTripBarView: View {
   @ObservedObject var telemetry: TelemetryStore
+  @ObservedObject var displayClock: TelemetryDisplayClock
   let palette: ConsoleClusterPalette
 
   var body: some View {
-    let _ = telemetry.uiTick
+    let _ = displayClock.tick
     let trip = telemetry.tripDisplay
 
     VStack(spacing: 0) {

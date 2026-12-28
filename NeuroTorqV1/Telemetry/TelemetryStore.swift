@@ -67,6 +67,13 @@ struct TripStatsAccumulator: Equatable, Sendable {
   }
 }
 
+/// Separate observable clock for 5 Hz live telemetry UI refreshes so root tab views
+/// (e.g. `BluetoothTelemetryView` and its `ridesHistorySection`) never re-evaluate on ticks.
+@MainActor
+final class TelemetryDisplayClock: ObservableObject {
+  @Published fileprivate(set) var tick = 0
+}
+
 @MainActor
 final class TelemetryStore: ObservableObject {
   @Published private(set) var bleState: String = "unknown"
@@ -116,8 +123,8 @@ final class TelemetryStore: ObservableObject {
     }
   }
 
-  /// Throttled UI refresh tick (~5 Hz) while live telemetry views are visible.
-  @Published private(set) var uiTick = 0
+  /// Throttled UI refresh clock (~5 Hz) observed only by live telemetry leaf views.
+  let displayClock = TelemetryDisplayClock()
   var isTelemetryScreenVisible = false
   private var telemetryVisibilityCount = 0
 
@@ -194,7 +201,7 @@ final class TelemetryStore: ObservableObject {
 
   func resetTripStats() {
     tripStats.reset()
-    uiTick &+= 1
+    displayClock.tick &+= 1
   }
 
   var liveSnapshot: LiveContextSnapshot {
@@ -301,7 +308,7 @@ final class TelemetryStore: ObservableObject {
     didMutateFuelTank = true
     fuelTank.remainingL = fuelTank.capacityL
     fuelTank.lastRefillAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-    uiTick &+= 1
+    displayClock.tick &+= 1
     let state = PersistedAppState(fuelTank: fuelTank, lastAdapter: lastAdapter)
     Task { await storage.saveAppState(state) }
   }
@@ -379,7 +386,9 @@ final class TelemetryStore: ObservableObject {
     sweepHz = 5.0
     cmdRateHz = 5.0
     ingestLiveSample(nowMs: now)
-    maybeBumpUiTick(nowMs: now)
+    if appStateString == "active" {
+      maybeBumpUiTick(nowMs: now)
+    }
   }
 
   // MARK: - Private
@@ -397,7 +406,7 @@ final class TelemetryStore: ObservableObject {
     for r in recoveredRides { mergedById[r.id] = r }
     for r in rides { mergedById[r.id] = r }
     rides = mergedById.values.sorted { $0.startedAtMs > $1.startedAtMs }
-    uiTick &+= 1
+    displayClock.tick &+= 1
     manager.refresh()
   }
 
@@ -428,6 +437,9 @@ final class TelemetryStore: ObservableObject {
           guard let self else { return }
           self.appStateString = "active"
           self.manager.setAppContext(appState: "active", screenAwake: self.keepScreenAwake)
+          if self.isTelemetryScreenVisible {
+            self.displayClock.tick &+= 1
+          }
         }
       },
       center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
@@ -491,7 +503,7 @@ final class TelemetryStore: ObservableObject {
       }
     }
     if becameConnected || becameDisconnected {
-      uiTick &+= 1
+      displayClock.tick &+= 1
     }
   }
 
@@ -647,12 +659,12 @@ final class TelemetryStore: ObservableObject {
     lastFuelRateLh = nil
     activeRideRpmSum = 0
     activeRideRpmCount = 0
-    uiTick &+= 1
+    displayClock.tick &+= 1
   }
 
   private func maybeBumpUiTick(nowMs: Int64) {
-    guard isTelemetryScreenVisible, (nowMs - lastUiEmitMs) >= Self.uiThrottleMs else { return }
+    guard appStateString == "active", isTelemetryScreenVisible, (nowMs - lastUiEmitMs) >= Self.uiThrottleMs else { return }
     lastUiEmitMs = nowMs
-    uiTick &+= 1
+    displayClock.tick &+= 1
   }
 }

@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import UIKit
 
 /// Holds at most one non-critical deferred navigation cue with a short TTL so stale
 /// announcements never blurt out long after a voice turn or Ride Voice stop.
@@ -87,6 +88,9 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   @Published private(set) var apiKeySource: NavigationAPIKeySource = .missing
 
   @Published private(set) var snapshot: NavigationSnapshot = .inactive
+  /// Always-fresh navigation snapshot (updated even while backgrounded or when Nav UI is hidden)
+  /// so voice Fast-Path and LLM context stay accurate with zero SwiftUI `@Published` churn.
+  var currentSnapshot: NavigationSnapshot { latestSnapshot }
   @Published private(set) var currentStepIndex: Int = 0
   @Published private(set) var totalSteps: Int = 0
   @Published private(set) var currentStepInstruction: String = "No active route"
@@ -168,6 +172,17 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
 
   private var simTimer: Timer?
   private var watchdogTimer: Timer?
+  private var isAppActive = UIApplication.shared.applicationState == .active
+  private var isNavTabVisible = false
+  private var isConsoleNavVisible = false
+  private var latestSnapshot: NavigationSnapshot = .inactive
+  private var pendingUiUpdate: NavigationUpdateResult?
+  private var pendingSimProgress: Double?
+  private var lifecycleObservers: [NSObjectProtocol] = []
+
+  private var isNavigationUIVisible: Bool {
+    isAppActive && (isNavTabVisible || isConsoleNavVisible)
+  }
 
   private static let maxCueLogCount = 50
   private static let uiThrottleSec: TimeInterval = 0.25
@@ -191,6 +206,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     self.locationManager.distanceFilter = 5
     self.locationAuthStatus = locationManager.authorizationStatus
     refreshAPIKeyStatus()
+    installLifecycleObservers()
   }
 
   deinit {
@@ -200,6 +216,56 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     trafficRefreshTask?.cancel()
     locationManager.stopUpdatingLocation()
     locationManager.delegate = nil
+    for obs in lifecycleObservers {
+      NotificationCenter.default.removeObserver(obs)
+    }
+  }
+
+  func setNavTabVisible(_ visible: Bool) {
+    guard isNavTabVisible != visible else { return }
+    isNavTabVisible = visible
+    if isNavigationUIVisible {
+      flushPendingUiUpdate()
+    }
+  }
+
+  func setConsoleNavVisible(_ visible: Bool) {
+    guard isConsoleNavVisible != visible else { return }
+    isConsoleNavVisible = visible
+    if isNavigationUIVisible {
+      flushPendingUiUpdate()
+    }
+  }
+
+  private func installLifecycleObservers() {
+    let center = NotificationCenter.default
+    lifecycleObservers = [
+      center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          self.isAppActive = true
+          if self.isNavigationUIVisible {
+            self.flushPendingUiUpdate()
+          }
+        }
+      },
+      center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          self?.isAppActive = false
+        }
+      },
+    ]
+  }
+
+  private func flushPendingUiUpdate() {
+    if let p = pendingSimProgress {
+      pendingSimProgress = nil
+      if abs(simProgress - p) >= 0.0005 { simProgress = p }
+    }
+    if let pending = pendingUiUpdate {
+      pendingUiUpdate = nil
+      publishUpdate(pending, forceUI: true)
+    }
   }
 
   // MARK: - API Key & Location Permissions
@@ -335,6 +401,9 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     activeRouteSummary = ""
     pendingAlternate = nil
     cancelPendingAndResetSpeakingCue(notifyHandler: true)
+    latestSnapshot = .inactive
+    pendingUiUpdate = nil
+    pendingSimProgress = nil
     snapshot = .inactive
     currentStepIndex = 0
     totalSteps = 0
@@ -753,7 +822,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     remainingDurationSec = indexed.totalDurationSec
     etaDate = Date().addingTimeInterval(indexed.totalDurationSec)
     distanceToNextStepM = indexed.steps.first?.distanceMeters ?? indexed.totalDistanceM
-    snapshot = NavigationSnapshot(
+    let initialSnapshot = NavigationSnapshot(
       active: true,
       dest: String(destinationLabel.prefix(36)),
       etaMin: max(0, Int((indexed.totalDurationSec / 60.0).rounded())),
@@ -764,6 +833,8 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       onFlyover: false,
       altSaveMin: 0
     )
+    latestSnapshot = initialSnapshot
+    snapshot = initialSnapshot
 
     if !wasNavigating {
       onNavigationActiveChanged?(true)
@@ -780,7 +851,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     guard isSimulating, simPlaying, var driver = simDriver else { return }
     let fix = driver.step(dt: Self.simTickIntervalSec, timestamp: Date())
     simDriver = driver
-    simProgress = fix.progressFraction
+    pendingSimProgress = fix.progressFraction
     applyLocationFix(NavigationLocationInput(
       coordinate: fix.coordinate,
       speedMps: fix.speedMps,
@@ -812,9 +883,22 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   }
 
   private func publishUpdate(_ u: NavigationUpdateResult, forceUI: Bool) {
+    latestSnapshot = u.snapshot
+    guard isNavigationUIVisible else {
+      pendingUiUpdate = u
+      return
+    }
     let now = Date()
     guard forceUI || now.timeIntervalSince(lastUiUpdateAt) >= Self.uiThrottleSec else { return }
     lastUiUpdateAt = now
+    pendingUiUpdate = nil
+
+    if let p = pendingSimProgress {
+      pendingSimProgress = nil
+      if abs(simProgress - p) >= 0.002 || p == 0 || p >= 1 {
+        simProgress = p
+      }
+    }
 
     if snapshot != u.snapshot { snapshot = u.snapshot }
     if currentStepIndex != u.currentStepIndex { currentStepIndex = u.currentStepIndex }
