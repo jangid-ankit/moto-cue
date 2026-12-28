@@ -1,116 +1,104 @@
-# Developer Guide (`dev.md`)
+# NeuroTorq — Development & Operations Guide
 
-Guide for setting up, building, testing, and extending **`neurotorq-ai-v1`** — a pure-Swift iOS motorcycle riding voice assistant combining on-device speech/LLM/TTS, native CoreBluetooth telemetry (OBD2 + Honda CB350RS handlebar `ENT` switch), and turn-by-turn navigation.
-
-For current session status, profiling benchmarks, and roadmap context, see [`state.md`](state.md). For a quick architectural summary, see [`README.md`](README.md).
+Reproducible setup, signing, build/test commands, desk simulation, profiling, and troubleshooting. For AI coding agent operating rules and critical invariants, see [`AGENTS.md`](AGENTS.md). For system structure, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 
-## 1. System Requirements & Platforms
+## 1. System Requirements
 
 | Requirement | Supported / Notes |
-| :--- | :--- |
-| **Host OS** | macOS (`arm64` / Apple Silicon recommended; verified on macOS with Xcode `27.3` / `27C47`). |
-| **IDE / Toolchain** | Xcode with iOS SDK (`Swift 5.0` language mode; `xcodegen` is **not** used). Full `wholemodule` Release builds emit Swift 6 concurrency-readiness warnings only for untouched `lock()`/`unlock()` calls in `MoonshineTTSBackend.swift` and `PhononTTSBackend.swift`. |
-| **Target Platform** | **iOS `17.0+`** physical iPhone (**Simulator is not supported** — `Frameworks/llama.xcframework` contains only `ios-arm64` and `macos-arm64_x86_64`, with no `ios-arm64-simulator` slice). |
-| **Recommended Device** | iPhone with 8 GB RAM and Neural Engine (developed/verified on iPhone 16 / `A18`, iOS `27.3.1`). Increased memory limit entitlement (`com.apple.developer.kernel.increased-memory-limit`) is enabled. |
-| **Apple Signing** | Apple Developer account (free or paid team) capable of signing for a physical iPhone with the entitlements in `NeuroTorqV1/NeuroTorqV1.entitlements`. |
-| **Hardware (Optional)** | ELM327 BLE OBD2 adapter + Honda CB350RS BTU handlebar controller. **Not required for desk dev** — the app includes Mock OBD2 (`~5 Hz`), Simulated GPS playback, and on-screen simulated `ENT` taps. |
-| **Network (First Run & Nav)** | Required to download on-device STT/LLM/TTS models into app storage and to call Google Routes API v2 / Places API (New). Core voice + OBD2 + telemetry work offline once models are cached. |
+|---|---|
+| Host OS | macOS (`arm64` / Apple Silicon recommended; verified with Xcode `27.3` / `27C47`). |
+| IDE / Toolchain | Xcode with iOS SDK (`Swift 5.0` language mode; `xcodegen` is **not** used). Full `wholemodule` Release builds currently emit Swift 6 concurrency-readiness warnings only for untouched `lock()`/`unlock()` calls in `MoonshineTTSBackend.swift` and `PhononTTSBackend.swift`. |
+| Target Platform | **iOS `17.0+` physical iPhone required.** The installed `Frameworks/llama.xcframework` contains `ios-arm64` + `macos-arm64_x86_64` with **no `ios-arm64-simulator` slice**. |
+| Recommended Device | iPhone with 8 GB RAM and Neural Engine (profiled on iPhone 16 / `A18`, iOS `27.3.1`). `com.apple.developer.kernel.increased-memory-limit` is enabled. |
+| Apple Signing | Developer team capable of signing the entitlements in `NeuroTorqV1/NeuroTorqV1.entitlements` (free or paid). |
+| Optional Hardware | ELM327 BLE OBD2 adapter + Honda CB350RS BTU. Not required for desk dev (Mock OBD2, Simulated GPS, and simulated `ENT` taps are built in). |
+| Network | Required for first-run model downloads and Google Routes v2 / Places (New) REST calls. Core voice + OBD2 work offline once models are cached. |
 
 ---
 
-## 2. Dependencies
+## 2. Dependencies & Pinned Versions
 
-### Swift Package Manager (resolved automatically by Xcode)
-Pinned in `NeuroTorqV1.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`:
+### Swift Package Manager (`Package.resolved`)
 - **`MoonshineVoice`** (`https://github.com/moonshine-ai/moonshine-swift.git` @ `0.1.6`) — streaming on-device STT (`small-streaming-en`, ORT single-threaded CPU).
 - **`FluidAudio`** (`https://github.com/FluidInference/FluidAudio.git` @ `0.18.8`) — on-device TTS (`Phonon 31m`, Apple Neural Engine `fp16Fused`).
 
-### Binary Framework (NOT committed to Git)
-- **`Frameworks/llama.xcframework`** (`llama.cpp` `b13721`, Embed & Sign) — ignored via `.gitignore`.
-  - Required slices: `ios-arm64` (and optionally `macos-arm64_x86_64`).
-  - Place it at:
-    ```text
-    Frameworks/llama.xcframework
-    ```
-  - Without this framework, the project will not build. Run `./scripts/setup-llama.sh` to download the pinned `llama.cpp` `b13721` release zip, verify its SHA-256, extract `Frameworks/llama.xcframework`, and confirm the `ios-arm64` slice contains `GGML_METAL_NO_RESIDENCY` / `ggml_metal_rsets_init`.
+### Binary Framework (gitignored)
+- **`Frameworks/llama.xcframework`** (`llama.cpp` **`b13721`**, Embed & Sign).
+- Upstream archive pinned in [`scripts/setup-llama.sh`](scripts/setup-llama.sh):
+  - `llama-b13721-xcframework.zip` (`sha256: 3028175c92adbabddf5838077d7ae15b2b970dbab0a6e6fc2aead3c74c92a4cf`).
 
-### On-Device Models (downloaded at runtime on the iPhone)
-- **STT:** `Moonshine` `small-streaming-en` (cached via `AssetDownloader` / `ModelCache`).
+### Runtime On-Device Models (downloaded on iPhone)
+- **STT:** `Moonshine` `small-streaming-en` (cached via `ModelCache`).
 - **LLM:** `LFM3-1.7B-QAD-Q4_0.gguf` (`~1.05 GB`) or `LFM3-1.7B-Q4_K_M.gguf` (`~1.10 GB`) from Hugging Face (`LiquidAI/LFM3-1.7B-GGUF`), saved to `Documents/Models/`. Optional built-in fallback: Apple `FoundationModels` on supported OS/devices.
-- **TTS:** `Phonon 31m` (`ANE fp16Fused`, voice `en_us_Easton`) downloaded/cached via `FluidAudio`.
+- **TTS:** `Phonon 31m` (`ANE fp16Fused`, default voice `en_us_Easton`) downloaded/cached via `FluidAudio`.
 
 ---
 
 ## 3. First-Time Setup
 
-### Step 1: Clone & install `llama.xcframework`
+### Step 1: Clone & Install `llama.xcframework`
 ```sh
 git clone <your-repo-url> neurotorq-ai-v1
 cd neurotorq-ai-v1
-./scripts/setup-llama.sh           # Downloads b13721, verifies SHA-256 & symbols
-./scripts/setup-llama.sh --verify-only
+./scripts/setup-llama.sh               # Downloads b13721, verifies SHA-256 & Metal symbols
+./scripts/setup-llama.sh --verify-only # Verifies existing Frameworks/llama.xcframework
+./scripts/setup-llama.sh --force       # Re-downloads and replaces existing copy
 ```
+`setup-llama.sh` confirms `Info.plist`, the `ios-arm64` slice, and presence of `GGML_METAL_NO_RESIDENCY` / `ggml_metal_rsets_init`.
 
-### Step 2: Configure Signing & Bundle ID
-Open `NeuroTorqV1.xcodeproj` in Xcode (or edit build settings if forking):
-- Current project defaults:
-  - `PRODUCT_BUNDLE_IDENTIFIER`: `com.ankit.neurotorq` (test target: `com.ankit.NeuroTorqV1Tests`)
-  - `DEVELOPMENT_TEAM`: `535MB94MSY`
-  - `CODE_SIGN_STYLE`: `Automatic`
-  - Entitlements: `NeuroTorqV1/NeuroTorqV1.entitlements` (`com.apple.developer.kernel.increased-memory-limit`, `keychain-access-groups: $(AppIdentifierPrefix)com.ankit.neurotorq`)
-- **If building under your own Apple account/fork:**
-  1. Change `DEVELOPMENT_TEAM` to your team ID.
-  2. Change `PRODUCT_BUNDLE_IDENTIFIER` (and the `keychain-access-groups` entry in `NeuroTorqV1.entitlements`) if `com.ankit.neurotorq` is unavailable.
-  3. **If you are the original owner:** keep `com.ankit.neurotorq` unchanged so existing Honda BTU Keychain pairing is preserved.
-  4. Enable Developer Mode on your iPhone and trust the developer certificate if needed.
+### Step 2: Signing, Bundle ID & Entitlements
+Project defaults in `NeuroTorqV1.xcodeproj`:
+- `PRODUCT_BUNDLE_IDENTIFIER`: `com.ankit.neurotorq` (test target: `com.ankit.NeuroTorqV1Tests`)
+- `DEVELOPMENT_TEAM`: `<YOUR_TEAM_ID>` (currently configured for the project owner's team in Xcode project settings)
+- `CODE_SIGN_STYLE`: `Automatic`
+- Entitlements (`NeuroTorqV1/NeuroTorqV1.entitlements`):
+  - `com.apple.developer.kernel.increased-memory-limit = true`
+  - `keychain-access-groups = $(AppIdentifierPrefix)com.ankit.neurotorq`
 
-### Step 3: Configure Google Maps API Key (for Navigation & Address Search)
-The app uses **direct `URLSession` REST calls** (no Google Maps/Places SDK) to:
-- **Routes API v2** (`routes.googleapis.com`) — turn-by-turn `TWO_WHEELER` routing
-- **Places API (New)** (`places.googleapis.com`) — destination **Autocomplete**, **Place Details**, and **Search Along Route**
+If building under a fork/different Apple account:
+1. Change `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` (plus the matching `keychain-access-groups` entry in `NeuroTorqV1.entitlements`).
+2. Original owner: keep `com.ankit.neurotorq` unchanged so Honda BTU Keychain pairing is preserved.
+3. Enable **Developer Mode** on the physical iPhone and trust the signing certificate.
 
-Enable **both** `Routes API` and `Places API (New)` on your Google Cloud API key. Restrict the key to your iOS Bundle ID (default: `com.ankit.neurotorq`). Note that the in-app sheet (**Routes API Key**) and build variable (`GOOGLE_ROUTES_API_KEY`) retain the legacy name for compatibility, even though this single key powers **both** APIs. `GooglePlacesClient` also defaults autocomplete to `languageCode: "en-IN"` and `includedRegionCodes: ["IN"]` (update if testing outside India).
+### Step 3: Google API Key (Navigation & Places)
+Direct `URLSession` REST calls require **both** APIs enabled on one Google Cloud key, restricted to your iOS Bundle ID:
+- **Routes API** (`routes.googleapis.com`) — `TWO_WHEELER` turn-by-turn routing.
+- **Places API (New)** (`places.googleapis.com`) — Autocomplete, Place Details, and Search Along Route.
 
-You have two ways to supply the key:
-1. **In-app (recommended for testing):** Open the **Nav** tab → tap the key icon (top right) → paste your key. It is stored securely in iOS Keychain under service `NeuroTorq.Navigation` (separate from Honda pairing under `NeuroTorq.HondaBTU`).
+Supply the key in either way (legacy identifier `GOOGLE_ROUTES_API_KEY` / **Routes API Key** sheet powers **both** APIs):
+1. **In-app (recommended):** **Nav → key icon** → save to Keychain service `NeuroTorq.Navigation` (separate from `NeuroTorq.HondaBTU`).
 2. **Build-time config (optional):**
    ```sh
    cp Config/Local.xcconfig.example Config/Local.xcconfig
-   # Edit Config/Local.xcconfig:
-   # GOOGLE_ROUTES_API_KEY = <your-key>
+   # Set: GOOGLE_ROUTES_API_KEY = <YOUR_GOOGLE_API_KEY>
    ```
-   `Config/Secrets.xcconfig` uses `#include? "Local.xcconfig"`, so clean checkouts build safely without it. **`Config/Local.xcconfig` is gitignored — never commit real API keys.**
+   `Config/Secrets.xcconfig` uses `#include? "Local.xcconfig"` so clean checkouts build without it. Never commit `Config/Local.xcconfig`.
 
-### Step 4: Permissions & Background Modes
-Already declared in `NeuroTorqV1/Info.plist`:
-- **Usage strings:** Bluetooth (`Always` & `Peripheral`), Location (`When In Use` & `Always And When In Use`), Microphone.
-- **Background modes:** `bluetooth-central`, `audio`, `voip`, `location`.
-- **File Sharing:** `UIFileSharingEnabled = YES` (recorded ride CSVs are accessible via the iOS Files app and `ShareLink` in the **Bike & Rides** tab).
+Note: `GooglePlacesClient` defaults autocomplete to `languageCode: "en-IN"` and `includedRegionCodes: ["IN"]` (update if testing outside India).
+
+### Step 4: Permissions & Background Modes (`NeuroTorqV1/Info.plist`)
+- Usage strings: Bluetooth (`Always`, `Peripheral`), Location (`When In Use`, `Always And When In Use`), Microphone.
+- Background modes: `bluetooth-central`, `audio`, `voip`, `location`.
+- `UIFileSharingEnabled = YES` (ride CSVs under `Documents/neurotorq/rides/` are visible in the iOS Files app and via `ShareLink`).
 
 ---
 
 ## 4. Build, Install & Test Commands
 
-Run all commands from the repository root. Prefer `./scripts/dev.sh` so SF Symbol checks, `llama.xcframework` verification, and Release restoration happen automatically:
+Use [`scripts/dev.sh`](scripts/dev.sh) from the repo root (auto-detects a single connected physical iPhone, or set `NEUROTORQ_UDID=<DEVICE_UDID>`):
 
 ```sh
-# 1. List connected physical/simulated devices
-./scripts/dev.sh devices
-
-# 2. Fast compile check + xcframework verify + iOS 17 SF Symbol audit (~6 s, no signing)
-./scripts/dev.sh check
-
-# 3. Run unit test suite (unlocked physical iPhone) AND immediately restore Release
-#    (or run './scripts/dev.sh test' alone — it prints a loud Debug-installed warning)
-./scripts/dev.sh verify
-
-# 4. Signed Release build + install on physical iPhone (recommended for rides & profiling)
-./scripts/dev.sh release
+./scripts/dev.sh devices    # List connected physical/simulated devices
+./scripts/dev.sh symbols    # Audit UI SF Symbols for iOS 17.0+ compatibility
+./scripts/dev.sh check      # Verify llama.xcframework + SF Symbols + Debug build-for-testing (~6–15 s, no phone)
+./scripts/dev.sh verify     # Symbols + XCTests + automatic signed Release reinstall
+./scripts/dev.sh release    # Build & install signed Release only (retries once on transient CoreDevice 1011)
+./scripts/dev.sh test       # XCTests only (prints warning: leaves Debug installed)
 ```
 
-Equivalent raw `xcodebuild` commands (e.g. if overriding flags; pass `NEUROTORQ_UDID=<UDID>` to `./scripts/dev.sh` when multiple physical iPhones are attached):
+Equivalent raw `xcodebuild` commands:
 ```sh
 xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'generic/platform=iOS' -configuration Debug -derivedDataPath .build/DerivedData CODE_SIGNING_ALLOWED=NO build-for-testing
 xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=<DEVICE_UDID>' -derivedDataPath .build/DerivedData -allowProvisioningUpdates test
@@ -118,105 +106,72 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=<
 xcrun devicectl device install app --device <DEVICE_UDID> .build/DerivedData/Build/Products/Release-iphoneos/NeuroTorqV1.app
 ```
 
-### Desk Testing Without a Bike
-- **Mock OBD2:** **Bike & Rides** tab → **Mock Ride** (`~5 Hz` synthetic RPM, speed, MAP, TPS, oil temp).
-- **Navigation Simulation:** **Nav** tab → pick a **Mumbai Ride Preset** (or search a destination) → **Simulate** (speed slider, scrub bar, `+80 m` off-route injector, **Test Alt** route prompt).
-- **Voice Pipeline / Developer Lab:** Settings (`Voice & Compute`) → toggle **Developer Lab** to reveal the standalone STT/LLM/TTS lab and benchmark sweeps.
-- **CSV Recording:** Toggle **Auto-Record Ride CSV** in **Voice & Compute** Settings or on the **Bike & Rides** tab to log automatically when real (non-Mock) OBD2 begins polling or when navigation starts while real OBD2 is polling. Disconnecting OBD2 auto-stops and finalizes the CSV; stopping navigation alone does not.
+### Release vs Debug & Physical-Device Constraints
+- **`xcodebuild test` installs `Debug`** (`-Onone`), causing higher idle CPU and skewed power profiling. Always run `./scripts/dev.sh verify` (or follow `test` with `./scripts/dev.sh release`) before live rides or battery soaks.
+- **Keep the iPhone unlocked and awake** during `xcodebuild test`: end-to-end execution takes `~17–20 s` incremental unlocked (`~0.2 s` unit suite), vs `2–7 min` or stalling if locked/cold.
+- **Do not run simulator builds:** `llama.xcframework` lacks an `ios-arm64-simulator` slice; use `generic/platform=iOS` for compile checks.
 
 ---
 
-## 5. Repository Layout
+## 5. Desk Testing Without a Bike
 
-```text
-neurotorq-ai-v1/
-├── README.md                                # Short project overview
-├── dev.md                                   # This developer & agent guide
-├── ui.md                                    # Complete screen, sheet, control & user-flow catalog
-├── state.md                                 # Live handoff state, profiling metrics, roadmap
-├── Config/
-│   ├── Secrets.xcconfig                     # Committed wrapper (#include? "Local.xcconfig")
-│   └── Local.xcconfig.example               # Template for gitignored Local.xcconfig
-├── Frameworks/
-│   └── llama.xcframework/                   # Gitignored binary dependency (ios-arm64)
-├── NeuroTorqV1.xcodeproj/
-├── NeuroTorqV1/
-│   ├── Info.plist                           # Background modes, usage strings, GOOGLE_ROUTES_API_KEY
-│   ├── NeuroTorqV1.entitlements             # Increased memory limit + Keychain access group
-│   ├── Assets.xcassets/                     # Adaptive AccentColor (Light / Dark)
-│   ├── Resources/two_cities.wav             # Deterministic STT WAV benchmark fixture
-│   ├── App/                                 # AppDelegate (BLE restoration, orientation), AppContainer
-│   ├── BLE/
-│   │   ├── Honda/                           # HondaCrypto, HondaENT, HondaBTUManager
-│   │   └── OBD2/                            # ELM327Session, OBD2RideLogger, OBD2Manager
-│   ├── Telemetry/                           # TelemetryModels, TelemetryRingBuffer, DeterministicIntentRouter,
-│   │                                        # RideStorage, HondaBTUStore, TelemetryStore
-│   ├── Navigation/                          # NavigationModels, PolylineDecoder, GoogleRoutesClient,
-│   │                                        # GooglePlacesClient, RoutePOIModels, RouteGeometry,
-│   │                                        # NavigationEngine, NavigationStore
-│   ├── Voice/                               # STTSession, LLMSession, LlamaLFM3Backend, FoundationModelsBackend,
-│   │                                        # TTSSession, PhononTTSBackend, MoonshineTTSBackend,
-│   │                                        # StreamingAudioPlayer, CallKitSessionController,
-│   │                                        # VoiceSessionCoordinator, RideVoiceCoordinator
-│   └── UI/                                  # AppTheme, ContentView, LeanRideView, LiveConsoleView,
-│                                            # NavigationLabView, BluetoothTelemetryView, BikeDiagnosticsSheet,
-│                                            # VoiceAndComputeSettingsSheet, SharedVoiceComponents, ComponentLabView
-└── NeuroTorqV1Tests/                        # Pure unit tests (no live BLE/mic/REST required)
-    ├── HondaBTUTests.swift
-    ├── OBD2ManagerTests.swift
-    ├── TelemetryAndVoicePolicyTests.swift
-    ├── NavigationTests.swift
-    └── Fixtures/                            # JSON fixtures for Routes & Places APIs
-```
+- **Mock OBD2:** **Bike & Rides → Mock Ride** (`~5 Hz` synthetic RPM, speed, MAP, TPS, oil temp). Note: **Auto-Record Ride CSV** intentionally ignores Mock mode (`!isMockMode`); disconnecting real OBD2 auto-stops and finalizes CSVs, while stopping navigation alone does not.
+- **Simulated Navigation:** **Nav** tab → choose a **Mumbai Ride Preset** (or search a destination) → **Simulate** (speed slider, scrub bar, `+80 m` off-route injector, **Test Alt** 6-min faster route banner).
+- **Simulated `ENT` Tap:** **Bike & Rides → Diagnostics → Simulate ENT Tap** (calls `triggerVoice()` directly, bypassing `honda.allowTap`).
+- **Component Lab:** **Voice & Compute → Developer Lab** (or **Ride → `⋯` → Open Developer Lab**) for isolated STT/LLM/TTS tests and `two_cities.wav` benchmark sweeps.
 
 ---
 
-## 6. Coding Agent Workflow
+## 6. Profiling Workflow
 
-This repo is structured for fast, safe collaboration with AI coding agents (Antigravity, Claude Code, Codex, Cursor, etc.).
-
-### Recommended Session Loop
-1. **Start by reading `state.md`** (and this file on first setup). `state.md` tracks the current baseline, verified test count, profiling findings, and known technical gotchas.
-2. **Keep changes scoped & pure:** Put new routing, geometry, parsing, state-machine, and policy logic in pure Swift types/enums (`DeterministicIntentRouter`, `NavigationEngine`, `RideVoicePolicy`, `StackLoadPlan`, `OBDFuelEstimator`) so they remain unit-testable without hardware.
-3. **Add unit tests alongside logic fixes** in `NeuroTorqV1Tests/` (mock `URLSession` via the injected `dataLoader` closure on `GoogleRoutesClient` / `GooglePlacesClient`; use temp directories for `RideStorage` / `OBD2RideLogger`).
-4. **Verify efficiently:**
-   - Pure UI/layout edits → `build-for-testing` on `generic/platform=iOS` (`CODE_SIGNING_ALLOWED=NO`).
-   - Logic/model/policy batches → run `xcodebuild test` **once per batch** on an unlocked physical iPhone.
-   - Before handing the phone back for a real ride or battery soak → reinstall **Release** (`xcodebuild test` leaves **Debug** installed).
-5. **Update `state.md`** at the end of a session with what changed, current XCTest count, and any remaining caveats.
-
-### Critical Invariants (Canonical Reference — Do Not Break)
-1. **Static `systemPrompt` for prefix caching:** Never interpolate live OBD2/nav/POI data into `LLMConfig.systemPrompt` — that busts `LlamaLFM3Backend`'s `cachedStateBytes` KV + short-conv prefix cache (`~1.5–2 s` re-prefill). Always inject `LIVE BIKE STATUS`, `NAVIGATION_JSON`, `POIS_*`, `LAST Xs STATS`, and `RECENT SAVED RIDES` ephemerally via `turnContext` (`BikePromptFormatter.buildEphemeralTurnContext`).
-2. **Metal `Error 6` lock/background safety:** Never execute `LlamaLFM3Backend` with `n_gpu > 0` while backgrounded or locked; always quiesce via `unload()` + `llama_synchronize` before suspending or switching to `n_gpu = 0`. Acquire `LLMSession`'s shared `BackgroundTaskLease` synchronously on real background/lock notifications (`didEnterBackground`, `protectedDataWillBecomeUnavailable`, `scenePhase == .background`) and hold it until `isLoading == false && isSwitchingCompute == false && pendingRuntimeAction == nil`. Check `pendingRuntimeAction` before `prewarm()` so locking mid-load skips Metal prefill. Per `RideVoicePolicy`, **idle** resident/loading Metal weights always unload (`.unloadIdle`) on backgrounding even when `Auto-Switch GPU↔CPU` is OFF; **armed/recording** runs CPU-only from the start when `Auto-Switch` is OFF (`effectiveGpuLayers`) and drops to CPU on lock when ON; `shouldOfferMetalSwitchOnUnlock` (5 s `MetalSwitchPromptBanner`) requires `Auto-Switch` ON.
-3. **`GGML_METAL_NO_RESIDENCY=1`:** Keep this env var set before `llama_backend_init()` in `LlamaLFM3Backend.swift` to avoid the Metal residency-set background CPU timer loop.
-4. **Audio session ownership & proactive nav TTS arbitration:** In `ENT On-Demand`, `VoiceSessionCoordinator` owns `AVAudioSession` activation/deactivation; pass `configureAudioSession: false` to `STTSession.startRecording` and `TTSSession.openLiveStream`. Idle proactive nav cues briefly activate `.playback` / `.spokenAudio` with `[.duckOthers]` (never CallKit) and deactivate afterward; wait `~250 ms` acoustic tail after `player.waitUntilDrained()` before reopening the mic. Guard `speakProactiveNavigationCue` with `activeNavCueToken` so preempting turns, `stopRideVoice()`, or nav mute cancel cleanly without touching a new turn's session or mic mute state (`DeferredNavigationCueSlot` drops time-critical cues when busy and expires non-critical cues after `20 s`). Keep `StreamingAudioPlayer`'s interruption/route/reset/format recovery scoped to `configureAudioSession == true`, and never call `engine.inputNode.removeTap(onBus: 0)` while holding `self.lock` (`NSRecursiveLock`).
-5. **SwiftUI 5 Hz isolation & `ORT: 1T`:** Keep high-frequency telemetry (`TelemetryDisplayClock`), mic meter (`MicMeterState`), and nav updates off root tab `@Published` graphs; observe them only in leaf views. Keep `MOONSHINE_ORT_SINGLE_THREAD=1`.
-6. **CoreBluetooth & Keychain preservation:** Do not rename `NeuroTorq.HondaBTU`, `NeuroTorq.HondaBTU.central`, or `NeuroTorq.OBD2.central` restoration IDs. Cold launch must stay `Off` unless CoreBluetooth state restoration wakes the app.
-7. **Google REST & Location guardrails:**
-   - Always send `X-Ios-Bundle-Identifier` (matching `Bundle.main.bundleIdentifier`; otherwise iOS-restricted keys HTTP-403) and `languageCode: "en-IN"` (omitting returns regional non-English instructions such as Assamese in India). Guard `CLLocationManager.startUpdatingLocation()` behind authorization status.
-   - Never send `NARROW_ROAD_INFO_ON_POLYLINE` with `TWO_WHEELER` or `optimizeWaypointOrder` with `FLYOVER_INFO_ON_POLYLINE`; omit `computeAlternativeRoutes` when intermediates exist; handle omitted proto3 `0` indices.
-   - Always send `travelMode: "DRIVE"` in Places API (New) `searchAlongRouteParameters` (non-`DRIVE` returns HTTP 400).
-   - Never commit `Config/Local.xcconfig`, API keys, or raw personal ride CSVs.
-8. **Fast verification workflow:** Use `build-for-testing` on `generic/platform=iOS` (`~6 s`) for pure UI/layout edits. Run `xcodebuild test` (`17 s–7 min` end-to-end) only once per logic/model/policy batch on an unlocked physical iPhone, then reinstall **Release** before live rides or battery soaks.
-
-### Useful Git & Hygiene Checks
-```sh
-git status -s                  # Ensure Config/Local.xcconfig and Frameworks/ stay out of git
-git diff --stat                # Review scope before committing
-```
+- Always profile a signed **Release** build over wireless CoreDevice (no USB charging heat).
+- Capture with `xcrun xctrace` (`Power Profiler`, `Time Profiler`, `SwiftUI`, `Audio System Trace`, `Leaks`).
+- To export **`Leaks`** or **`Allocations → Statistics`** XML programmatically, query the **track** XPath rather than `/data/table`:
+  ```sh
+  xcrun xctrace export --input <path/to/run.trace> \
+    --xpath '/trace-toc/run[@number="1"]/tracks/track[@name="Leaks"]/details/detail[@name="Leaks"]'
+  xcrun xctrace export --input <path/to/run.trace> \
+    --xpath '/trace-toc/run[@number="1"]/tracks/track[@name="Allocations"]/details/detail[@name="Statistics"]'
+  ```
+- Save new profiling write-ups under `docs/benchmarks/` (keep raw `.trace` bundles outside Git). See [`docs/benchmarks/2026-12-28-power-profiling.md`](docs/benchmarks/2026-12-28-power-profiling.md) for baseline scenarios `S1`–`S6`.
 
 ---
 
-## 7. Troubleshooting
+## 7. Google REST Request Constraints
+
+Required to avoid HTTP 400/403 or localized non-English turn instructions:
+- Send `X-Ios-Bundle-Identifier` matching `Bundle.main.bundleIdentifier` (otherwise iOS-restricted keys return HTTP 403).
+- Send `languageCode: "en-IN"` (omitting returns regional non-English instructions such as Assamese in India).
+- Never send `NARROW_ROAD_INFO_ON_POLYLINE` with `TWO_WHEELER`.
+- Never send `optimizeWaypointOrder` with `FLYOVER_INFO_ON_POLYLINE`.
+- Omit `computeAlternativeRoutes` when intermediate waypoints exist.
+- Handle omitted proto3 `0` indices when decoding Routes v2 responses.
+- Always send `travelMode: "DRIVE"` inside Places API (New) `searchAlongRouteParameters` (non-`DRIVE` returns HTTP 400).
+- Guard `CLLocationManager.startUpdatingLocation()` behind authorization status.
+
+---
+
+## 8. Troubleshooting
 
 | Symptom | Cause & Fix |
-| :--- | :--- |
-| Simulator build fails mentioning missing `llama` slice | `llama.xcframework` only ships `ios-arm64` + `macos-arm64_x86_64`. Build against `generic/platform=iOS` or a physical iPhone UDID. |
-| `Missing framework 'llama.xcframework'` | Place `llama.xcframework` (`b13721`) at `Frameworks/llama.xcframework/`. |
-| Google Routes / Places returns **HTTP 403** | API key is missing `Routes API` or `Places API (New)` in Google Cloud Console, or the key's iOS app restriction doesn't match `PRODUCT_BUNDLE_IDENTIFIER` (`X-Ios-Bundle-Identifier`). |
-| Places Search Along Route returns **HTTP 400** | Ensure `routingParameters.travelMode` stays `"DRIVE"` (Places API New rejects `"TWO_WHEELER"` with `searchAlongRouteParameters`). |
-| `xcodebuild test` hangs or takes several minutes | Physical iPhone is locked or screen turned off. Unlock the device and keep it awake during test execution. |
-| High idle CPU during a ride / battery soak | Confirm you installed a **Release** build (not Debug from `xcodebuild test`). |
-| Ride voice audio crashes / freezes when locking phone | Idle Metal weights always unload on backgrounding. With `Auto-Switch GPU↔CPU` **ON**, armed/recording Metal switches to CPU on lock (with a 5 s Metal prompt on unlock); with it **OFF**, armed Ride Voice runs CPU-only from the start (no Metal lock crash). |
-| Honda BTU won't auto-reconnect after fork | Bundle ID / Keychain access group changed; re-pair Honda BTU once under the new bundle ID. |
-| Navigation shows no origin GPS fix | Grant Location permission via the banner in the **Nav** tab (or iOS Settings); routing auto-resumes after tapping **Allow**. |
+|---|---|
+| Simulator build fails (`missing llama slice`) | Local `llama.xcframework` only targets `ios-arm64` + `macos-arm64_x86_64`. Use `./scripts/dev.sh check` (`generic/platform=iOS`) or a physical iPhone UDID. |
+| `Missing framework 'llama.xcframework'` or symbol check fails | Run `./scripts/setup-llama.sh` (or `--force` to replace a mismatched binary). |
+| Google Routes / Places returns **HTTP 403** | API key missing `Routes API` or `Places API (New)`, or iOS bundle-ID restriction doesn't match `X-Ios-Bundle-Identifier`. |
+| Places Search Along Route returns **HTTP 400** | Ensure `routingParameters.travelMode` stays `"DRIVE"`. |
+| Autocomplete returns no results outside India | `GooglePlacesClient` hard-filters `includedRegionCodes: ["IN"]`. |
+| `xcodebuild test` hangs / takes minutes | Physical iPhone is locked or asleep. Unlock and keep awake during tests. |
+| `CoreDeviceError 1011` on wireless install | Device transiently unreachable; retry `./scripts/dev.sh release` (script retries once automatically). |
+| High idle CPU during a ride / soak | Confirm signed **Release** is installed (`./scripts/dev.sh release`), not **Debug** left by `xcodebuild test`. |
+| Lock/background compute concerns | Idle Metal weights always unload on backgrounding. With `Auto-Switch GPU↔CPU` **ON**, armed/recording Metal drops to CPU on lock (with a 5 s opt-in Metal prompt on unlock). With it **OFF**, armed Ride Voice runs CPU-only from the start (no Metal lock crash). |
+| Honda BTU won't auto-reconnect after fork | Bundle ID / Keychain access group changed; re-pair once under the new bundle ID. |
+| No origin GPS fix when starting navigation | Grant Location permission via the **Nav** tab prompt (or iOS Settings); pending routes auto-resume after tapping **Allow**. |
+
+---
+
+## 9. Hygiene Checks
+
+```sh
+git status -s    # Confirm Config/Local.xcconfig, Frameworks/, and raw CSVs stay out of Git
+git diff --stat  # Review scope before committing
+```
