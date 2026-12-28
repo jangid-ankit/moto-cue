@@ -690,7 +690,7 @@ private struct RideActionDock: View {
             ProgressView()
               .tint(isPrimaryDisabled ? theme.disabledForeground : theme.filledActionForeground)
           } else {
-            Image(systemName: rideVoice.isRideVoiceArmed ? "stop.circle.fill" : "figure.motorcycling")
+            Image(systemName: rideVoice.isRideVoiceArmed ? "stop.circle.fill" : "play.circle.fill")
               .font(.title3)
           }
           Text(app.isAnyLoading ? "Preparing…" : primaryLabel)

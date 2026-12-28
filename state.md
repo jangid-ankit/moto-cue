@@ -1,10 +1,10 @@
 # Project State — `neurotorq-ai-v1`
 
-Last updated: **2026-12-28** (branch `main`, HEAD `1a82bfb` — outbound non-performance fixes, Google Places Autocomplete, Auto-Record CSV toggle, `dev.md`, `ui.md`, refreshed `README.md`, **44/44** XCTests passing)
+Last updated: **2026-12-28** (branch `main`, HEAD `a82b66b` + pending docs & dev-workflow fixes — `scripts/setup-llama.sh`, `scripts/dev.sh`, `play.circle.fill` SF Symbol fix, `S5_leaks.trace` export, **45/45** XCTests passing, **Release** installed)
 
 ## 1. Goal & Scope
 **Pure-Swift iOS motorcycle riding voice assistant** combining:
-- **`voice-agent-lab` (LLM + Voice Pipeline)**: 3-chip on-device pipeline — `MoonshineVoice` (`small-streaming-en`, CPU `1T ORT`) + `LFM3-1.7B QAD-Q4_0` (`llama.cpp` `b13721`, Metal GPU or `n_gpu=0` CPU) + `Phonon 31m` (`FluidAudio` `0.18.8`, ANE `fp16Fused`) over a single fresh duplex `StreamingAudioPlayer`.
+- **`voice-agent-lab` (LLM + Voice Pipeline)**: 3-chip on-device pipeline — `MoonshineVoice` (`small-streaming-en`, CPU `1T ORT`) + `LFM3-1.7B` GGUF (`QAD-Q4_0` default / `Q4_K_M`, `llama.cpp` `b13721`, Metal GPU or `n_gpu=0` CPU; optional Apple `FoundationModels` fallback) + `Phonon 31m` (`FluidAudio` `0.18.8`, ANE `fp16Fused`) over a single fresh duplex `StreamingAudioPlayer`.
 - **`neurotorq-ai` (BLE + Telemetry)**: Native CoreBluetooth Honda CB350RS handlebar `ENT` switch (`HondaBTUManager`, RSA-1024 + AES-ECB + Keychain), ELM327 BLE OBD2 polling (`OBD2Manager`, `ELM327Session`), background-safe CSV logging (`OBD2RideLogger`), `TelemetryRingBuffer`, `<1 ms` `DeterministicIntentRouter`, and optional `CallKitSessionController` / `VoiceSessionCoordinator` for zero-idle-mic `ENT On-Demand` sessions.
 
 React Native, Hermes, CocoaPods, `llama.rn`, `whisper.rn`, and JS BLE layers are **not used** — everything runs natively in Swift/SwiftUI.
@@ -13,9 +13,9 @@ React Native, Hermes, CocoaPods, `llama.rn`, `whisper.rn`, and JS BLE layers are
 
 ## 2. Environment, Signing & Build
 - **Host**: macOS `arm64`, Xcode `27.3` (`27C47`), `xcodegen` NOT installed
-- **Target Device**: iPhone 16 (`A18`, 8 GB RAM, UDID `00008140-0011395E3430801C`, iOS `27.3.1`)
+- **Target Device**: iPhone 16 (`A18`, 8 GB RAM, iOS `27.3.1`; retrieve UDID with `xcrun devicectl list devices`)
 - **Bundle ID**: `com.ankit.neurotorq` (reused to preserve existing Honda BTU Keychain pairing)
-- **Team / Signing**: Automatic, Team `535MB94MSY`, `Apple Development: waitforitankit@gmail.com (WG82XY4BWG)`
+- **Team / Signing**: Automatic, Team `535MB94MSY` (project default; Apple Development cert configured locally in Xcode)
 - **Deployment Target**: `iOS 17.0`
 - **Entitlements** (`NeuroTorqV1/NeuroTorqV1.entitlements`):
   - `com.apple.developer.kernel.increased-memory-limit = true`
@@ -35,14 +35,15 @@ cd /Users/Ankit/Desktop/repos/neurotorq-ai-v1
 xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'generic/platform=iOS' -configuration Debug -derivedDataPath .build/DerivedData CODE_SIGNING_ALLOWED=NO build-for-testing
 
 # Signed Release install on physical iPhone 16 (device unlocked to launch/test)
-xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=00008140-0011395E3430801C' -configuration Release -derivedDataPath .build/DerivedData -allowProvisioningUpdates build
-xcrun devicectl device install app --device 00008140-0011395E3430801C .build/DerivedData/Build/Products/Release-iphoneos/NeuroTorqV1.app
+xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=<DEVICE_UDID>' -configuration Release -derivedDataPath .build/DerivedData -allowProvisioningUpdates build
+xcrun devicectl device install app --device <DEVICE_UDID> .build/DerivedData/Build/Products/Release-iphoneos/NeuroTorqV1.app
 
 # Run XCTests on unlocked iPhone 16 (unit suite ~0.2 s; end-to-end ~17–20 s incremental unlocked, 2–7 min if locked/cold)
-xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=00008140-0011395E3430801C' -derivedDataPath .build/DerivedData -allowProvisioningUpdates test
+# Note: installs Debug — reinstall Release above before rides/soaks
+xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=<DEVICE_UDID>' -derivedDataPath .build/DerivedData -allowProvisioningUpdates test
 ```
 
-> **Test note:** All 44 XCTests are pure unit tests (no live BLE, mic/CallKit, Google REST, SwiftUI layout, screen-lock transitions, or model loading). Only run physical-device `xcodebuild test` once per logic/model/policy batch when the phone is unlocked — use `build-for-testing` on `generic/platform=iOS` for pure UI/layout edits.
+> **Test note:** All 45 XCTests run on-device in `~0.2 s` (44 pure unit tests + `testCriticalUISFSymbolsExistOnDeviceOS`, which checks UI SF Symbols via `UIImage(systemName:)` on the real iOS runtime — no live BLE, mic/CallKit, Google REST, SwiftUI layout, screen-lock transitions, or model loading). Run `./scripts/dev.sh check` for pure UI/layout edits and `./scripts/dev.sh verify` (which automatically restores **Release**) once per logic/model/policy batch.
 
 ---
 
@@ -145,7 +146,7 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 - `a0b73a5` — `docs(state): update handoff state and plan selective stack loading`.
 - `3eed01d` — **Selective loading, lock/unlock hardening, mic recovery & UI contrast**:
   - **Selective Stack Loading**: Pure `StackLoadPlan` in `RideVoiceCoordinator.swift` shared across `AppContainer.loadAllModels(forceReload:)`, `downloadAndPrepareAll()` (now guarded by `!isPreparingStack && !isAnyLoading`), and `RideVoiceCoordinator.loadMissingStack(forRideArm:)`. Added `TTSSession.loadedPhononMimiMode` and `LLMSession.loadedCpuThreads`; `VoiceAndComputeSettingsSheet` button switches cleanly between `Load All` (selective sync) and `Reload` (forced full reload).
-  - **Lock/Unlock Power & Stress Hardening**: Stopped switching on transient `.inactive` / `willResignActive` overlays (Control Center, Notification Center, banners). Deduplicated real-background triggers (`didEnterBackgroundNotification`, `protectedDataWillBecomeUnavailableNotification`, `scenePhase == .background`). Added `RideVoicePolicy.backgroundLLMAction(...)` to unload Metal when idle (Ride Voice off & mic off) with lazy reload on `Start Ride Voice`, `Mic Only` (now enabled whenever `!app.isAnyLoading`), `Load All`, or Lab `Load`, leaving Zero-GPU idle CPU untouched. Gated `autoLoadOnLaunch` on `scenePhase == .active` so background CoreBluetooth wakes never load models.
+  - **Lock/Unlock Power & Stress Hardening**: Stopped switching on transient `.inactive` / `willResignActive` overlays (Control Center, Notification Center, banners). Deduplicated real-background triggers (`didEnterBackgroundNotification`, `protectedDataWillBecomeUnavailableNotification`, `scenePhase == .background`). Added `RideVoicePolicy.backgroundLLMAction(...)` to unload Metal when idle (Ride Voice off & mic off) with lazy reload on `Start Ride Voice`, `Mic Only` (now enabled whenever `!app.isAnyLoading`), `Load All`, or Lab `Load` *(later tightened in `c368fff` so idle Metal unloads even when `Auto-Switch` is OFF)*. Gated `autoLoadOnLaunch` on `scenePhase == .active` so background CoreBluetooth wakes never load models.
   - **Single `BackgroundTaskLease` + Mid-Load Prewarm Skip**: Moved one shared `BackgroundTaskLease` onto `LLMSession` held until loads/switches/`pendingRuntimeAction` drain completely; both `loadSelectedBackend` and `performRuntimeAction` check `pendingRuntimeAction` before `prewarm()` so locking mid-load skips Metal `prewarm()`.
   - **5 s Floating Metal Opt-In Prompt & Saved-vs-Runtime UI**: Added `MetalSwitchPromptBanner` (`SharedVoiceComponents.swift`) overlaid on both `ContentView` and `LiveConsoleView` (5 s countdown bar, `Metal (Xs)` tap, `×` dismiss; stays on CPU if ignored). Updated `VoiceAndComputeSettingsSheet` to show `Fast Metal` as outlined amber + `CPU (pref: M)` + amber note only when saved = Metal and runtime = CPU (guarded by `!isAnyLoading && !pendingSwitchToMetal` to prevent the Zero-GPU → Fast Metal flash/layout jump), plus compact `5s Metal prompt` toggle tip.
   - **Always-On Mic Recovery & Diagnostics**: Added `AVAudioSession` interruption, route-change, media-services-reset, and input-format-drift recovery to `StreamingAudioPlayer` (strictly scoped to `configureAudioSession == true` so CallKit / `ENT On-Demand` is untouched) plus lifecycle health checks in `STTSession.verifyMicCaptureAliveAfterLifecycleChange(...)`, real `stream.addAudio` error capture in `MicAudioPump`, and a `Mic` row in `Voice & Compute → Runtime Status`.
@@ -161,19 +162,22 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 
 - `3661b30` — **Outbound ride non-performance fixes, Google Places Autocomplete, Auto-Record CSV & `dev.md`** (post-audit of 30-turn transcript + `ride_20261228_133213.csv`):
   - **Google Places Autocomplete (New)** in `GooglePlacesClient`, `NavigationStore`, and `NavigationLabView`: replaced raw `lat,lng` prompt with `"Search place or address"` bar, 300 ms debounced suggestions (`languageCode: "en-IN"`, `includedRegionCodes: ["IN"]`, GPS `locationBias`, session tokens), Place Details coordinate resolution on tap, and clear button (`lat,lng` paste still works as fallback).
-  - **Auto-Record Ride CSV toggle** (`neurotorq.autoRecordRideCSV`, default `false`) in `VoiceAndComputeSettingsSheet` and `BluetoothTelemetryView`: calls `TelemetryStore.autoStartRideRecordingIfEnabled(trigger:)` when OBD2 polling starts (`false → true`) or when Navigation starts while OBD2 is polling.
+  - **Auto-Record Ride CSV toggle** (`neurotorq.autoRecordRideCSV`, default `false`) in `VoiceAndComputeSettingsSheet` and `BluetoothTelemetryView`: calls `TelemetryStore.autoStartRideRecordingIfEnabled(trigger:)` when real non-Mock OBD2 polling starts (`false → true`) or when Navigation starts while real OBD2 is polling.
   - **Router, summary & prompt fixes**: added `distance|covered|ridden|traveled|travelled` to `bikeQueryRegex` and `"how much distance have I covered"` / `"how far have I ridden..."` to `ride_distance`; guarded oil-temp trend/rate words (`growing|rising|falling|dropping|warming|heating|cooling|increasing|decreasing|spiking|climbing|getting hotter|getting colder|going up|going down|fast|slow|rate|change|changing`) out of `oil_temp` Fast-Path; shortened `ride_summary` (`< 8 s`, e.g. `"5.2 km, 14 min, 19.9 km/L, oil 62°C, safe range ~212 km."`) and clarified `"reserve excluded"` on `fuel`; emitted `"engine idling"` instead of `"state stopped"` in `BikePromptFormatter` when `rpm > 0 && speed < 2`.
   - **STT keyterms & stale prompt migration**: updated `STTSession.bikeKeytermsPreset` (added `speed`, `throttle`, `throttle position`, `engine`, `running`, `distance`, `current ride`, `summarize`, `petrol`; migrates exact legacy default string once) without touching RMS gate / `engineNoiseCompensation`; added one-time `lab.llm.systemPromptMigrationVersion = 1` in `LLMSession` resetting stale saved prompts to `LLMConfig.defaultSystemPrompt`.
-  - **Verified**: **44/44 XCTests passed** on physical iPhone 16 (`00008140-0011395E3430801C`, `0.225 s` unit suite, `** TEST SUCCEEDED **`). New tests: `testGooglePlacesAutocompleteAndPlaceDetailsRequestsAndParsing` (`NavigationTests`) and `testOutboundRideTranscriptRegressions` (`TelemetryAndVoicePolicyTests`).
+  - **Verified**: **44/44 XCTests passed** on physical iPhone 16 (`0.225 s` unit suite, `** TEST SUCCEEDED **`). New tests: `testGooglePlacesAutocompleteAndPlaceDetailsRequestsAndParsing` (`NavigationTests`) and `testOutboundRideTranscriptRegressions` (`TelemetryAndVoicePolicyTests`).
   - **Intentionally deferred**: performance/polling jitter, RMS gate / `engineNoiseCompensation` tuning (outbound mic was hanging outside helmet), and MAP smoothing for `est_fuel_lh`/`est_kmpl` (waiting for next in-helmet + post-profiling rides).
-- `1a82bfb` (HEAD on `main`) — **Docs**: added [`ui.md`](ui.md) (complete screen, sheet, control, and user-flow catalog) and refreshed [`README.md`](README.md).
+- `1a82bfb` — **Docs**: added [`ui.md`](ui.md) (complete screen, sheet, control, and user-flow catalog) and refreshed [`README.md`](README.md).
+- `a82b66b` (HEAD on `main`) — **Docs**: tightened `Auto-Record Ride CSV`, `Auto-Switch GPU↔CPU` background behavior, and `state.md` handoff details (`latest-dec-28`).
 
 ### Verified Runs & Test Status
-- **XCTest (current, `3661b30`)**: **44/44 passed** on unlocked iPhone 16 (`00008140-0011395E3430801C`, `0.225 s` unit suite, `** TEST SUCCEEDED **`) — `HondaBTUTests` 9/9, `OBD2ManagerTests` 9/9, `NavigationTests` 12/12, `TelemetryAndVoicePolicyTests` 14/14.
+- **XCTest (current, working tree on `a82b66b`)**: **45/45 passed** on iPhone 16 (`0.192 s` unit suite, `** TEST SUCCEEDED **`) via `./scripts/dev.sh verify` — `HondaBTUTests` 9/9, `NavigationTests` 12/12, `OBD2ManagerTests` 9/9, `TelemetryAndVoicePolicyTests` 15/15 (new: `testCriticalUISFSymbolsExistOnDeviceOS`). Signed **Release** rebuilt and installed cleanly (`com.ankit.neurotorq`) after a transient CoreDevice `1011` wireless blip (retry added to `scripts/dev.sh release`).
+  - Also verified `./scripts/setup-llama.sh` (`ios-arm64` slice verified for `GGML_METAL_NO_RESIDENCY` + `ggml_metal_rsets_init`) and `./scripts/dev.sh check` (`58` unique UI SF Symbols valid for iOS 17.0+; `** TEST BUILD SUCCEEDED **`).
+- **Prior XCTest baseline (`3661b30`)**: **44/44 passed** on unlocked iPhone 16 (`0.225 s` unit suite, `** TEST SUCCEEDED **`) — `HondaBTUTests` 9/9, `OBD2ManagerTests` 9/9, `NavigationTests` 12/12, `TelemetryAndVoicePolicyTests` 14/14.
 - **Prior build & audit verification (`c368fff`)**:
-  - `build-for-testing` (`generic/platform=iOS`, Debug) — **`** TEST BUILD SUCCEEDED **`**, **0 Swift warnings**.
-  - `build-for-testing` (signed iPhone 16 `00008140-0011395E3430801C`, Debug) — **`** TEST BUILD SUCCEEDED **`**.
-  - Signed **Release** `build` & install (iPhone 16 `00008140-0011395E3430801C`, `com.ankit.neurotorq`) — **`** BUILD SUCCEEDED **`** (only remaining Swift 6 warnings are untouched `lock()`/`unlock()` in `MoonshineTTSBackend.swift` and `PhononTTSBackend.swift`).
+  - `build-for-testing` (`generic/platform=iOS`, Debug) — **`** TEST BUILD SUCCEEDED **`**, **0 Swift warnings** (incremental Debug).
+  - `build-for-testing` (signed iPhone 16, Debug) — **`** TEST BUILD SUCCEEDED **`**.
+  - Signed **Release** `build` & install (iPhone 16, `com.ankit.neurotorq`) — **`** BUILD SUCCEEDED **`** (on full `wholemodule` Release builds under `Swift 5.0` mode, the only remaining Swift 6 concurrency-readiness warnings are untouched `lock()`/`unlock()` in `MoonshineTTSBackend.swift` and `PhononTTSBackend.swift`).
   - Prior XCTest baseline (`c368fff`): **42/42 passed** (`0.208 s` unit suite / `20 s` end-to-end; `HondaBTUTests` 9/9, `NavigationTests` 11/11, `OBD2ManagerTests` 9/9, `TelemetryAndVoicePolicyTests` 13/13). Caught & fixed 2 test items on first run: `GoogleRoutesClient`/`GooglePlacesClient` API-key redaction now guards `apiKey.count >= 8` (preventing dummy key `"k"` from turning `"API key restricted"` into `"API [REDACTED]ey restricted"`), and `testAuditRegressionsIntentRouterAndOrphanRideScan` now checks `tryNavigationIntent("Repeat my RPM") == nil` + `tryDeterministicAnswer("Repeat my RPM") == "rpm"`.
 - **21-turn locked CallKit run (`bb8bd2d`, CPU `LFM3` + `Phonon 31m` ANE `fp16` + `Small-S` `1T ORT`)**: `TTFA` **1,025 ms avg** (`106–1,749 ms`) · `STT` **124 ms** · `TTFT` **489 ms** · **22.9 tok/s** · `RAM` **479–646 MB** · `Thermal: nominal`.
 - **39-turn Phase 2 live run (pre-`bc57274`)**: `TTFA` **777 ms avg** (`153–1,971 ms`; Fast-Path `153–297 ms` after warmup) · `STT` **139 ms** · `TTFT` **366 ms** · CPU `LFM3` **27.4–32.8 tok/s** · `RAM` **470–599 MB** · `Thermal: nominal` (exposed HTTP 400 `TWO_WHEELER` Places bug, `nav_distance_left`/`nav_next_turn` gaps, missing ride max/avg speed, restroom POI gap, and standalone filler chatter — all patched in `bc57274`).
@@ -182,7 +186,7 @@ xcodebuild -project NeuroTorqV1.xcodeproj -scheme NeuroTorqV1 -destination 'id=0
 
 ## 5. Efficiency, Power & Resource Profiling Results (2026-12-28, Mock-Only)
 
-Profiled on physical iPhone 16 (`A18`, UDID `00008140-0011395E3430801C`, iOS `27.3.1`, **Release** build PID `3400`, wireless CoreDevice — no USB charging heat) using `xcrun xctrace` (`Power Profiler`, `Time Profiler`, `SwiftUI`, `Audio System Trace`, `Leaks`).
+Profiled on physical iPhone 16 (`A18`, iOS `27.3.1`, **Release** build PID `3400`, wireless CoreDevice — no USB charging heat) using `xcrun xctrace` (`Power Profiler`, `Time Profiler`, `SwiftUI`, `Audio System Trace`, `Leaks`).
 
 ### Baseline Metrics Table
 | Scenario | State | Avg CPU | Peak / p95 CPU | CPU Instr / 60s | CPU / GPU Impact | Key Finding |
@@ -195,7 +199,7 @@ Profiled on physical iPhone 16 (`A18`, UDID `00008140-0011395E3430801C`, iOS `27
 | **S4a** | `ENT On-Demand` Idle (Unlocked, mic off) | **12.54%** | 80% p95 / 110% max | 14.0B | 8 / 0 | **-2.25% CPU** & **-31% active ticks** vs Always-On (`1,335` vs `1,937`) |
 | **S4b** | `ENT On-Demand` 4 Turns (**CPU `Zero-GPU`**) | **25.63%** | 100% p95 / 450% max | **80.0B** *(+66.0B)* | **184 / 0** *(sum 184)* | Heavy `ggml_vec_dot_q4_0_q8_0` / `dequantize_row_q4_0` across 4.5 cores |
 | **S4c** | `ENT On-Demand` 4 Turns (**`Fast Metal`**) | **18.87%** | 100% p95 / 230% max | **34.6B** *(+20.6B)* | **109 / 54** *(sum 163)* | **-69% extra CPU instr**, **-11% combined `CPU+GPU` impact** (peak `36 → 23`); Phonon ANE verified (`ANE_ProgramSendRequest`, `MLE5ExecutionStream`) |
-| **S5** | `Leaks` churn (2× idle + 2× `Mic Only` lock/unlock, 90 s) | — | — | — | — | PID `3400` survived all 4 churn cycles cleanly (no crash/GPU error); `3.0 GB` trace saved for Instruments UI inspection (`xctrace export` omits `Leaks` XML) |
+| **S5** | `Leaks` churn (2× idle + 2× `Mic Only` lock/unlock, 90 s) | — | — | — | — | PID `3400` survived all 4 churn cycles cleanly; exported via `xctrace` track XPath: **1 leak** (`Malloc 16 Bytes`, count `1`, stack limit reached), `Allocations` persistent `724.8 MiB` (`386.3 MiB` heap + `338.5 MiB` anon VM, led by one `274.03 MiB` VM alloc), `2.40 GiB` transient freed |
 
 ### Prioritized Optimization Targets & Status
 - **P0 — Off-Screen & Locked-Screen SwiftUI Diff Storm (`DONE` — verified on A18):**
@@ -215,16 +219,16 @@ Profiled on physical iPhone 16 (`A18`, UDID `00008140-0011395E3430801C`, iOS `27
 | **S4c Metal** *(4 Turns, `ENT On-Demand`)* | `18.87%` (`34.6B` instr, `cpu 109 / gpu 54`) | **`11.69%`** (`25.3B` instr, `cpu 95 / gpu 90`) | **`-38%` CPU**, **`-59.5%` Main Thread**, `rsets` `246 → 0`; turn #4 snappy |
 
 - *S4c note:* `gpu-impact` rose `54 (4 s, max 23) → 90 (6 s, max 30)` (`13.5 → 15.0 / active s`), likely a slightly longer turn #4 reply or minor per-buffer residency work with `GGML_METAL_NO_RESIDENCY=1`; turn #4 remained snappy in real time.
+- *Coverage gap:* `S3a` (Always-On unlocked silent), `S4a` (`ENT On-Demand` idle), and `S4b` (CPU `Zero-GPU` 4 turns) were **not** re-run after P0/P1. (`S5` `Leaks` and `Allocations → Statistics` were exported cleanly via `/tracks/track[@name="Leaks"]/details/detail[@name="Leaks"]` — see table above.)
 - **P2 — Audio Tap Converter Buffer Reuse (Low Priority, Optional):**
   - `ExtendedAudioBufferList_Destroy` dropped `104 → 3 ms` in post-P0/P1 S3b; revisit only if future live rides show audio overhead.
 - **S3b ORT Note (No Action Needed):** The `~1.8%` Moonshine ORT work in baseline S3b was caused by brief real-world room noise during the locked recording (RMS gate opened briefly as expected).
 - **S6 — Unplugged Thermal & Battery Soak (15–30 min, optional):** Run an unplugged locked soak comparing `Always-On` vs `ENT On-Demand` now that locked CPU is `~0.9%`.
 
-### Trace Files (Outside Git)
-Saved under `/Users/Ankit/.gemini/antigravity/brain/9ce83925-a25d-4914-948c-29438878875f/scratch/traces/` (`S1_*`, `S2_*`, `S3a_*`, `S3b_*`, `S4a_*`, `S4b_*`, `S4c_*`, `S5_leaks.trace`).
+### Trace Files (Local Scratch, Outside Git)
+Saved locally outside the repo (`9ce83925-.../scratch/traces/`: `S1_*`, `S2_*`, `S3a_*`, `S3b_*`, `S4a_*`, `S4b_*`, `S4c_*`, `S5_leaks.trace` — not committed and not portable across checkouts).
 
 ### Deferred Low-Risk Cleanup (Optional, Post-Profiling)
-- Replace pre-existing invalid SF Symbol `"figure.motorcycling"` in `LeanRideView.swift` (flagged in runtime log).
 - Migrate `lock()`/`unlock()` → `withLock` in `MoonshineTTSBackend.swift` and `PhononTTSBackend.swift` (last remaining Swift 6 async-locking warnings in Release build).
 - Extract shared HTTP helper between `GoogleRoutesClient` & `GooglePlacesClient`; cap unbounded session history arrays (`STTSession.lines`, `LLMSession.results`, `pipelineTurns`, `TTSSession.results`); streaming tail-read in `RideStorage.inspectRideCsvTail`; ring-buffer `MicAudioPump` pre-roll; check curve suppression near intersection turns if live rides double-announce `TURN_RIGHT` + `curve`.
 
@@ -249,18 +253,9 @@ Saved under `/Users/Ankit/.gemini/antigravity/brain/9ce83925-a25d-4914-948c-2943
 3. **Output & Next Fixes**:
    - Summarize defects ranked by impact, add regression XCTests for any router/formatter/nav/telemetry bugs found, apply targeted fixes, and verify on unlocked `A18`.
 
-> **Build note:** The last command run on `A18` was `xcodebuild test` (which installs the **Debug** build). Reinstall the **Release** build before the next live ride or battery soak.
+> **Build note:** Signed **Release** build (`com.ankit.neurotorq`) is currently installed on `A18` after `./scripts/dev.sh verify` (`45/45` XCTests passing). Use `./scripts/dev.sh verify` after future logic batches so `Debug` is never left installed by accident.
 
 ---
 
 ## 7. Critical Technical Gotchas (Do Not Regress)
-1. **Keep `systemPrompt` static for prefix caching**: Never inject live OBD2 or navigation values into `LLMConfig.systemPrompt` (that busts `LlamaLFM3Backend`'s `cachedStateBytes` and forces a ~1.5–2 s re-prefill). Always inject `LIVE BIKE STATUS` / `NAVIGATION_JSON` / `POIS_*` / `LAST Xs STATS` / `RECENT SAVED RIDES` ephemerally via `turnContext`.
-2. **Metal `Error 6` lock safety**: Never invoke `LlamaLFM3Backend` with `n_gpu > 0` while backgrounded/locked. Always quiesce via `unload()` + `llama_synchronize` before suspending or switching to `n_gpu = 0`. Acquire `LLMSession`'s single shared `BackgroundTaskLease` synchronously on real background/lock notifications (`didEnterBackground`, `protectedDataWillBecomeUnavailable`, `scenePhase == .background`) and keep it held until `isLoading == false && isSwitchingCompute == false && pendingRuntimeAction == nil`. Check `pendingRuntimeAction` before `prewarm()` so locking mid-load skips Metal prefill. Note: in `RideVoicePolicy`, **idle** resident/loading Metal weights always unload (`.unloadIdle`) on backgrounding even when `Auto-Switch GPU↔CPU` is OFF; **armed/recording** runs CPU-only when `Auto-Switch` is OFF (`effectiveGpuLayers`) and switches to CPU on lock when ON; `shouldOfferMetalSwitchOnUnlock` (5 s `MetalSwitchPromptBanner`) requires `Auto-Switch` ON.
-3. **CallKit vs `StreamingAudioPlayer` ownership**: In `ENT On-Demand`, `VoiceSessionCoordinator` owns `AVAudioSession` activation/deactivation; pass `configureAudioSession: false` into `STTSession.startRecording` and `TTSSession.openLiveStream`. Idle proactive nav cues briefly activate `.playback` / `.spokenAudio` with `[.duckOthers]` (never CallKit) and deactivate afterward. Always wait `~250 ms` acoustic tail after `player.waitUntilDrained()` before reopening mic.
-4. **Proactive nav TTS arbitration**: Guard `speakProactiveNavigationCue` with `activeNavCueToken` so preempting voice turns, `stopRideVoice()`, or nav mute cancel cleanly without `defer` touching the new turn's session or mic mute state. `DeferredNavigationCueSlot` drops time-critical cues when busy and expires non-critical cues after `20 s`.
-5. **`StreamingAudioPlayer` lock ordering & ownership**: Never call `engine.inputNode.removeTap(onBus: 0)` while holding `self.lock` (`NSRecursiveLock`), and always keep `StreamingAudioPlayer`'s interruption/route/reset/format-drift auto-recovery scoped to `configureAudioSession == true` so it never interferes with CallKit / `ENT On-Demand`.
-6. **`ORT: 1T`, `MicMeterState` & Leaf Observers**: Keep `MOONSHINE_ORT_SINGLE_THREAD=1` and keep high-frequency meter/telemetry/GPS state isolated to leaf views (`MicMeterBarView`, `GlanceTelemetryStrip`, `LiveConsoleView` leaf views) so SwiftUI never runs 5–10 Hz full-screen diffs.
-7. **Honda Keychain & Ignition Reconnect**: Keep `NeuroTorq.HondaBTU` Keychain service and `NeuroTorq.HondaBTU.central` / `NeuroTorq.OBD2.central` restoration IDs unchanged. Cold launch must stay `Off` unless CoreBluetooth state restoration wakes the app.
-8. **Google Routes / Places REST Headers & Locale**: Direct `URLSession` calls to `routes.googleapis.com` and `places.googleapis.com` **must** send `X-Ios-Bundle-Identifier` matching `Bundle.main.bundleIdentifier` (default `com.ankit.neurotorq`; otherwise iOS-restricted keys HTTP-403) and `languageCode: "en-IN"` (omitting returns Assamese turn instructions in India). Guard `CLLocationManager.startUpdatingLocation()` behind authorization status.
-9. **Google Routes v2 & Places API (New) Guardrails**: Never include `NARROW_ROAD_INFO_ON_POLYLINE` with `TWO_WHEELER`, never include `optimizeWaypointOrder` with `FLYOVER_INFO_ON_POLYLINE`, omit `computeAlternativeRoutes` when intermediates exist, handle omitted proto3 `0` indices, and **always use `travelMode: "DRIVE"`** with Places API (New) `searchAlongRouteParameters` (non-`DRIVE` returns HTTP 400).
-10. **Fast verification workflow**: Use `build-for-testing` on `generic/platform=iOS` (~6 s) for pure UI/layout changes. Only run `xcodebuild test` on the physical iPhone 16 when logic/models/policies change and the phone is unlocked (end-to-end duration is 17 s–7 min, not the ~0.2 s unit-suite time).
+Consolidated into [`dev.md`](dev.md) §6 (**Critical Invariants**) so there is a single source of truth covering prefix caching, Metal `Error 6` / `Auto-Switch` rules, CallKit vs `StreamingAudioPlayer` ownership, proactive nav cue arbitration, SwiftUI 5 Hz isolation, CoreBluetooth/Keychain preservation, Google REST/Location guardrails, and the build/test loop.

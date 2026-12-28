@@ -73,7 +73,7 @@ Primary riding surface with high-frequency data isolated to leaf views (`display
 | Speedometer icon | Opens full-screen landscape **Live Console**. |
 | Gear icon | Opens **Voice & Compute** settings sheet. |
 | Speech bubble icon | Opens **Prompt** (`SystemPromptSheet`) editor. |
-| `⋯` Overflow menu | **Copy MD Report** (disabled when no turns) · **Clear Conversation** (destructive; clears transcript, gate stats, LLM history; disabled while generating/loading/empty) · **Open Developer Lab**. |
+| `⋯` Overflow menu | **Copy MD Report** (clipboard-only; not saved to `Documents/rides/`; disabled when no turns) · **Clear Conversation** (destructive; clears transcript, gate stats, LLM history; disabled while generating/loading/empty) · **Open Developer Lab**. |
 
 ### 3.2 Status Pill Bar (`CompactBikeHeaderView`)
 Three compact pills sit at the top of the screen:
@@ -84,7 +84,7 @@ Three compact pills sit at the top of the screen:
 2. **`OBD2` pill:**
    - Dot color: green (connected), amber (connecting/reconnecting), gray (off).
    - Short label: `Mock` / `X.X Hz` / `Conn…` / `Reconn…` / `Scan…` / `Tap` (saved adapter present) / `Off`.
-   - **Tap flow:** `connecting` → cancel connect · `connected` → disconnect · `scanning` → stop scan · saved adapter exists → reconnect last adapter · otherwise → start BLE scan.
+   - **Tap flow:** `connecting` → cancel connect · `connected` → disconnect · `scanning` → stop scan · saved adapter exists → reconnect last adapter · otherwise → start BLE scan directly in-place (does not open `OBD2ScanSheet`, unlike **Bike & Rides**).
 3. **Voice phase pill (`CompactVoicePhasePill`):**
    - Read-only indicator: `Off` / `ENT Off` / `Arming…` / `Gated` / `ENT Ready` / `Opening…` / `Listening` / `Thinking…` / `Speaking` / `Follow-Up 8s` / `Wait Bike`.
 
@@ -95,7 +95,7 @@ Three compact pills sit at the top of the screen:
 - Shows a red **`REC`** badge in the corner while CSV ride logging is active.
 
 ### 3.4 First-Run Voice Stack Download Flow (`FirstRunDownloadBanner`)
-Visible only when the stack is not yet ready and required assets are missing, downloading, preparing, or errored (`~1.2 GB` total).
+Visible only when the stack is not yet ready and required assets are missing, downloading, preparing, or errored (banner label displays `~1.2 GB`; note the LLM GGUF alone is `~1.05–1.10 GB` before Moonshine STT and Phonon 31m).
 1. User taps **Download & Prepare** → downloads missing STT/LLM/TTS models and loads the stack with live progress bar and status message.
 2. While downloading a GGUF: **Cancel** aborts the download.
 3. On error: displays error message and button changes to **Retry Download**.
@@ -116,11 +116,13 @@ Visible only when the stack is not yet ready and required assets are missing, do
 | State / Audio Mode | Primary Button | Secondary Button | Third Button (conditional) |
 | :--- | :--- | :--- | :--- |
 | Disarmed (`Always-On`) | **Start Ride Voice** (green; disabled if loading or selected GGUF not downloaded) | **Mic Only** (blue; lazy-loads stack if needed, or **Pause** amber while recording; disabled while loading) | — |
-| Disarmed (`ENT On-Demand`) | **Start Ride Voice** (green) | — | — |
+| Disarmed (`ENT On-Demand`) | **Start Ride Voice** (green; disabled if loading or selected GGUF not downloaded) | — | — |
 | Armed (`Always-On`) | **Stop Ride Voice** / **Stop** while generating or speaking (blue when listening, red otherwise) | **Mute** / **Unmute** mic toggle | Speaker-slash **Stop speaking** (only while generating or speaking) |
 | Armed (`ENT On-Demand`, `ENT Ready`) | **Stop Ride Voice** (red) | **Ask (ENT)** (blue) | — |
-| Armed (`ENT On-Demand`, active turn) | **Stop Ride Voice** / **End · 8s** / **Follow-Up · Stop** | **Cancel** (amber) | Speaker-slash **Stop speaking** (only while generating or speaking) |
+| Armed (`ENT On-Demand`, active turn) | **Stop Ride Voice** / **End · 8s** / **Follow-Up · Stop** *(same button ends the turn or stops Ride Voice depending on phase)* | **Cancel** (amber) | Speaker-slash **Stop speaking** (only while generating or speaking) |
 | Loading / Arming | **Preparing…** (spinner, disabled) | Disabled if `Mic Only` | — |
+
+> **Current UI note:** `Ride` has no navigation strip, alt-route banner, or nav mute control in portrait (even while navigating); `Stop Ride Voice` renders blue while listening and red otherwise.
 
 ---
 
@@ -137,8 +139,8 @@ Visible only when the stack is not yet ready and required assets are missing, do
    - Single-turn loop: Activate audio → **8 s** speech window (bypasses RMS gate) → think & speak → brief `250 ms` acoustic tail → optional **8 s Follow-Up Window** → deactivate session back to `ENT Ready`.
 
 ### 4.2 Honda `ENT` Short-Tap Priority
-Works identically for physical Honda CB350RS handlebar `ENT` taps, the **Live Console** voice chip, and **Bike Diagnostics → Simulate ENT Tap**:
-1. **Pending faster alternate route (10 s window)?** → Accepts the alternate route without waking the mic.
+Works identically for physical Honda CB350RS handlebar `ENT` taps (gated by **Bike & Rides → Allow Short ENT Voice Trigger**), the **Live Console** voice chip, and **Bike Diagnostics → Simulate ENT Tap**:
+1. **Pending faster alternate route (10 s window)?** → Accepts the alternate route without waking the mic *(note: portrait `Ride` does not display this banner)*.
 2. **Proactive navigation cue currently speaking?** (`Always-On`) → Interrupts/cancels the nav cue and unmutes mic.
 3. **LLM generating or TTS speaking?** → Barge-in / cancels active turn.
 4. **`Always-On` locked reconnect fallback (`entReady`)?** → Launches an on-demand HFP turn.
@@ -170,7 +172,7 @@ Every completed utterance follows this strict order:
 
 ### 5.1 Toolbar Actions (Top Right)
 - **Speedometer icon:** Opens landscape **Live Console**.
-- **Key icon** (green when configured, amber `key.slash` when missing): Opens **Routes API Key** sheet:
+- **Key icon** (green when configured, amber `key.slash` when missing): Opens **Routes API Key** sheet (legacy title — configures the single Google key `GOOGLE_ROUTES_API_KEY` powering **both** `Routes API v2` and `Places API (New)`):
   - Paste restricted Google API key → **Save to Keychain** (stored in `NeuroTorq.Navigation`, separate from Honda pairing).
   - If stored in Keychain: **Remove Keychain Key**.
   - **Cancel** / **Done**.
@@ -186,7 +188,7 @@ Every completed utterance follows this strict order:
 - **Search bar:** `"Search place or address"` (word capitalization, Search submit key, clear `×` button).
 - **Live autocomplete (Google Places API New):**
   - Starts at `≥ 2` chars with `300 ms` debounce (skipped if input matches `lat,lng`).
-  - Biased to current fresh GPS (`en-IN`, `IN`), using session tokens rotated after selection or clear.
+  - Biased to current fresh GPS (`languageCode: "en-IN"`, hard-filtered to `includedRegionCodes: ["IN"]`), using session tokens rotated after selection or clear.
   - Displays spinner while loading, inline error if API fails, and up to **6 tappable suggestions** (`primaryText`, `secondaryText`).
   - **Tap suggestion:** dismisses keyboard → calls Place Details (`places/{id}`) → awaits fresh origin GPS fix (up to `8 s`, ignoring transient `locationUnknown`) → computes `TWO_WHEELER` route → triggers **Auto-Record Ride CSV** if enabled and OBD2 is polling → starts tracking + announces route summary cue.
 - **Manual fallback (`Compute Route` button or keyboard Search key):**
@@ -198,7 +200,7 @@ Every completed utterance follows this strict order:
 - Shows total route API `Calls: N` and last fetch reason/summary.
 
 ### 5.4 Mumbai Ride Presets
-- Predefined origin/destination pairs (no GPS fix required): **Tap any preset** → dismisses keyboard → fetches route with preset defaults (preserving current `isMuted` state) → starts tracking.
+- Predefined origin/destination pairs (no GPS fix required): **Tap any preset** → dismisses keyboard → replaces any active route using `preset.defaultOptions` (overwriting current avoid-toggles, preserving only `isMuted`) → starts tracking.
 
 ### 5.5 Two-Wheeler Options
 - **Avoid Tolls** · **Avoid Highways** · **Avoid Tunnels (Optimal Traffic)** (`TRAFFIC_AWARE_OPTIMAL`) · **HIGH_QUALITY Polyline** (curve/hairpin alerts) · **12-min Traffic Refresh (while moving)**.
@@ -217,7 +219,7 @@ Every completed utterance follows this strict order:
 - **Inject +80 m Off-Route Offset** toggle (tests off-route debounce and rerouting).
 
 ### 5.8 Along-Route Places (shown only while navigating)
-- Horizontal quick-preset chips (`POICategory.quickPresets`): tapping queries Google Places Search Along Route (`travelMode: "DRIVE"`, 10-min route cache) and highlights the selected category.
+- Horizontal quick-preset chips (`POICategory.quickPresets`): tapping queries Google Places Search Along Route (`travelMode: "DRIVE"`, 10-min POI cache) and highlights the selected category.
 - **Include Rating & Live Open Status** toggle (switches between Enterprise & Pro field masks).
 - Shows spinner while searching, `Places calls: N`, and **Refresh** (bypasses cache).
 - Renders results grouped as `aheadOpen` (`OPEN`/`AHEAD`), `aheadClosed` (`CLOSED`), and `passed` (`PASSED`), showing ahead/passed distance, detour distance, and star rating.
@@ -282,9 +284,9 @@ Full-screen OLED-black (or daylight) instrument cluster. Locks device to landsca
 
 ### 7.2 Tank & Ride Recording
 - **Fuel Model** segmented picker: `CB350RS OLS` / `Speed-Density`.
-- **Tank status:** `Tank: X.X / Y L`, `· ~Z km` range estimate, progress bar (amber at/below reserve), and **Refill** button (resets to full capacity & persists).
+- **Tank status:** `Tank: X.X / Y L` (defaults `15.0 L` capacity, `2.0 L` reserve), `· ~Z km` range estimate, progress bar (amber at/below reserve), and **Refill** button (resets strictly to full `capacityL` & persists — no partial-refill input).
 - **Keep Screen Awake** toggle.
-- **Auto-Record Ride CSV** toggle (synced with Settings; starts logging automatically when OBD2 begins polling or navigation starts while OBD2 is polling).
+- **Auto-Record Ride CSV** toggle (synced with Settings; starts logging automatically when real non-Mock OBD2 begins polling or navigation starts while real OBD2 is polling. Disconnecting OBD2 auto-stops and finalizes the CSV; stopping navigation alone does not).
 - **Start Ride CSV / Stop Ride CSV** button (disabled if disconnected/mock unless already recording) + inline `MIL: ON/OFF (N DTC)` badge.
 
 ### 7.3 Saved Rides & Diagnostics
@@ -305,8 +307,8 @@ Full-screen OLED-black (or daylight) instrument cluster. Locks device to landsca
 ### 8.1 Voice & Compute Settings (`VoiceAndComputeSettingsSheet`)
 - **Voice Stack & Compute:**
   - 4-tile readout: `STT (CPU)`, `LLM` (shows `CPU (pref: M)` if saved = Metal and runtime = CPU), `TTS`, and live `RAM` + thermal state (refreshed every `2 s`).
-  - Action row: **Zero-GPU** preset · **Fast Metal** preset (outlined amber when saved = Metal but currently on CPU, with explanation note) · **Load All** (selective sync) / **Reload** (forced reload). Hot-switches LLM compute cleanly without reloading STT/TTS when already loaded.
-  - **Auto-Switch GPU↔CPU** toggle.
+  - Action row: **Zero-GPU** preset · **Fast Metal** preset (outlined amber when saved = Metal but currently on CPU, with explanation note) · **Load All** (shown when `stackLoadPlan(forceReload: false).needsAnyAction` is true) / **Reload** (forced full reload once loaded/synced). Hot-switches LLM compute cleanly without reloading STT/TTS when already loaded.
+  - **Auto-Switch GPU↔CPU** toggle (*"Drops to CPU on lock; 5s Metal prompt on unlock. Off keeps rides CPU-only."*).
   - **Auto-Load on Launch** toggle.
   - **Auto-Record Ride CSV** toggle (synced with `Bike & Rides`).
 - **Audio Mode & Session:**
@@ -319,7 +321,7 @@ Full-screen OLED-black (or daylight) instrument cluster. Locks device to landsca
 
 ### 8.2 Prompt Editor (`SystemPromptSheet`)
 - Quick preset buttons (highlighted accurately via `SystemPromptPreset.matching(_:)`):
-  - **Bike + Route** (`LLMConfig.bikeNavigationSystemPrompt` — static desk/route scenario)
+  - **Bike + Route** (`LLMConfig.bikeNavigationSystemPrompt` — static desk/route scenario; not intended for live rides, though listed first)
   - **Telemetry** (`LLMConfig.defaultSystemPrompt` — default live riding prompt)
   - **General** (`generalAssistantPrompt`)
   - **Clear** (red; disabled when empty)

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 import XCTest
 @testable import NeuroTorqV1
 
@@ -307,6 +310,31 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertEqual(ConsoleNavManeuverIcon.symbolName(for: "Take roundabout left"), "arrow.triangle.2.circlepath")
     XCTAssertEqual(ConsoleNavManeuverIcon.symbolName(for: "Merge"), "arrow.triangle.merge")
     XCTAssertEqual(ConsoleNavManeuverIcon.symbolName(for: "Continue straight"), "arrow.up")
+  }
+
+  func testCriticalUISFSymbolsExistOnDeviceOS() {
+    #if canImport(UIKit)
+    let maneuverSamples = [
+      "Turn left", "Turn right", "Make a U-turn left", "Make a U-turn right",
+      "Take roundabout left", "Merge", "Take the fork right", "Slight left",
+      "Sharp right", "Continue straight",
+    ]
+    let staticSymbols = [
+      "play.circle.fill", "stop.circle.fill", "waveform.circle", "waveform.circle.fill",
+      "waveform.path.ecg", "location.north.line", "antenna.radiowaves.left.and.right",
+      "slider.horizontal.3", "gauge.with.dots.needle.67percent", "speedometer",
+      "gearshape", "text.bubble", "ellipsis.circle", "record.circle.fill",
+      "mic.fill", "mic.slash.fill", "mic.circle.fill", "pause.circle.fill",
+      "mic.badge.plus", "xmark.circle.fill", "speaker.slash.fill", "speaker.wave.2.fill",
+      "key.fill", "key.slash", "arrow.triangle.branch", "bolt.circle.fill",
+      "lock.shield", "bolt.fill", "arrow.clockwise", "wrench.and.screwdriver",
+      "square.and.arrow.up", "doc.on.doc", "trash", "magnifyingglass",
+      "mappin.and.ellipse", "arrow.triangle.turn.up.right.diamond.fill",
+    ]
+    let allSymbols = Set(staticSymbols + maneuverSamples.map(ConsoleNavManeuverIcon.symbolName(for:)))
+    let missing = allSymbols.filter { UIImage(systemName: $0) == nil }.sorted()
+    XCTAssertTrue(missing.isEmpty, "Invalid SF Symbols on this iOS runtime: \(missing)")
+    #endif
   }
 
   func testPhase2LiveLogRideIntentsAndFillerSuppression() {
