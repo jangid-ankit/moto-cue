@@ -40,7 +40,7 @@ flowchart LR
 - **Default tabs (3):** `Ride`, `Nav`, `Bike & Rides`.
 - **Optional tabs (+2):** `Lab` and `STT Bench` appear when **Voice & Compute → Developer Lab** (`ui.developerLabEnabled`) is enabled. Disabling it while on tab `3`/`4` returns to tab `0` (`Ride`).
 - **Always-available sheet access:** `Developer Lab` can also be opened from **Ride → `⋯` Overflow Menu → Open Developer Lab** without enabling the extra tabs.
-- **UI update gating:** `ContentView` informs `NavigationStore` of active visibility (`setNavTabVisible` / `setConsoleNavVisible`) so GPS/nav `@Published` updates only drive SwiftUI while `Nav` or `Live Console` is actually on screen.
+- **UI update gating:** `ContentView` informs `NavigationStore` of active visibility (`setNavTabVisible` / `setConsoleNavVisible`) so GPS/nav `@Published` updates only drive SwiftUI while the app is active (`isAppActive`) and `Nav` or `Live Console` is actually on screen.
 
 ---
 
@@ -151,17 +151,17 @@ Works identically for physical Honda CB350RS handlebar `ENT` taps, the **Live Co
 Every completed utterance follows this strict order:
 1. **Filler suppression:** standalone fragments (`"Okay."`, `"Okay, and uh..."`, `"Uh"`) are ignored silently.
 2. **Utility Fast-Path (`<1 ms`):** e.g. `"What's the time?"` → `current_time`.
-3. **Navigation Fast-Path (`<1 ms`):** `nav_mute`, `nav_unmute`, `nav_avoid_tolls` / `allow_tolls`, `nav_avoid_highways` / `allow_highways`, `nav_reroute`, `nav_repeat`, `nav_distance_left`, `nav_eta`, `nav_next_turn` (analytical/fuel-feasibility/traffic-severity questions defer to LLM).
+3. **Navigation Fast-Path (`<1 ms`):** `nav_mute` (including *"stop nav/navigation alerts/cues"*, not stopping navigation), `nav_unmute`, `nav_avoid_tolls` / `allow_tolls`, `nav_avoid_highways` / `allow_highways`, `nav_reroute`, `nav_repeat`, `nav_distance_left`, `nav_eta`, `nav_next_turn` (analytical/fuel-feasibility/traffic-severity questions defer to LLM).
 4. **Along-Route POI Search (when navigating):** matches fuel (with brand filters `HP`/`BP`/`Shell`/`Indian Oil`), mechanic, hospital, cafe, food/dhaba/restaurant, mall, restroom. Analytical questions pass POIs into LLM; direct questions speak `RoutePOIClassifier` answer directly (raw HTTP errors are never spoken — falls back to `"Couldn't search along the route right now."`).
 5. **Telemetry & Ride Fast-Path (`<1 ms`):** `past_rides_summary`, `ride_avg_rpm`, `ride_avg_speed`, `ride_max_speed`, `ride_avg_kmpl`, `ride_distance`, shortened `ride_summary` (`< 8 s`), `rpm`, `speed`, `throttle`, `oil_temp` (trend/rate questions like *"growing fast?"* defer to LLM), `iat`, `map`, `fuel` (notes reserve excluded), `efficiency`, `diagnostics`. Defers to LLM when disconnected and no saved rides exist (so desk prompt presets work).
 6. **On-device LLM fallback (`LFM3` or `Apple FM`):** injects ephemeral `LIVE BIKE STATUS` (including `"engine idling"` when `rpm > 0 && speed < 2`), `NAVIGATION_JSON`, `POIS_*`, `LAST Xs STATS`, and/or `RECENT SAVED RIDES` into `turnContext`, keeping `systemPrompt` static and prefix-cached.
 
 ### 4.4 Background / Lock Compute Safety
 - Entering real background / screen lock acquires `LLMSession`'s shared `BackgroundTaskLease`:
-  - **Idle (Ride Voice off & mic off) on Metal:** unloads Metal weights to prevent `Error 6` (reloaded lazily next time you start voice/mic/Load All).
-  - **Armed or recording on Metal:** switches LFM3 to CPU (`n_gpu = 0`), skipping mid-load `prewarm()` if locked mid-load.
+  - **Idle (Ride Voice off & mic off) on Metal:** *always* unloads resident/loading Metal weights (`.unloadIdle`) to prevent `Error 6`, even when `Auto-Switch GPU↔CPU` is OFF (reloaded lazily next time you start voice/mic/Load All).
+  - **Armed or recording on Metal:** switches LFM3 to CPU (`n_gpu = 0`) when `Auto-Switch GPU↔CPU` is ON (skipping mid-load `prewarm()` if locked mid-load); when `Auto-Switch` is OFF, armed Ride Voice runs CPU-only from the start (`effectiveGpuLayers`).
   - **Zero-GPU (already CPU):** no change.
-- Returning to foreground triggers the 5 s **MetalSwitchPromptBanner** if eligible (§2.2).
+- Returning to foreground triggers the 5 s **MetalSwitchPromptBanner** if eligible (`Auto-Switch GPU↔CPU` must be ON; see §2.2).
 - Transient overlays (Control Center, Notification Center) do **not** trigger CPU downgrade.
 
 ---
@@ -325,6 +325,7 @@ Full-screen OLED-black (or daylight) instrument cluster. Locks device to landsca
   - **Clear** (red; disabled when empty)
 - Monospaced `TextEditor` with live `chars · words` counter.
 - **Save & Rewarm:** persists prompt, clears conversation & gate stats, resets/re-prewarms LLM prefix cache, and dismisses. (**Cancel** discards edits.)
+- **One-time migration:** On first launch below `lab.llm.systemPromptMigrationVersion = 1`, `LLMSession` silently resets stale saved prompts to `LLMConfig.defaultSystemPrompt`.
 
 ---
 

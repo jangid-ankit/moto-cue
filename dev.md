@@ -140,7 +140,7 @@ xcodebuild \
 - **Mock OBD2:** **Bike & Rides** tab → **Mock Ride** (`~5 Hz` synthetic RPM, speed, MAP, TPS, oil temp).
 - **Navigation Simulation:** **Nav** tab → pick a **Mumbai Ride Preset** (or search a destination) → **Simulate** (speed slider, scrub bar, `+80 m` off-route injector, **Test Alt** route prompt).
 - **Voice Pipeline / Developer Lab:** Settings (`Voice & Compute`) → toggle **Developer Lab** to reveal the standalone STT/LLM/TTS lab and benchmark sweeps.
-- **CSV Recording:** Toggle **Auto-Record Ride CSV** in **Voice & Compute** Settings or on the **Bike & Rides** tab to log automatically when OBD2 polling or navigation starts.
+- **CSV Recording:** Toggle **Auto-Record Ride CSV** in **Voice & Compute** Settings or on the **Bike & Rides** tab to log automatically when OBD2 begins polling or when navigation starts while OBD2 is polling.
 
 ---
 
@@ -150,6 +150,7 @@ xcodebuild \
 neurotorq-ai-v1/
 ├── README.md                                # Short project overview
 ├── dev.md                                   # This developer & agent guide
+├── ui.md                                    # Complete screen, sheet, control & user-flow catalog
 ├── state.md                                 # Live handoff state, profiling metrics, roadmap
 ├── Config/
 │   ├── Secrets.xcconfig                     # Committed wrapper (#include? "Local.xcconfig")
@@ -233,6 +234,6 @@ git diff --stat                # Review scope before committing
 | Places Search Along Route returns **HTTP 400** | Ensure `routingParameters.travelMode` stays `"DRIVE"` (Places API New rejects `"TWO_WHEELER"` with `searchAlongRouteParameters`). |
 | `xcodebuild test` hangs or takes several minutes | Physical iPhone is locked or screen turned off. Unlock the device and keep it awake during test execution. |
 | High idle CPU during a ride / battery soak | Confirm you installed a **Release** build (not Debug from `xcodebuild test`). |
-| Ride voice audio crashes / freezes when locking phone | Ensure `Auto-Switch GPU↔CPU` is on (or use `Zero-GPU` preset) so Metal is quiesced on backgrounding. |
+| Ride voice audio crashes / freezes when locking phone | Idle Metal weights always unload on backgrounding; keep `Auto-Switch GPU↔CPU` on (or use `Zero-GPU` preset) so armed/recording Metal runs on CPU when locked. |
 | Honda BTU won't auto-reconnect after fork | Bundle ID / Keychain access group changed; re-pair Honda BTU once under the new bundle ID. |
 | Navigation shows no origin GPS fix | Grant Location permission via the banner in the **Nav** tab (or iOS Settings); routing auto-resumes after tapping **Allow**. |

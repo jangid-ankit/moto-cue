@@ -22,7 +22,7 @@ Pure-Swift iOS motorcycle riding voice assistant combining:
 ### 1. Voice Pipeline & Audio Modes (`VoiceEngineMode`)
 - **Always-On Gated (`alwaysOnGated`):** Continuous duplex `AVAudioEngine` with RMS silence gate (`400 ms` pre-roll, `1.2 s` holdover), `1T ORT` (`MOONSHINE_ORT_SINGLE_THREAD=1`), OBD2 `+6 dB` running-engine compensation, and automatic interruption/route/format recovery. Honda `ENT` taps accept faster alternate routes, interrupt nav cues, barge in, or toggle mic mute.
 - **ENT On-Demand (`entOnDemand`):** Zero idle mic drain (`AVAudioSession` deactivated between turns so A2DP music resumes). Short `ENT` taps run single turns through `VoiceSessionCoordinator` (`Automatic`, `CallKit HFP`, or `Direct` + optional A2DP TTS) with an 8 s speech window and optional 8 s follow-up window.
-- **Ride Voice & Auto-Record CSV:** Arms the stack with background `ENT` reconnection across ignition brownouts. Optional **Auto-Record Ride CSV** toggle starts logging automatically when OBD2 begins polling or navigation starts.
+- **Ride Voice & Auto-Record CSV:** Arms the stack with background `ENT` reconnection across ignition brownouts. Optional **Auto-Record Ride CSV** toggle starts logging automatically when OBD2 begins polling or when navigation starts while OBD2 is polling.
 
 ### 2. Compute Auto-Switch & Background Safety
 - **Auto-Switch GPU ↔ CPU:** Runs `LFM3-1.7B` on Metal GPU (`n_gpu=99`) when unlocked in foreground. On real background/lock (ignoring transient overlays like Control Center), it **unloads Metal when idle** and **switches to CPU (`n_gpu=0`) when armed or recording** to prevent Metal `Error 6`.
