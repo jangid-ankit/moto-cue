@@ -129,6 +129,17 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertEqual(
       RideVoicePolicy.effectiveGpuLayers(savedGpuLayers: 0, isRideArmed: true, autoSwitchOnBackground: true, isAppActive: true),
       0)
+
+    // computeTag comes from actual generation metrics label, not post-TTS state
+    XCTAssertEqual(
+      LLMSession.normalizedComputeTag(from: "CPU (n_gpu=0, t=4)", fallback: "Metal GPU"),
+      "CPU")
+    XCTAssertEqual(
+      LLMSession.normalizedComputeTag(from: "Metal GPU (ngl=99)", fallback: "CPU"),
+      "Metal GPU")
+    XCTAssertEqual(
+      LLMSession.normalizedComputeTag(from: "Apple FM", fallback: "FM"),
+      "FM")
   }
 
   func testHondaReconnectStateTransitionsWhileRideVoiceArmed() {
@@ -332,5 +343,18 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     for real in ["Yes", "No", "Hi", "What is my RPM?", "Okay, what is my current speed?", "ETA"] {
       XCTAssertFalse(DeterministicIntentRouter.isFillerOnlyUtterance(real), "Should not ignore: \(real)")
     }
+  }
+
+  func testAppAppearanceColorSchemeMapping() {
+    XCTAssertNil(AppAppearance.system.colorScheme)
+    XCTAssertEqual(AppAppearance.light.colorScheme, .light)
+    XCTAssertEqual(AppAppearance.dark.colorScheme, .dark)
+    XCTAssertFalse(AppTheme.make(for: .light).isDark)
+    XCTAssertTrue(AppTheme.make(for: .dark).isDark)
+
+    XCTAssertEqual(SystemPromptPreset.matching(LLMConfig.bikeNavigationSystemPrompt), .bikeRoute)
+    XCTAssertEqual(SystemPromptPreset.matching(LLMConfig.defaultSystemPrompt), .telemetry)
+    XCTAssertEqual(SystemPromptPreset.matching(SystemPromptPreset.generalAssistantPrompt), .general)
+    XCTAssertEqual(SystemPromptPreset.matching("Custom prompt text"), .custom)
   }
 }

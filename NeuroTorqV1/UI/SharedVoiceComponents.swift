@@ -1,69 +1,153 @@
 import SwiftUI
 
+struct BalancedActionButton: View {
+  let title: String
+  var systemImage: String? = nil
+  var isPrimary: Bool = false
+  var tint: Color? = nil
+  var isLoading: Bool = false
+  var minHeight: CGFloat = 38
+  let action: () -> Void
+
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.isEnabled) private var isEnabled
+
+  var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
+    let fillColor: Color = isPrimary ? (tint ?? theme.accentBlue) : theme.surfaceSubtle
+    let inkColor: Color = isPrimary ? theme.filledActionForeground : (tint ?? theme.textPrimary)
+
+    Button(action: action) {
+      HStack(spacing: 4) {
+        if isLoading {
+          ProgressView()
+            .controlSize(.mini)
+            .tint(inkColor)
+        } else if let systemImage {
+          Image(systemName: systemImage)
+            .font(.caption2.weight(.semibold))
+        }
+        Text(title)
+          .font(.caption.weight(.semibold))
+          .lineLimit(1)
+          .minimumScaleFactor(0.78)
+      }
+      .foregroundStyle(inkColor)
+      .frame(maxWidth: .infinity, minHeight: minHeight)
+      .padding(.horizontal, 6)
+      .background(fillColor, in: RoundedRectangle(cornerRadius: 10))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10)
+          .stroke(isPrimary ? fillColor : theme.border, lineWidth: isPrimary ? 0 : 1)
+      )
+      .opacity(isEnabled ? 1.0 : 0.45)
+    }
+    .buttonStyle(.plain)
+  }
+}
+
+enum SystemPromptPreset: Equatable, Sendable {
+  case bikeRoute
+  case telemetry
+  case general
+  case custom
+
+  static let generalAssistantPrompt =
+    "You are an ultra-concise voice assistant. Answer in one short spoken sentence (under 20 words), plain text only, no markdown or bullet points."
+
+  static func matching(_ raw: String) -> SystemPromptPreset {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed == LLMConfig.bikeNavigationSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+      return .bikeRoute
+    }
+    if trimmed == LLMConfig.defaultSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+      return .telemetry
+    }
+    if trimmed == generalAssistantPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+      return .general
+    }
+    return .custom
+  }
+}
+
 struct SystemPromptSheet: View {
   @ObservedObject var llm: LLMSession
   @ObservedObject var stt: STTSession
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var colorScheme
   @State private var draftPrompt: String = ""
 
-  private static let generalAssistantPrompt =
-    "You are an ultra-concise voice assistant. Answer in one short spoken sentence (under 20 words), plain text only, no markdown or bullet points."
+  private var activePreset: SystemPromptPreset {
+    SystemPromptPreset.matching(draftPrompt)
+  }
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     NavigationStack {
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 6) {
-          Button("Bike + Route") {
+          BalancedActionButton(
+            title: "Bike + Route",
+            isPrimary: activePreset == .bikeRoute,
+            minHeight: 34
+          ) {
             draftPrompt = LLMConfig.bikeNavigationSystemPrompt
           }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.small)
 
-          Button("Telemetry") {
+          BalancedActionButton(
+            title: "Telemetry",
+            isPrimary: activePreset == .telemetry,
+            minHeight: 34
+          ) {
             draftPrompt = LLMConfig.defaultSystemPrompt
           }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
 
-          Button("General") {
-            draftPrompt = Self.generalAssistantPrompt
+          BalancedActionButton(
+            title: "General",
+            isPrimary: activePreset == .general,
+            minHeight: 34
+          ) {
+            draftPrompt = SystemPromptPreset.generalAssistantPrompt
           }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
 
-          Spacer()
-
-          Button("Clear", role: .destructive) {
+          BalancedActionButton(
+            title: "Clear",
+            tint: theme.danger,
+            minHeight: 34
+          ) {
             draftPrompt = ""
           }
-          .font(.caption)
+          .frame(width: 58)
+          .disabled(draftPrompt.isEmpty)
         }
 
         TextEditor(text: $draftPrompt)
           .font(.caption.monospaced())
+          .scrollContentBackground(.hidden)
           .padding(6)
-          .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
+          .background(theme.surface, in: RoundedRectangle(cornerRadius: 10))
           .overlay(
             RoundedRectangle(cornerRadius: 10)
-              .stroke(.separator.opacity(0.5), lineWidth: 1)
+              .stroke(theme.border, lineWidth: 1)
           )
 
         HStack {
           Text("\(draftPrompt.count) chars · ~\(max(0, draftPrompt.split(whereSeparator: \.isWhitespace).count)) words")
             .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(theme.textSecondary)
           Spacer()
           Text("Saved across launches")
             .font(.caption2)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(theme.textTertiary)
         }
 
         Text("Saving clears the current conversation and re-prewarms the LLM prefix cache. Live OBD2 readings attach per-turn without busting this cached prefix.")
           .font(.caption2)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(theme.textSecondary)
       }
       .padding()
-      .navigationTitle("System Prompt & Context")
+      .background(theme.canvasBackground.ignoresSafeArea())
+      .navigationTitle("Prompt")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
@@ -90,14 +174,17 @@ struct MicMeterBarView: View {
   @ObservedObject var meter: MicMeterState
   let isMicMuted: Bool
   let gateMode: MicGateMode
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
+    let activeColor = isMicMuted ? theme.warning : (meter.isGateOpen ? theme.success : theme.textTertiary.opacity(0.45))
     HStack(spacing: 8) {
       GeometryReader { geo in
         ZStack(alignment: .leading) {
-          Capsule().fill(.quaternary)
+          Capsule().fill(theme.surfaceSubtle)
           Capsule()
-            .fill(isMicMuted ? Color.orange : (meter.isGateOpen ? Color.green : Color.secondary.opacity(0.4)))
+            .fill(activeColor)
             .frame(width: max(4, geo.size.width * CGFloat(isMicMuted ? 0 : meter.level)))
         }
       }
@@ -105,15 +192,16 @@ struct MicMeterBarView: View {
 
       Text(String(format: "%.0f dB", meter.rmsDB))
         .font(.caption2.monospacedDigit())
-        .foregroundStyle(.secondary)
+        .foregroundStyle(theme.textSecondary)
         .frame(width: 48, alignment: .trailing)
 
       Text(isMicMuted ? "MUTED" : (gateMode == .rmsGate ? (meter.isGateOpen ? "OPEN" : "GATED") : "LIVE"))
         .font(.caption2.bold())
+        .foregroundStyle(isMicMuted ? theme.warning : (meter.isGateOpen ? theme.success : theme.textSecondary))
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(
-          isMicMuted ? Color.orange.opacity(0.2) : (meter.isGateOpen ? Color.green.opacity(0.2) : Color.secondary.opacity(0.15)),
+          isMicMuted ? theme.warning.opacity(0.18) : (meter.isGateOpen ? theme.success.opacity(0.18) : theme.surfaceSubtle),
           in: Capsule()
         )
     }
@@ -161,22 +249,27 @@ struct MetricTile: View {
   let title: String
   let value: String
   let subtitle: String
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     VStack(alignment: .leading, spacing: 2) {
       Text(title)
         .font(.caption2)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(theme.textSecondary)
       Text(value)
         .font(.caption.bold())
+        .foregroundStyle(theme.textPrimary)
         .lineLimit(1)
+        .minimumScaleFactor(0.75)
       Text(subtitle)
         .font(.caption2)
-        .foregroundStyle(.tertiary)
+        .foregroundStyle(theme.textTertiary)
         .lineLimit(1)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(8)
-    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    .background(theme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+    .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border.opacity(0.8), lineWidth: 0.5))
   }
 }

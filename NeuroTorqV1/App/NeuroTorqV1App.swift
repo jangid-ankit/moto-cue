@@ -137,12 +137,16 @@ final class AppContainer: ObservableObject {
 struct NeuroTorqV1App: App {
   @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
   @StateObject private var app = AppContainer()
+  @Environment(\.scenePhase) private var scenePhase
   @AppStorage("lab.pipeline.autoLoadOnLaunch") private var autoLoadOnLaunch: Bool = false
   @State private var didAutoLoad = false
 
   var body: some Scene {
     WindowGroup {
       ContentView(app: app)
+        .onChange(of: scenePhase) { _, newPhase in
+          app.rideVoice.handleScenePhaseChange(newPhase)
+        }
         .task {
           app.refreshAssetStatus()
 

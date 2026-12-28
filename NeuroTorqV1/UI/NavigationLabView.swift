@@ -6,9 +6,12 @@ struct NavigationLabView: View {
   @ObservedObject var tts: TTSSession
   var onOpenLiveConsole: (() -> Void)? = nil
 
+  @Environment(\.colorScheme) private var colorScheme
   @State private var destinationInput: String = ""
   @State private var showKeySheet = false
   @State private var draftAPIKey: String = ""
+
+  private var theme: AppTheme { AppTheme.make(for: colorScheme) }
 
   var body: some View {
     NavigationStack {
@@ -50,7 +53,7 @@ struct NavigationLabView: View {
             showKeySheet = true
           } label: {
             Image(systemName: navigation.apiKeySource == .missing ? "key.slash" : "key.fill")
-              .foregroundStyle(navigation.apiKeySource == .missing ? .orange : .green)
+              .foregroundStyle(navigation.apiKeySource == .missing ? theme.warning : theme.success)
           }
           .accessibilityLabel("Google Routes API Key")
         }
@@ -133,25 +136,25 @@ struct NavigationLabView: View {
       if hasVisibleHudBadge {
         HStack(spacing: 6) {
           if navigation.onFlyover {
-            statusBadge("ON FLYOVER", color: .purple)
+            statusBadge("ON FLYOVER", color: theme.flyover)
           }
           if navigation.isOffRoute {
-            statusBadge("OFF ROUTE (\(Int(navigation.distanceFromRouteM))m)", color: .red)
+            statusBadge("OFF ROUTE (\(Int(navigation.distanceFromRouteM))m)", color: theme.danger)
           }
           if navigation.isDeadReckoning {
-            statusBadge("DEAD RECKONING", color: .orange)
+            statusBadge("DEAD RECKONING", color: theme.warning)
           }
           if navigation.options.isMuted {
-            statusBadge("MUTED", color: .secondary)
+            statusBadge("MUTED", color: theme.textSecondary)
           }
           if let deg = navigation.upcomingCurveDeg {
-            statusBadge(String(format: "CURVE %.0f°", deg), color: .yellow)
+            statusBadge(String(format: "CURVE %.0f°", deg), color: theme.warning)
           }
           Spacer()
           if !tts.isReady {
             Text("Load TTS for audio")
               .font(.caption2)
-              .foregroundStyle(.orange)
+              .foregroundStyle(theme.warning)
           }
         }
       }
@@ -338,8 +341,8 @@ struct NavigationLabView: View {
               Task { _ = await navigation.fetchAndClassifyPOIs(category: category) }
             }
             .buttonStyle(.borderedProminent)
-            .tint(selected ? .blue : .secondary.opacity(0.35))
-            .foregroundStyle(selected ? Color.white : Color.primary)
+            .tint(selected ? theme.accentBlue : theme.surfaceSubtle)
+            .foregroundStyle(selected ? theme.filledActionForeground : theme.textPrimary)
             .controlSize(.small)
             .disabled(navigation.isSearchingPOIs)
           }
@@ -415,13 +418,13 @@ struct NavigationLabView: View {
       Spacer()
       switch item.status {
       case .openAhead:
-        statusBadge("OPEN", color: .green)
+        statusBadge("OPEN", color: theme.success)
       case .unknownAhead:
-        statusBadge("AHEAD", color: .blue)
+        statusBadge("AHEAD", color: theme.accentBlue)
       case .closedAhead:
-        statusBadge("CLOSED", color: .red)
+        statusBadge("CLOSED", color: theme.danger)
       case .passed:
-        statusBadge("PASSED", color: .secondary)
+        statusBadge("PASSED", color: theme.textSecondary)
       }
     }
   }
@@ -436,7 +439,7 @@ struct NavigationLabView: View {
           showKeySheet = true
         }
         .font(.caption.bold())
-        .foregroundStyle(navigation.apiKeySource == .missing ? .orange : .green)
+        .foregroundStyle(navigation.apiKeySource == .missing ? theme.warning : theme.success)
       }
       LabeledContent("Location Auth") {
         HStack(spacing: 8) {

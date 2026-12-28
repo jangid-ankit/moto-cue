@@ -983,6 +983,7 @@ private struct ConsoleVoiceCaptionView: View {
   @ObservedObject var llm: LLMSession
   @ObservedObject var tts: TTSSession
   let palette: ConsoleClusterPalette
+  @Environment(\.colorScheme) private var colorScheme
 
   @State private var baselineTurnId: UUID?
   @State private var displayedText: String?
@@ -1016,7 +1017,7 @@ private struct ConsoleVoiceCaptionView: View {
           Capsule()
             .stroke(palette.economyGreen.opacity(0.45), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 8, y: 2)
         .transition(.opacity.combined(with: .move(edge: .bottom)))
         .allowsHitTesting(false)
       }

@@ -3,9 +3,12 @@ import SwiftUI
 struct BluetoothTelemetryView: View {
   @ObservedObject var honda: HondaBTUStore
   @ObservedObject var telemetry: TelemetryStore
+  @Environment(\.colorScheme) private var colorScheme
 
   @State private var showScanSheet = false
   @State private var showDiagnosticsSheet = false
+
+  private var theme: AppTheme { AppTheme.make(for: colorScheme) }
 
   var body: some View {
     NavigationStack {
@@ -71,7 +74,7 @@ struct BluetoothTelemetryView: View {
           Spacer()
           Text(obdBadgeText)
             .font(.caption.monospaced())
-            .foregroundStyle(telemetry.connectedDeviceId != nil ? .green : .secondary)
+            .foregroundStyle(telemetry.connectedDeviceId != nil ? theme.success : theme.textSecondary)
         }
         Text(telemetry.statusMessage)
           .font(.caption)
@@ -168,7 +171,7 @@ struct BluetoothTelemetryView: View {
           .controlSize(.mini)
         }
         ProgressView(value: fraction)
-          .tint(telemetry.fuelTank.remainingL <= telemetry.fuelTank.reserveL ? .orange : .green)
+          .tint(telemetry.fuelTank.remainingL <= telemetry.fuelTank.reserveL ? theme.warning : theme.success)
       }
 
       Toggle("Keep Screen Awake", isOn: $telemetry.keepScreenAwake)
@@ -181,15 +184,16 @@ struct BluetoothTelemetryView: View {
             telemetry.startRideRecording()
           }
         }
+        .foregroundStyle(theme.filledActionForeground)
         .buttonStyle(.borderedProminent)
-        .tint(telemetry.isRecording ? .red : .green)
+        .tint(telemetry.isRecording ? theme.danger : theme.success)
         .controlSize(.small)
         .disabled(telemetry.connectedDeviceId == nil || telemetry.isMockMode)
 
         if let hc = telemetry.healthCheck {
           Text("MIL: \(hc.milOn == true ? "ON" : "OFF") (\(hc.dtcCount ?? 0) DTC)")
             .font(.caption.monospaced())
-            .foregroundStyle(hc.milOn == true ? .red : .secondary)
+            .foregroundStyle(hc.milOn == true ? theme.danger : theme.textSecondary)
         }
       }
     }

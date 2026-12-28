@@ -79,6 +79,8 @@ final class LLMSession: ObservableObject {
 
   @Published private(set) var loadedBackend: LLMBackendKind?
   @Published private(set) var activeRuntimeGpuLayers: Int32 = 99
+  @Published private(set) var lastComputeSwitch: String = "—"
+  @Published private(set) var computeSwitchLog: [String] = []
   @Published private(set) var isLoading: Bool = false
   @Published private(set) var isGenerating: Bool = false
   @Published private(set) var isSweeping: Bool = false
@@ -95,8 +97,15 @@ final class LLMSession: ObservableObject {
 
   let downloader = GGUFDownloader()
   private var backend: (any LLMGenerating)?
+  private var pendingRuntimeSwitch: (layers: Int32, reason: String)?
   private var currentTurnAccumulatedText: String = ""
   private var isAppActive: Bool { UIApplication.shared.applicationState == .active }
+
+  nonisolated static func normalizedComputeTag(from computeLabel: String, fallback: String) -> String {
+    if computeLabel.hasPrefix("CPU") { return "CPU" }
+    if computeLabel.hasPrefix("Metal") { return "Metal GPU" }
+    return fallback
+  }
 
   var currentConfig: LLMConfig {
     makeConfig(nGpuLayers: activeRuntimeGpuLayers)
@@ -179,47 +188,101 @@ final class LLMSession: ObservableObject {
       status = "Load failed: \(error.localizedDescription)"
     }
     isLoading = false
+    if let pending = pendingRuntimeSwitch {
+      pendingRuntimeSwitch = nil
+      await switchRuntimeGpuLayers(pending.layers, reason: pending.reason)
+    }
   }
 
   /// Safely quiesces an active Metal/CPU model and reloads with `targetLayers` without modifying
-  /// the user's saved `nGpuLayers` preference. Used by Auto-Switch and Ride Voice safety.
+  /// the user's saved `nGpuLayers` preference. Coalesces overlapping requests so lock-screen
+  /// switches to CPU are never dropped while a load or previous switch is in flight.
   func switchRuntimeGpuLayers(_ targetLayers: Int32, reason: String) async {
-    guard let loadedBackend, loadedBackend.requiresDownload else { return }
-    guard activeRuntimeGpuLayers != targetLayers else { return }
-    guard !isLoading && !isSwitchingCompute else { return }
-    guard let modelPath = downloader.fileURL(for: loadedBackend)?.path else { return }
+    if isLoading || isSwitchingCompute {
+      pendingRuntimeSwitch = (layers: targetLayers, reason: reason)
+      return
+    }
+    guard let loadedBackend, loadedBackend.requiresDownload else {
+      pendingRuntimeSwitch = nil
+      return
+    }
+    guard activeRuntimeGpuLayers != targetLayers else {
+      pendingRuntimeSwitch = nil
+      return
+    }
 
     isSwitchingCompute = true
     defer { isSwitchingCompute = false }
 
-    if isGenerating {
-      backend?.requestCancel()
-    }
-    await backend?.unload()
-    backend = nil
-
-    let label = targetLayers == 0 ? "CPU" : "Metal GPU"
-    status = "Switching to \(label) (\(reason))…"
-
-    let instance = LlamaLFM3Backend(kind: loadedBackend)
-    do {
-      let loaded = try await instance.load(modelPath: modelPath, config: makeConfig(nGpuLayers: targetLayers))
-      backend = instance
-      activeRuntimeGpuLayers = targetLayers
-      lastLoadMs = loaded.loadMs
-      modelMemoryDeltaMB = loaded.memDeltaMB
-      currentMemoryMB = loaded.totalMemMB
-
-      if usePrefixCache {
-        let warm = try await instance.prewarm(systemPrompt: systemPrompt)
-        lastPrewarmMs = warm.prefillMs
+    var nextRequest: (layers: Int32, reason: String)? = (layers: targetLayers, reason: reason)
+    while let request = nextRequest {
+      nextRequest = nil
+      guard let activeBackendKind = self.loadedBackend, activeBackendKind.requiresDownload else {
+        pendingRuntimeSwitch = nil
+        break
       }
-      status = "\(label) ready (\(reason))"
-    } catch {
-      self.loadedBackend = nil
-      self.backend = nil
-      status = "Compute switch failed: \(error.localizedDescription)"
+      guard activeRuntimeGpuLayers != request.layers else {
+        if let pending = pendingRuntimeSwitch {
+          pendingRuntimeSwitch = nil
+          nextRequest = pending
+        }
+        continue
+      }
+      guard let modelPath = downloader.fileURL(for: activeBackendKind)?.path else {
+        pendingRuntimeSwitch = nil
+        break
+      }
+
+      if isGenerating {
+        backend?.requestCancel()
+      }
+      await backend?.unload()
+      backend = nil
+
+      let label = request.layers == 0 ? "CPU" : "Metal GPU"
+      status = "Switching to \(label) (\(request.reason))…"
+
+      let instance = LlamaLFM3Backend(kind: activeBackendKind)
+      do {
+        let loaded = try await instance.load(modelPath: modelPath, config: makeConfig(nGpuLayers: request.layers))
+        backend = instance
+        activeRuntimeGpuLayers = request.layers
+        lastLoadMs = loaded.loadMs
+        modelMemoryDeltaMB = loaded.memDeltaMB
+        currentMemoryMB = loaded.totalMemMB
+
+        if usePrefixCache {
+          let warm = try await instance.prewarm(systemPrompt: systemPrompt)
+          lastPrewarmMs = warm.prefillMs
+        }
+        recordComputeSwitch("\(label) · \(request.reason)")
+        status = "\(label) ready (\(request.reason))"
+      } catch {
+        self.loadedBackend = nil
+        self.backend = nil
+        pendingRuntimeSwitch = nil
+        recordComputeSwitch("Failed -> \(label) (\(request.reason))")
+        status = "Compute switch failed: \(error.localizedDescription)"
+        break
+      }
+
+      if let pending = pendingRuntimeSwitch {
+        pendingRuntimeSwitch = nil
+        nextRequest = pending
+      }
     }
+  }
+
+  func recordComputeSwitch(_ summary: String) {
+    lastComputeSwitch = summary
+    let fmt = DateFormatter()
+    fmt.dateFormat = "HH:mm:ss"
+    let line = "\(fmt.string(from: Date()))  \(summary)"
+    computeSwitchLog.insert(line, at: 0)
+    if computeSwitchLog.count > 6 {
+      computeSwitchLog.removeLast()
+    }
+    print("COMPUTE_SWITCH: \(line)")
   }
 
   func prewarmPrefix() async {
@@ -509,7 +572,7 @@ final class LLMSession: ObservableObject {
       tokPerSec: metrics.decodeTokPerSec,
       combinedMemoryMB: MemorySampler.currentFootprintMB(),
       thermalState: metrics.thermalStateLabel,
-      computeTag: activeComputeTag,
+      computeTag: Self.normalizedComputeTag(from: metrics.computeLabel, fallback: activeComputeTag),
       usedFastPath: false
     )
     let recordID = initialRecord.id
@@ -549,7 +612,7 @@ final class LLMSession: ObservableObject {
       tokPerSec: metrics.decodeTokPerSec,
       combinedMemoryMB: MemorySampler.currentFootprintMB(),
       thermalState: metrics.thermalStateLabel,
-      computeTag: activeComputeTag,
+      computeTag: Self.normalizedComputeTag(from: metrics.computeLabel, fallback: activeComputeTag),
       usedFastPath: false
     )
     if let idx = pipelineTurns.firstIndex(where: { $0.id == recordID }) {

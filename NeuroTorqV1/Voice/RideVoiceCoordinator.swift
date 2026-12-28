@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import SwiftUI
 import UIKit
 
 /// Pure state & compute transition rules so Ride Voice mode behavior can be unit-tested offline.
@@ -371,6 +372,7 @@ final class RideVoiceCoordinator: ObservableObject {
       Task { @MainActor [weak self] in
         guard let self else { return }
         await self.cancelActiveNavCueAsync(clearDeferred: false)
+        await self.ensureCpuIfLockedBeforeTurn(reason: "Locked safety guard")
         self.stt.setRunningEngineBoost(self.telemetry.hasRunningEngine())
         if self.isRideVoiceArmed { self.ridePhase = .thinking }
         await self.llm.handlePipelineTranscript(
@@ -451,6 +453,7 @@ final class RideVoiceCoordinator: ObservableObject {
       ridePhase = .thinking
       sessionCoordinator.setPhase(.thinking)
       statusBanner = "Answering: \(line.text)"
+      await ensureCpuIfLockedBeforeTurn(reason: "Locked safety guard")
 
       await llm.handlePipelineTranscript(
         line.text,
@@ -820,8 +823,23 @@ final class RideVoiceCoordinator: ObservableObject {
     let center = NotificationCenter.default
     observers = [
       center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        guard let self else { return }
+        let lease = MainActor.assumeIsolated {
+          BackgroundTaskLease.begin(name: "NeuroTorq.MetalToCPU.Resign")
+        }
         Task { @MainActor [weak self] in
-          await self?.handleWillResignActive()
+          defer { lease.end() }
+          await self?.handleTransitionToInactive(reason: "Locked / Background")
+        }
+      },
+      center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+        guard let self else { return }
+        let lease = MainActor.assumeIsolated {
+          BackgroundTaskLease.begin(name: "NeuroTorq.MetalToCPU.BG")
+        }
+        Task { @MainActor [weak self] in
+          defer { lease.end() }
+          await self?.handleTransitionToInactive(reason: "Entered Background")
         }
       },
       center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -832,30 +850,49 @@ final class RideVoiceCoordinator: ObservableObject {
     ]
   }
 
-  private func handleWillResignActive() async {
-    guard llm.isReady, llm.loadedBackend?.requiresDownload == true else { return }
+  func handleScenePhaseChange(_ phase: ScenePhase) {
+    switch phase {
+    case .inactive:
+      let lease = BackgroundTaskLease.begin(name: "NeuroTorq.SceneInactive")
+      Task { @MainActor [weak self] in
+        defer { lease.end() }
+        await self?.handleTransitionToInactive(reason: "Scene inactive")
+      }
+    case .background:
+      let lease = BackgroundTaskLease.begin(name: "NeuroTorq.SceneBackground")
+      Task { @MainActor [weak self] in
+        defer { lease.end() }
+        await self?.handleTransitionToInactive(reason: "Scene background")
+      }
+    case .active:
+      Task { @MainActor [weak self] in
+        await self?.handleDidBecomeActive()
+      }
+    @unknown default:
+      break
+    }
+  }
+
+  private func handleTransitionToInactive(reason: String) async {
+    let hasOrLoadingGGUF = llm.loadedBackend?.requiresDownload == true
+      || (llm.isLoading && llm.selectedBackend.requiresDownload)
+    guard hasOrLoadingGGUF else { return }
     guard isRideVoiceArmed || stt.isRecording || autoSwitchComputeOnBackground else { return }
     let targetLayers = RideVoicePolicy.effectiveGpuLayers(
       savedGpuLayers: llm.nGpuLayers,
       isRideArmed: isRideVoiceArmed,
       autoSwitchOnBackground: autoSwitchComputeOnBackground,
       isAppActive: false)
-    guard llm.activeRuntimeGpuLayers != targetLayers else { return }
+    guard llm.activeRuntimeGpuLayers != targetLayers || llm.isLoading || llm.isSwitchingCompute else { return }
+    await llm.switchRuntimeGpuLayers(targetLayers, reason: reason)
+  }
 
-    var bgTask: UIBackgroundTaskIdentifier = .invalid
-    bgTask = UIApplication.shared.beginBackgroundTask(withName: "NeuroTorq.MetalToCPU") {
-      if bgTask != .invalid {
-        UIApplication.shared.endBackgroundTask(bgTask)
-        bgTask = .invalid
-      }
-    }
-    defer {
-      if bgTask != .invalid {
-        UIApplication.shared.endBackgroundTask(bgTask)
-      }
-    }
-
-    await llm.switchRuntimeGpuLayers(targetLayers, reason: "Locked / Background")
+  private func ensureCpuIfLockedBeforeTurn(reason: String) async {
+    guard UIApplication.shared.applicationState != .active,
+          llm.loadedBackend?.requiresDownload == true,
+          llm.activeRuntimeGpuLayers != 0
+    else { return }
+    await llm.switchRuntimeGpuLayers(0, reason: reason)
   }
 
   private func handleDidBecomeActive() async {
@@ -863,14 +900,14 @@ final class RideVoiceCoordinator: ObservableObject {
   }
 
   private func syncComputeForCurrentLifecycle(reason: String) async {
-    guard llm.isReady, llm.loadedBackend?.requiresDownload == true else { return }
+    guard llm.loadedBackend?.requiresDownload == true else { return }
     let isAppActive = UIApplication.shared.applicationState == .active
     let targetLayers = RideVoicePolicy.effectiveGpuLayers(
       savedGpuLayers: llm.nGpuLayers,
       isRideArmed: isRideVoiceArmed,
       autoSwitchOnBackground: autoSwitchComputeOnBackground,
       isAppActive: isAppActive)
-    guard llm.activeRuntimeGpuLayers != targetLayers else { return }
+    guard llm.activeRuntimeGpuLayers != targetLayers || llm.isLoading || llm.isSwitchingCompute else { return }
     await llm.switchRuntimeGpuLayers(targetLayers, reason: reason)
   }
 
@@ -920,5 +957,32 @@ final class RideVoiceCoordinator: ObservableObject {
     engineWatchTimer?.invalidate()
     engineWatchTimer = nil
     stt.setRunningEngineBoost(false)
+  }
+}
+
+@MainActor
+private final class BackgroundTaskLease {
+  private var taskId: UIBackgroundTaskIdentifier
+
+  private init(taskId: UIBackgroundTaskIdentifier) {
+    self.taskId = taskId
+  }
+
+  static func begin(name: String) -> BackgroundTaskLease {
+    var leaseRef: BackgroundTaskLease?
+    let id = UIApplication.shared.beginBackgroundTask(withName: name) {
+      Task { @MainActor in
+        leaseRef?.end()
+      }
+    }
+    let lease = BackgroundTaskLease(taskId: id)
+    leaseRef = lease
+    return lease
+  }
+
+  func end() {
+    guard taskId != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(taskId)
+    taskId = .invalid
   }
 }

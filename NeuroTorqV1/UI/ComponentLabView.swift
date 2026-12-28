@@ -35,8 +35,10 @@ struct ComponentLabView: View {
 
 private struct STTLabPane: View {
   @ObservedObject var session: STTSession
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     Form {
       Section("Model & Tuning") {
         Picker("Model", selection: $session.selectedModel) {
@@ -61,17 +63,23 @@ private struct STTLabPane: View {
           .font(.caption)
           .lineLimit(2...4)
 
-        HStack {
-          Button(session.isLoading ? "Loading…" : (session.loadedModel == session.selectedModel ? "Reload" : "Load")) {
+        HStack(spacing: 8) {
+          BalancedActionButton(
+            title: session.isLoading ? "Loading…" : (session.loadedModel == session.selectedModel ? "Reload" : "Load"),
+            systemImage: session.loadedModel == session.selectedModel ? "arrow.clockwise" : "arrow.down.circle",
+            isPrimary: true,
+            isLoading: session.isLoading
+          ) {
             Task { await session.loadSelectedModel() }
           }
-          .buttonStyle(.borderedProminent)
           .disabled(session.isLoading || session.isRecording)
 
-          Button("Apply Keyterms Live") {
+          BalancedActionButton(
+            title: "Apply Keyterms",
+            systemImage: "text.badge.checkmark"
+          ) {
             session.applyDynamicKeyterms(session.parsedKeyterms)
           }
-          .buttonStyle(.bordered)
           .disabled(!session.isReadyForMic || !session.selectedModel.isStreaming)
         }
         Text(session.status)
@@ -84,11 +92,14 @@ private struct STTLabPane: View {
         if session.isRecording {
           MicMeterBarView(meter: session.micMeter, isMicMuted: session.isMicMuted, gateMode: session.micGateMode)
         }
-        Button(session.isRecording ? "Stop Mic" : "Start Mic") {
+        BalancedActionButton(
+          title: session.isRecording ? "Stop Mic" : "Start Mic",
+          systemImage: session.isRecording ? "stop.fill" : "mic.fill",
+          isPrimary: true,
+          tint: session.isRecording ? theme.danger : theme.accentBlue
+        ) {
           session.toggleRecording()
         }
-        .buttonStyle(.borderedProminent)
-        .tint(session.isRecording ? .red : .accentColor)
         .disabled(!session.isReadyForMic)
 
         if !session.liveText.isEmpty {
@@ -112,8 +123,10 @@ private struct STTLabPane: View {
 private struct LLMLabPane: View {
   @ObservedObject var llm: LLMSession
   @ObservedObject var telemetry: TelemetryStore
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
     Form {
       Section("Backend & Compute") {
         Picker("Backend", selection: $llm.selectedBackend) {
@@ -138,7 +151,7 @@ private struct LLMLabPane: View {
             } else {
               Text(String(format: "Downloaded (%.0f MB)", llm.downloader.diskSizeMB(for: llm.selectedBackend) ?? 0))
                 .font(.caption)
-                .foregroundStyle(.green)
+                .foregroundStyle(theme.success)
               Spacer()
               Button("Delete", role: .destructive) {
                 llm.downloader.delete(llm.selectedBackend)
@@ -158,23 +171,31 @@ private struct LLMLabPane: View {
         Stepper("Max Tokens: \(llm.maxTokens)", value: $llm.maxTokens, in: 24...256, step: 16)
         Toggle("Hybrid Prefix Cache", isOn: $llm.usePrefixCache)
 
-        HStack {
-          Button(llm.isLoading ? "Loading…" : "Load LLM") {
+        HStack(spacing: 8) {
+          BalancedActionButton(
+            title: llm.isLoading ? "Loading…" : "Load LLM",
+            systemImage: "arrow.clockwise",
+            isPrimary: true,
+            isLoading: llm.isLoading
+          ) {
             Task { await llm.loadSelectedBackend() }
           }
-          .buttonStyle(.borderedProminent)
           .disabled(llm.isLoading || llm.isGenerating)
 
-          Button("4 Bike Queries") {
+          BalancedActionButton(
+            title: "4 Queries",
+            systemImage: "play.fill"
+          ) {
             Task { await llm.runBikeQuerySweep(repeatCount: 1) }
           }
-          .buttonStyle(.bordered)
           .disabled(!llm.isReady || llm.isGenerating)
 
-          Button("Copy MD") {
+          BalancedActionButton(
+            title: "Copy MD",
+            systemImage: "doc.on.doc"
+          ) {
             llm.copyMarkdownReport()
           }
-          .buttonStyle(.bordered)
           .disabled(llm.results.isEmpty)
         }
         Text(llm.status)
@@ -238,23 +259,31 @@ private struct TTSLabPane: View {
           }
         }
 
-        HStack {
-          Button(tts.isLoading ? "Loading…" : "Load TTS") {
+        HStack(spacing: 8) {
+          BalancedActionButton(
+            title: tts.isLoading ? "Loading…" : "Load TTS",
+            systemImage: "arrow.clockwise",
+            isPrimary: true,
+            isLoading: tts.isLoading
+          ) {
             Task { await tts.loadSelectedBackend() }
           }
-          .buttonStyle(.borderedProminent)
           .disabled(tts.isLoading || tts.isSpeaking)
 
-          Button("4 Bike Replies") {
+          BalancedActionButton(
+            title: "4 Replies",
+            systemImage: "play.fill"
+          ) {
             Task { await tts.runBenchmarkSweep() }
           }
-          .buttonStyle(.bordered)
           .disabled(!tts.isReady || tts.isSpeaking)
 
-          Button("Copy MD") {
+          BalancedActionButton(
+            title: "Copy MD",
+            systemImage: "doc.on.doc"
+          ) {
             tts.copyMarkdownReport()
           }
-          .buttonStyle(.bordered)
           .disabled(tts.results.isEmpty)
         }
         Text(tts.status)
@@ -264,10 +293,13 @@ private struct TTSLabPane: View {
 
       Section("Speak Custom Text") {
         TextField("Text to speak", text: $tts.customText, axis: .vertical)
-        Button("Speak") {
+        BalancedActionButton(
+          title: "Speak",
+          systemImage: "waveform",
+          isPrimary: true
+        ) {
           Task { await tts.speakCustomText() }
         }
-        .buttonStyle(.borderedProminent)
         .disabled(!tts.isReady || tts.isSpeaking)
 
         ForEach(tts.results.reversed()) { r in
@@ -292,23 +324,30 @@ struct STTBenchmarkView: View {
       List {
         Section("two_cities.wav Benchmark") {
           Toggle("Include Non-Streaming Models", isOn: $session.includeNonStreamingInSweep)
-          HStack {
-            Button("Bench Selected") {
+          HStack(spacing: 8) {
+            BalancedActionButton(
+              title: "Bench",
+              systemImage: "gauge.with.dots.needle.67percent",
+              isPrimary: true
+            ) {
               Task { await session.benchmarkSelectedModel() }
             }
-            .buttonStyle(.borderedProminent)
             .disabled(session.isBenchmarking || session.isLoading)
 
-            Button("Sweep All") {
+            BalancedActionButton(
+              title: "Sweep All",
+              systemImage: "play.fill"
+            ) {
               Task { await session.benchmarkSweep() }
             }
-            .buttonStyle(.bordered)
             .disabled(session.isBenchmarking || session.isLoading)
 
-            Button("Copy MD") {
+            BalancedActionButton(
+              title: "Copy MD",
+              systemImage: "doc.on.doc"
+            ) {
               session.copyMarkdownReport()
             }
-            .buttonStyle(.bordered)
             .disabled(session.benchmarkResults.isEmpty)
           }
           if !session.benchmarkStatus.isEmpty {

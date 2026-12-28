@@ -65,6 +65,7 @@
 		AA000000000000000000003D /* GooglePlacesClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000003F /* GooglePlacesClient.swift */; };
 		AA000000000000000000003E /* places_along_route.json in Resources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000040 /* places_along_route.json */; };
 		AA000000000000000000003F /* LiveConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000041 /* LiveConsoleView.swift */; };
+		AA0000000000000000000040 /* AppTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000042 /* AppTheme.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -153,6 +154,7 @@
 		BB000000000000000000003F /* GooglePlacesClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GooglePlacesClient.swift; sourceTree = "<group>"; };
 		BB0000000000000000000040 /* places_along_route.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = places_along_route.json; sourceTree = "<group>"; };
 		BB0000000000000000000041 /* LiveConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveConsoleView.swift; sourceTree = "<group>"; };
+		BB0000000000000000000042 /* AppTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTheme.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -281,6 +283,7 @@
 			isa = PBXGroup;
 			children = (
 				BB000000000000000000001E /* ContentView.swift */,
+				BB0000000000000000000042 /* AppTheme.swift */,
 				BB000000000000000000001F /* LeanRideView.swift */,
 				BB0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift */,
 				BB000000000000000000002A /* SharedVoiceComponents.swift */,
@@ -504,6 +507,7 @@
 				AA000000000000000000001C /* STTSession.swift in Sources */,
 				AA000000000000000000001D /* RideVoiceCoordinator.swift in Sources */,
 				AA000000000000000000001E /* ContentView.swift in Sources */,
+				AA0000000000000000000040 /* AppTheme.swift in Sources */,
 				AA000000000000000000001F /* LeanRideView.swift in Sources */,
 				AA0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift in Sources */,
 				AA0000000000000000000029 /* SharedVoiceComponents.swift in Sources */,

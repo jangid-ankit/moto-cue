@@ -4,9 +4,15 @@ struct ContentView: View {
   let app: AppContainer
 
   @AppStorage("ui.developerLabEnabled") private var developerLabEnabled: Bool = false
+  @AppStorage(AppAppearance.storageKey) private var appearanceRaw: String = AppAppearance.system.rawValue
+  @AppStorage(AppAppearance.consoleAlwaysDarkKey) private var consoleAlwaysDark: Bool = false
   @State private var selectedTab: Int = 0
   @State private var showDeveloperLabSheet = false
   @State private var showLiveConsole = false
+
+  private var selectedAppearance: AppAppearance {
+    AppAppearance(rawValue: appearanceRaw) ?? .system
+  }
 
   var body: some View {
     TabView(selection: $selectedTab) {
@@ -76,6 +82,7 @@ struct ContentView: View {
         tts: app.tts,
         telemetry: app.telemetry
       )
+      .preferredColorScheme(selectedAppearance.colorScheme)
     }
     .fullScreenCover(isPresented: $showLiveConsole) {
       LiveConsoleView(
@@ -87,7 +94,9 @@ struct ContentView: View {
         tts: app.tts,
         stt: app.stt
       )
+      .preferredColorScheme(consoleAlwaysDark ? .dark : selectedAppearance.colorScheme)
     }
+    .preferredColorScheme(selectedAppearance.colorScheme)
   }
 }
 
