@@ -112,49 +112,58 @@ flowchart TD
 
 ## C. TTS Cue Arbitration
 
-Coordinated across `NavigationStore` (`DeferredNavigationCueSlot`, `NavigationSpeechPolicy`) and `RideVoiceCoordinator` (`activeNavCueToken`). See [ADR-007](decisions/007-navigation-arbitration.md) for rationale.
+Coordinated across `NavigationStore` (`DeferredNavigationCueSlot`, `NavigationCueFreshness`, `NavigationSpeechPolicy`) and `RideVoiceCoordinator` (`activeNavCueToken`, `alwaysOnTurnID`, `onDemandTurnID`). Updates the base policy recorded in [ADR-007](decisions/007-navigation-arbitration.md) so imminent maneuver/hazard cues can interrupt active assistant responses without playing stale cues.
 
 ```mermaid
 sequenceDiagram
     participant Nav as NavigationStore
-    participant Pol as NavigationSpeechPolicy / Slot
+    participant Pol as Freshness / SpeechPolicy
     participant RVC as RideVoiceCoordinator
     participant Audio as AVAudioSession / TTS / Mic
 
-    Nav->>Pol: emitOrEnqueueCue(cue)
-    alt Nav muted (and kind != .commandAck)
-        Pol-->>Nav: recordCueOnly (suppress speech)
-    else Speech disallowed OR isSpeakingCue
-        Pol->>Pol: deferredCueSlot.enqueueIfEligible (drop if isTimeCritical; overwrite single slot; 20 s TTL)
-        Pol-->>Nav: recordCueOnly
+    Nav->>Pol: emitOrEnqueueCue(cue) (stamps routeID)
+    alt Stale (stopped, routeID mismatch, age >= maxFreshAgeSec, step/along overshoot)
+        Pol-->>Nav: .dropStale (suppress, do not update lastSpokenCue)
+    else Muted (and kind != .commandAck) OR TTS unready/sweeping OR rider holding floor
+        Pol-->>Nav: .drop (time-critical) or .deferNonCritical (20 s single slot)
+    else Assistant responding (LLM/TTS/thinking/speaking) AND cue.canInterruptAssistant
+        Pol-->>RVC: .interruptAssistantAndSpeak
+        RVC->>Audio: invalidate turnID, cancel task/LLM, stopSpeaking(); adopt coordinator session or mute duplex mic
+        RVC->>Pol: re-check isCueFresh() after async cancel & TTS prep
+        RVC->>Audio: speak cue -> defer restores ENT Ready (endTurn) or unmutes Always-On mic
+    else Active nav cue AND cue.speechPriority > activeNavCuePriority
+        Pol-->>RVC: .preemptActiveNavCue
+        RVC->>Audio: transfer session/mic flags to new token, cancel old stream, re-check freshness, speak cue
     else Line free
-        Pol-->>RVC: activeCueDispatchID = UUID; await onSpeakCue(cue)
-        RVC->>RVC: token = UUID (activeNavCueToken)
-        alt duplexActive (stt.isRecording)
-            RVC->>Audio: mute mic if unmuted (activeNavCueDidMuteMic = true)
-        else idle (Ride Voice off or ENT Ready)
-            RVC->>Audio: setCategory(.playback, .spokenAudio, [.duckOthers]) + setActive(true)
-        end
-        RVC->>Audio: stream.enqueue(cue.text) -> drain -> tail sleep (250 ms duplex / 120 ms idle)
-        alt Preempted (voice turn / ENT #2 / stopRideVoice / nav mute)
-            RVC->>Audio: clear activeNavCueToken, cancel task & stream, player.stop()
-            Note over RVC,Audio: Old cue defer sees stillOwnsLine == false -> does NOT deactivate session, unmute mic, or reset isSpeaking
-        else Completed normally (stillOwnsLine == true)
-            RVC->>Audio: finishLiveSpeakingState(), unmute mic (if we muted it & still non-interactive) OR deactivateAudioSession()
-        end
+        Pol-->>RVC: .speakNow
+        RVC->>Audio: duplex (mute mic, 250 ms tail) OR idle (.playback/.spokenAudio [.duckOthers], 120 ms tail)
     end
 ```
+
+### Cue Urgency & Staleness Rules
+
+| Cue Kind(s) | `speechPriority` | `canInterruptAssistant` | `maxFreshAgeSec` | `passToleranceM` |
+|---|---:|---|---:|---:|
+| `.turnNow` | 3 | `true` | `4.0 s` | `15 m` |
+| `.hairpin`, `.curve` | 2 | `true` | `5.0 s` | `10 m` |
+| `.turnWarning` | 2 | `true` | `8.0 s` | `15 m` |
+| `.flyover` | 2 | `true` | `10.0 s` | `20 m` |
+| `.turnPreview` | 1 | `false` | `15.0 s` | `15 m` |
+| `.trafficJam` | 1 | `false` | `20.0 s` | `30 m` |
+| `.offRoute`, `.rerouted`, `.arrived`, `.alternateAvailable`, `.commandAck` | 1 | `false` | `20.0 s` | `∞` |
 
 ### Decision Matrix
 
 | State / Event | Proactive Nav Cue Behavior | Audio Session & Mic Ownership |
 |---|---|---|
-| Ride Voice `Off` (line free) | Speaks immediately via `speakProactiveNavigationCue`. | RVC activates `.playback` / `.spokenAudio` `[.duckOthers]` (never CallKit), waits `120 ms` tail, then deactivates. |
-| `Always-On` idle listening (line free) | Speaks immediately. | Reuses duplex session; mutes mic only if previously unmuted, waits `250 ms` tail, restores mic only if still non-interactive and not `.waitingBikeReconnect`. |
-| `ENT On-Demand` `entReady` (line free) | Speaks immediately (`ridePhase.isInteractiveVoiceActive == false`). | Same idle `.playback` / `.spokenAudio` ducking session; never activates CallKit. |
-| User speaking, LLM generating, TTS speaking/sweeping, or `ridePhase.isInteractiveVoiceActive` | `NavigationSpeechPolicy.canSpeakProactiveCue == false`. **Time-critical** cues drop; **non-critical** cue enters single-slot `DeferredNavigationCueSlot` (replaces any prior slot, expires after **20 s**). | Active voice turn retains full ownership; `watchdogTimer` (1 s, `.common` runloop) flushes deferred slot once free and unexpired (`recordInLog: false` avoids duplicate log). |
-| Preempted by voice turn start, `ENT` #2, `stopRideVoice()`, or Nav Mute | `activeNavCueToken` cleared before task cancel; `stream.cancel()` + `tts.player.stop()` run immediately. `stopRideVoice()` and Nav Mute also clear `deferredCueSlot`. | Cancelled cue's `defer` checks `stillOwnsLine` (`activeNavCueToken == token && !Task.isCancelled`) so it **cannot** deactivate a new turn's session, reset `isSpeaking`, or unmute the mic. |
-| Nav Mute enabled (`options.isMuted == true`) | Cancels active cue and clears deferred slot immediately. Only `.commandAck` cues bypass mute. | If muted mid-cue and no interactive turn is active, `cancelActiveNavCueFromNavigation()` unmutes duplex mic (if cue muted it) or deactivates idle playback session. |
+| Ride Voice `Off` or `ENT Ready` (line free, fresh) | `.speakNow` via `speakProactiveNavigationCue`. | RVC activates `.playback` / `.spokenAudio` `[.duckOthers]` (never CallKit), waits `120 ms` tail, then deactivates. |
+| `Always-On` idle listening (line free, fresh) | `.speakNow`. | Reuses duplex session; mutes mic only if previously unmuted, waits `250 ms` tail, restores mic only if still non-interactive and not `.waitingBikeReconnect`. |
+| Assistant responding (`llm.isGenerating`, `tts.isSpeaking`, `.thinking`, `.speaking`) + imminent cue (fresh) | `.interruptAssistantAndSpeak`. Invalidates `alwaysOnTurnID`/`onDemandTurnID`, cancels LLM (`cancelEpoch`) & stops TTS before opening cue stream; re-checks `isCueFresh` after async cancel and TTS prep. | `entOnDemand`: adopts active coordinator session (zero CallKit teardown churn), calls `prepareForTTSAsync()`, then `endTurn("nav_cue_interrupt")` -> `.entReady` in `defer`. `alwaysOnGated`: keeps duplex session muted, resets `.thinking` -> `.listeningGated` before unmuting mic in `defer`. Cancelled `LLMSession.handlePipelineTranscript` skips `finishLiveSpeakingState()` / `muteMic?(false)` / post-drain `navCommand`. |
+| Assistant responding + `.turnPreview` or non-critical cue | `.turnPreview` drops (`.drop`); non-critical enters single-slot `DeferredNavigationCueSlot` (replaces prior slot, **`20 s` TTL**). | Active voice turn retains full ownership; `watchdogTimer` (1 s, `.common` runloop) flushes deferred slot once free, unexpired, and still fresh (`recordInLog: false`). |
+| Rider holding floor (`stt.isUserSpeaking`, `.activatingAudio`, `.listeningTurn`, `.listeningFollowUp`) | Never interrupts the rider. Time-critical cues drop; non-critical cues enter `DeferredNavigationCueSlot`. | Rider keeps mic / session ownership intact. |
+| Active nav cue + higher-priority fresh cue (e.g., `.turnNow` > `.turnWarning` / `.trafficJam`) | `.preemptActiveNavCue`. | Transfers `duplexActive`/`wasMuted`/`activatedPlaybackSession`/`adoptedCoordinator`/`didInterruptAssistant` flags synchronously to the new `activeNavCueToken` before cancelling the old stream. |
+| Stale cue (stopped, `routeID` mismatch, age ≥ `maxFreshAgeSec`, `currentStepIndex >= targetStepIndex`, or `currentAlongM > targetAlongM + passToleranceM`) | `.dropStale` (logged, never updates `lastSpokenCue`, never interrupts). Route change in `activateRoute` also cancels active/deferred cues and rotates `activeRouteID`. | If suppressed after interrupting an assistant turn, `defer` still ends the adopted session or restores `.listeningGated` + mic mute cleanly. |
+| Preempted by voice turn start, `ENT` #2, `stopRideVoice()`, or Nav Mute | `clearActiveNavCueState()` clears token before task cancel; `stream.cancel()` + `tts.player.stop()` run immediately. `stopRideVoice()`, `activateRoute`, and Nav Mute also clear `deferredCueSlot`. | Cancelled cue's `defer` checks `stillOwnsLine` (`activeNavCueToken == token && !Task.isCancelled`) so it **cannot** deactivate a new turn's session, reset `isSpeaking`, or unmute the mic. Only `.commandAck` bypasses Nav Mute (and remains fresh without an active route). |
 
 ---
 

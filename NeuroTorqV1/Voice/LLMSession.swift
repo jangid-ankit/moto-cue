@@ -172,6 +172,8 @@ final class LLMSession: ObservableObject {
   private var backgroundLease: BackgroundTaskLease?
   private var currentTurnAccumulatedText: String = ""
   private var activeTurnID: UUID?
+  private var cancelledTurnID: UUID?
+  private var cancelEpoch: UInt64 = 0
   private var isAppActive: Bool { UIApplication.shared.applicationState == .active }
 
   private static let switchTimeFormatter: DateFormatter = {
@@ -530,6 +532,8 @@ final class LLMSession: ObservableObject {
   }
 
   func cancelGeneration() {
+    cancelEpoch &+= 1
+    cancelledTurnID = activeTurnID
     backend?.requestCancel()
     status = "Cancelled."
   }
@@ -642,6 +646,7 @@ final class LLMSession: ObservableObject {
       return
     }
 
+    let turnCancelEpoch = cancelEpoch
     let turnClockStart = Date()
     let firstAudioBox = FirstAudioTimestampBox()
     let ttsAvailable = tts?.isReady == true
@@ -649,9 +654,12 @@ final class LLMSession: ObservableObject {
     var liveTTS: (any TTSLiveStream)?
     var didMuteMic = false
     defer {
-      tts?.finishLiveSpeakingState()
-      if didMuteMic {
-        muteMic?(false)
+      let wasCancelled = Task.isCancelled || self.cancelEpoch != turnCancelEpoch
+      if !wasCancelled {
+        tts?.finishLiveSpeakingState()
+        if didMuteMic {
+          muteMic?(false)
+        }
       }
     }
 
@@ -659,6 +667,7 @@ final class LLMSession: ObservableObject {
       muteMic?(true)
       didMuteMic = true
       await onBeforeTTSSpeak?()
+      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
       if isAppActive {
         status = "1/4 Opening \(tts.loadedBackend?.shortName ?? "TTS") stream…"
       }
@@ -669,6 +678,10 @@ final class LLMSession: ObservableObject {
       } catch {
         status = "TTS open error: \(error.localizedDescription)"
         liveTTS = nil
+      }
+      if Task.isCancelled || self.cancelEpoch != turnCancelEpoch {
+        await liveTTS?.cancel()
+        return
       }
     }
 
@@ -699,13 +712,17 @@ final class LLMSession: ObservableObject {
         liveTTS.enqueue(deterministic.text)
         let summary = await liveTTS.finish()
         ttsAudioSec = summary.totalAudioSec
+        guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
         let drainTimeout = max(3.0, summary.totalAudioSec + 2.0)
         _ = await tts?.player.waitUntilDrained(timeoutSeconds: drainTimeout)
+        guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
         if configureAudioSessionForTTS {
           try? await Task.sleep(nanoseconds: 250_000_000)
+          guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
         }
       }
 
+      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
       if let navCommand = navIntent?.command, let navigation {
         Task { @MainActor in
           navigation.execute(navCommand)
@@ -761,13 +778,13 @@ final class LLMSession: ObservableObject {
       query: trimmed,
       turnContext: turnContext,
       sttLatencyMs: sttLatencyMs,
-      onFullTextUpdate: { full in
-        guard let activeTTS else { return }
+      onFullTextUpdate: { [weak self] full in
+        guard let self, let activeTTS, !Task.isCancelled, self.cancelEpoch == turnCancelEpoch else { return }
         if let phrase = chunkerBox.consume(fullText: full) {
           activeTTS.enqueue(phrase)
         }
       }
-    ) else {
+    ), !Task.isCancelled, self.cancelEpoch == turnCancelEpoch else {
       await liveTTS?.cancel()
       return
     }
@@ -792,19 +809,26 @@ final class LLMSession: ObservableObject {
 
     var ttsAudioSec: Double?
     if let liveTTS {
+      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else {
+        await liveTTS.cancel()
+        return
+      }
       if let remainder = chunkerBox.flushRemainder(fullText: metrics.responseText) {
         liveTTS.enqueue(remainder)
       }
       if isAppActive { status = "3/4 Waiting for TTS synth…" }
       let summary = await liveTTS.finish()
       ttsAudioSec = summary.totalAudioSec
+      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
       let drainTimeout = max(3.0, summary.totalAudioSec + 2.0)
       if isAppActive {
         status = String(format: "4/4 Playing %.1fs audio…", summary.totalAudioSec)
       }
       _ = await tts?.player.waitUntilDrained(timeoutSeconds: drainTimeout)
+      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
       if configureAudioSessionForTTS {
         try? await Task.sleep(nanoseconds: 250_000_000)
+        guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
       }
     }
 
@@ -862,6 +886,9 @@ final class LLMSession: ObservableObject {
       if activeTurnID == turnID {
         activeTurnID = nil
       }
+      if cancelledTurnID == turnID {
+        cancelledTurnID = nil
+      }
       isGenerating = false
       currentTurnAccumulatedText = ""
       currentMemoryMB = MemorySampler.currentFootprintMB()
@@ -870,7 +897,7 @@ final class LLMSession: ObservableObject {
     do {
       let raw = try await backend.generate(query: query, turnContext: turnContext, config: currentConfig) { [weak self] delta in
         Task { @MainActor in
-          guard let self, self.activeTurnID == turnID else { return }
+          guard let self, self.activeTurnID == turnID, self.cancelledTurnID != turnID else { return }
           self.currentTurnAccumulatedText += delta
           let full = self.currentTurnAccumulatedText
           if self.isAppActive {
@@ -878,6 +905,9 @@ final class LLMSession: ObservableObject {
           }
           onFullTextUpdate?(full)
         }
+      }
+      if cancelledTurnID == turnID || Task.isCancelled {
+        return nil
       }
       let metrics = LLMTurnMetrics(
         backend: raw.backend,

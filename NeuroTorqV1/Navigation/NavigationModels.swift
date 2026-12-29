@@ -437,6 +437,63 @@ enum NavigationCueKind: String, Equatable, Sendable {
   case arrived
   case alternateAvailable
   case commandAck
+
+  /// Imminent maneuver and road-hazard cues may interrupt an active assistant response.
+  /// Distant previews (e.g. 40 s highway `.turnPreview`) and informational cues do not.
+  var canInterruptAssistant: Bool {
+    switch self {
+    case .turnNow, .turnWarning, .flyover, .hairpin, .curve:
+      return true
+    case .turnPreview, .trafficJam, .offRoute, .rerouted, .arrived, .alternateAvailable, .commandAck:
+      return false
+    }
+  }
+
+  /// Higher priority cues may preempt lower priority active nav cues (e.g. `.turnNow` > `.trafficJam`).
+  var speechPriority: Int {
+    switch self {
+    case .turnNow:
+      return 3
+    case .turnWarning, .hairpin, .curve, .flyover:
+      return 2
+    case .turnPreview, .trafficJam, .offRoute, .rerouted, .arrived, .alternateAvailable, .commandAck:
+      return 1
+    }
+  }
+
+  /// Tight maximum age before a cue is suppressed as stale.
+  var maxFreshAgeSec: TimeInterval {
+    switch self {
+    case .turnNow:
+      return 4.0
+    case .hairpin, .curve:
+      return 5.0
+    case .turnWarning:
+      return 8.0
+    case .flyover:
+      return 10.0
+    case .turnPreview:
+      return 15.0
+    case .trafficJam, .offRoute, .rerouted, .arrived, .alternateAvailable, .commandAck:
+      return 20.0
+    }
+  }
+
+  /// Along-route overshoot tolerance (meters) past the target point before suppressing as stale.
+  var passToleranceM: Double {
+    switch self {
+    case .turnNow, .turnWarning, .turnPreview:
+      return 15.0
+    case .hairpin, .curve:
+      return 10.0
+    case .flyover:
+      return 20.0
+    case .trafficJam:
+      return 30.0
+    case .offRoute, .rerouted, .arrived, .alternateAvailable, .commandAck:
+      return .infinity
+    }
+  }
 }
 
 struct NavigationCue: Identifiable, Equatable, Sendable {
@@ -446,19 +503,45 @@ struct NavigationCue: Identifiable, Equatable, Sendable {
   let timestamp: Date
   /// Maneuver cues become stale if the rider passes the step while voice is busy.
   let isTimeCritical: Bool
+  /// Optional target step index for maneuver staleness checks on multi-step routes.
+  let targetStepIndex: Int?
+  /// Optional along-route distance (meters) of the maneuver / flyover / curve / jam start.
+  let targetAlongM: Double?
+  /// Route instance identifier stamped by `NavigationStore` to suppress cues across reroutes.
+  let routeID: UUID?
 
   init(
     id: UUID = UUID(),
     kind: NavigationCueKind,
     text: String,
     timestamp: Date = Date(),
-    isTimeCritical: Bool = true
+    isTimeCritical: Bool = true,
+    targetStepIndex: Int? = nil,
+    targetAlongM: Double? = nil,
+    routeID: UUID? = nil
   ) {
     self.id = id
     self.kind = kind
     self.text = text
     self.timestamp = timestamp
     self.isTimeCritical = isTimeCritical
+    self.targetStepIndex = targetStepIndex
+    self.targetAlongM = targetAlongM
+    self.routeID = routeID
+  }
+
+  func withRouteID(_ routeID: UUID?) -> NavigationCue {
+    guard self.routeID == nil, let routeID else { return self }
+    return NavigationCue(
+      id: id,
+      kind: kind,
+      text: text,
+      timestamp: timestamp,
+      isTimeCritical: isTimeCritical,
+      targetStepIndex: targetStepIndex,
+      targetAlongM: targetAlongM,
+      routeID: routeID
+    )
   }
 }
 

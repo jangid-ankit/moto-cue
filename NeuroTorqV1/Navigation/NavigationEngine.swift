@@ -50,6 +50,7 @@ struct NavigationEngine: Sendable {
   private(set) var lastRerouteRequestAt: Date?
   private(set) var consecutiveAutoReroutes: Int = 0
   var currentAlongRouteM: Double { lastAlongM }
+  var currentStepIndexForFreshness: Int { currentStepIndex }
 
   private var lastMatchedIndex: Int = 0
   private var lastAlongM: Double = 0
@@ -440,6 +441,8 @@ struct NavigationEngine: Sendable {
       let previewKey = "\(nextStepIdx):preview"
       let warnKey = "\(nextStepIdx):warn"
       let nowKey = "\(nextStepIdx):now"
+      let stepTargetIndex: Int? = nextStepIdx > currentStepIndex ? nextStepIdx : nil
+      let stepTargetAlongM: Double? = nextStepIdx > currentStepIndex ? targetStep.startAlongM : nil
 
       if let ttm {
         if ttm <= config.actionWarningSec && distToTurn <= 120.0 && !emittedStepCues.contains(nowKey) {
@@ -451,7 +454,9 @@ struct NavigationEngine: Sendable {
             kind: .turnNow,
             text: "\(actionLabel) now\(flyoverHint).",
             timestamp: now,
-            isTimeCritical: true
+            isTimeCritical: true,
+            targetStepIndex: stepTargetIndex,
+            targetAlongM: stepTargetAlongM
           )))
         } else if ttm <= config.earlyWarningSec && !emittedStepCues.contains(warnKey) {
           emittedStepCues.insert(warnKey)
@@ -459,7 +464,9 @@ struct NavigationEngine: Sendable {
             kind: .turnWarning,
             text: cueText,
             timestamp: now,
-            isTimeCritical: true
+            isTimeCritical: true,
+            targetStepIndex: stepTargetIndex,
+            targetAlongM: stepTargetAlongM
           )))
         } else if speedMps >= config.highwayPreviewMinSpeedMps
           && ttm <= config.highwayPreviewSec
@@ -471,7 +478,9 @@ struct NavigationEngine: Sendable {
             kind: .turnPreview,
             text: cueText,
             timestamp: now,
-            isTimeCritical: true
+            isTimeCritical: true,
+            targetStepIndex: stepTargetIndex,
+            targetAlongM: stepTargetAlongM
           )))
         }
       } else {
@@ -485,7 +494,9 @@ struct NavigationEngine: Sendable {
             kind: .turnNow,
             text: "\(actionLabel) now\(flyoverHint).",
             timestamp: now,
-            isTimeCritical: true
+            isTimeCritical: true,
+            targetStepIndex: stepTargetIndex,
+            targetAlongM: stepTargetAlongM
           )))
         } else if distToTurn <= 180.0 && !emittedStepCues.contains(warnKey) {
           emittedStepCues.insert(warnKey)
@@ -493,7 +504,9 @@ struct NavigationEngine: Sendable {
             kind: .turnWarning,
             text: cueText,
             timestamp: now,
-            isTimeCritical: true
+            isTimeCritical: true,
+            targetStepIndex: stepTargetIndex,
+            targetAlongM: stepTargetAlongM
           )))
         }
       }
@@ -509,7 +522,8 @@ struct NavigationEngine: Sendable {
           kind: .flyover,
           text: "Flyover in \(Self.roundMetersForSpeech(leadM)) meters. Stay on main lane.",
           timestamp: now,
-          isTimeCritical: true
+          isTimeCritical: true,
+          targetAlongM: alongM + Double(leadM)
         )))
       }
     }
@@ -528,7 +542,8 @@ struct NavigationEngine: Sendable {
         kind: .trafficJam,
         text: "Traffic jam in \(Self.roundMetersForSpeech(Int(distToJam.rounded()))) meters, stretching \(kmStr) kilometers.",
         timestamp: now,
-        isTimeCritical: false
+        isTimeCritical: false,
+        targetAlongM: alongM + distToJam
       )))
     }
 
@@ -548,7 +563,8 @@ struct NavigationEngine: Sendable {
           kind: curve.isHairpin ? .hairpin : .curve,
           text: "\(label) in \(Self.roundMetersForSpeech(dist)) meters.",
           timestamp: now,
-          isTimeCritical: true
+          isTimeCritical: true,
+          targetAlongM: curve.alongM
         )))
       }
     }

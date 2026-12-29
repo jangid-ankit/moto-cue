@@ -37,7 +37,49 @@ struct DeferredNavigationCueSlot: Equatable, Sendable {
   }
 }
 
-/// Pure gating rule determining whether proactive navigation TTS may acquire the shared audio line.
+/// Pure staleness gate preventing late or post-maneuver navigation cues from playing.
+enum NavigationCueFreshness {
+  static func isFresh(
+    _ cue: NavigationCue,
+    isNavigating: Bool,
+    activeRouteID: UUID?,
+    currentStepIndex: Int,
+    currentAlongM: Double,
+    now: Date = Date()
+  ) -> Bool {
+    if cue.kind == .commandAck {
+      return now.timeIntervalSince(cue.timestamp) < cue.kind.maxFreshAgeSec
+    }
+    guard isNavigating else { return false }
+    if let cueRouteID = cue.routeID, cueRouteID != activeRouteID {
+      return false
+    }
+    if now.timeIntervalSince(cue.timestamp) >= cue.kind.maxFreshAgeSec {
+      return false
+    }
+    if let targetStep = cue.targetStepIndex, currentStepIndex >= targetStep {
+      return false
+    }
+    if let targetAlongM = cue.targetAlongM,
+       cue.kind.passToleranceM.isFinite,
+       currentAlongM > targetAlongM + cue.kind.passToleranceM
+    {
+      return false
+    }
+    return true
+  }
+}
+
+enum NavigationSpeechDecision: Equatable, Sendable {
+  case speakNow
+  case interruptAssistantAndSpeak
+  case preemptActiveNavCue
+  case deferNonCritical
+  case dropStale
+  case drop
+}
+
+/// Pure gating rule determining whether proactive navigation TTS may acquire or interrupt the shared audio line.
 enum NavigationSpeechPolicy {
   static func canSpeakProactiveCue(
     isNavMuted: Bool,
@@ -57,6 +99,56 @@ enum NavigationSpeechPolicy {
           !hasActiveNavCue
     else { return false }
     return true
+  }
+
+  static func decision(
+    for cue: NavigationCue,
+    isFresh: Bool,
+    isNavMuted: Bool,
+    isTTSReady: Bool,
+    isUserSpeaking: Bool,
+    isLLMGenerating: Bool,
+    isTTSSpeaking: Bool,
+    isTTSSweeping: Bool,
+    ridePhase: RideVoicePhase,
+    activeNavCuePriority: Int?
+  ) -> NavigationSpeechDecision {
+    guard isFresh else { return .dropStale }
+    if isNavMuted && cue.kind != .commandAck { return .drop }
+    guard isTTSReady, !isTTSSweeping else { return .drop }
+
+    let riderHoldingFloor = isUserSpeaking || {
+      switch ridePhase {
+      case .activatingAudio, .listeningTurn, .listeningFollowUp:
+        return true
+      case .off, .arming, .listeningGated, .entReady, .thinking, .speaking, .waitingBikeReconnect:
+        return false
+      }
+    }()
+
+    if let activePriority = activeNavCuePriority {
+      if cue.kind.speechPriority > activePriority && !riderHoldingFloor {
+        return .preemptActiveNavCue
+      }
+      return cue.isTimeCritical ? .drop : .deferNonCritical
+    }
+
+    if riderHoldingFloor {
+      return cue.isTimeCritical ? .drop : .deferNonCritical
+    }
+
+    let assistantResponding = isLLMGenerating
+      || isTTSSpeaking
+      || ridePhase == .thinking
+      || ridePhase == .speaking
+    if assistantResponding {
+      if cue.kind.canInterruptAssistant {
+        return .interruptAssistantAndSpeak
+      }
+      return cue.isTimeCritical ? .drop : .deferNonCritical
+    }
+
+    return .speakNow
   }
 }
 
@@ -144,8 +236,10 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
 
   /// Returns `false` while user speech, LLM generation, or TTS output is active.
   var isSpeechAllowed: (() -> Bool)?
+  /// Returns the arbitration decision for a candidate cue (wired by `RideVoiceCoordinator`).
+  var speechDecision: ((NavigationCue) -> NavigationSpeechDecision)?
   /// Plays a concise spoken cue via Phonon TTS (`StreamingAudioPlayer`).
-  var onSpeakCue: ((NavigationCue) async -> Void)?
+  var onSpeakCue: ((NavigationCue, NavigationSpeechDecision) async -> Void)?
   /// Cancels any currently playing proactive nav cue (wired by `RideVoiceCoordinator`).
   var onCancelActiveCue: (() -> Void)?
   /// Fires when navigation active state changes so STT can toggle dynamic nav keyterms.
@@ -163,6 +257,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   private var placeSearchTask: Task<Void, Never>?
   private var placeSessionToken: String = UUID().uuidString
   private var routeGeneration: Int = 0
+  private var activeRouteID: UUID?
   private var routeTask: Task<Void, Never>?
   private var trafficRefreshTask: Task<Void, Never>?
   private var simDriver: SimulatedGPSDriver?
@@ -522,6 +617,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     engine.clear()
     let wasNavigating = isNavigating
     isNavigating = false
+    activeRouteID = nil
     activeRoute = nil
     alternateRoutes = []
     activeRouteSummary = ""
@@ -986,6 +1082,9 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     resetCooldown: Bool
   ) {
     let wasNavigating = isNavigating
+    if wasNavigating {
+      cancelPendingAndResetSpeakingCue(notifyHandler: true)
+    }
     guard let indexed = engine.loadRoute(
       route,
       destinationLabel: destinationLabel,
@@ -996,6 +1095,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       return
     }
     isNavigating = true
+    activeRouteID = UUID()
     activeRoute = route
     alternateRoutes = alternates
     activeRouteSummary = route.summaryLabel
@@ -1129,21 +1229,40 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
   }
 
+  func isCueFresh(_ cue: NavigationCue, now: Date = Date()) -> Bool {
+    NavigationCueFreshness.isFresh(
+      cue,
+      isNavigating: isNavigating,
+      activeRouteID: activeRouteID,
+      currentStepIndex: engine.currentStepIndexForFreshness,
+      currentAlongM: engine.currentAlongRouteM,
+      now: now
+    )
+  }
+
   private func handleEngineActions(_ actions: [NavigationAction]) {
+    var pendingCues: [NavigationCue] = []
     for action in actions {
       switch action {
       case .speak(let cue):
-        emitOrEnqueueCue(cue)
+        pendingCues.append(cue)
       case .requestReroute(let reason):
         triggerReroute(reason: reason, forceIgnoreCooldown: true, alreadyDispatched: true)
       case .offerAlternate(_, let saveMinutes):
         pendingAlternate = engine.pendingAlternate
-        emitOrEnqueueCue(NavigationCue(
+        pendingCues.append(NavigationCue(
           kind: .alternateAvailable,
           text: "Faster route saves \(saveMinutes) minutes. Press ENT to switch.",
           isTimeCritical: false
         ))
       }
+    }
+    // Speak highest-priority cue first so a single GPS fix doesn't churn a lower-priority cue.
+    if pendingCues.count > 1 {
+      pendingCues.sort { $0.kind.speechPriority > $1.kind.speechPriority }
+    }
+    for cue in pendingCues {
+      emitOrEnqueueCue(cue)
     }
   }
 
@@ -1166,35 +1285,56 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   }
 
   private func emitOrEnqueueCue(_ cue: NavigationCue, recordInLog: Bool = true) {
-    guard !options.isMuted || cue.kind == .commandAck else {
-      if recordInLog { recordCueOnly(cue, updateLastSpoken: false) }
+    let stamped = cue.kind == .commandAck ? cue : cue.withRouteID(activeRouteID)
+    guard isCueFresh(stamped) else {
+      print("NAV_CUE: suppressed stale \(stamped.kind.rawValue): \(stamped.text)")
+      return
+    }
+    guard !options.isMuted || stamped.kind == .commandAck else {
+      if recordInLog { recordCueOnly(stamped, updateLastSpoken: false) }
       return
     }
     guard let onSpeakCue else {
-      if recordInLog { recordCueOnly(cue, updateLastSpoken: false) }
+      if recordInLog { recordCueOnly(stamped, updateLastSpoken: false) }
       return
     }
 
-    let allowed = isSpeechAllowed?() ?? true
-    guard allowed && !isSpeakingCue else {
-      if !options.isMuted {
-        deferredCueSlot.enqueueIfEligible(cue)
-      }
-      if recordInLog { recordCueOnly(cue, updateLastSpoken: false) }
+    let decision: NavigationSpeechDecision
+    if let speechDecision {
+      decision = speechDecision(stamped)
+    } else {
+      let allowed = isSpeechAllowed?() ?? true
+      decision = (allowed && !isSpeakingCue) ? .speakNow : (stamped.isTimeCritical ? .drop : .deferNonCritical)
+    }
+
+    switch decision {
+    case .dropStale:
+      print("NAV_CUE: suppressed stale \(stamped.kind.rawValue): \(stamped.text)")
       return
+    case .drop:
+      if recordInLog { recordCueOnly(stamped, updateLastSpoken: false) }
+      return
+    case .deferNonCritical:
+      if !options.isMuted {
+        deferredCueSlot.enqueueIfEligible(stamped)
+      }
+      if recordInLog { recordCueOnly(stamped, updateLastSpoken: false) }
+      return
+    case .speakNow, .interruptAssistantAndSpeak, .preemptActiveNavCue:
+      break
     }
 
     if recordInLog {
-      recordCueOnly(cue, updateLastSpoken: true)
-    } else if cue.kind != .commandAck {
-      lastSpokenCue = cue
+      recordCueOnly(stamped, updateLastSpoken: true)
+    } else if stamped.kind != .commandAck {
+      lastSpokenCue = stamped
     }
 
     let dispatchID = UUID()
     activeCueDispatchID = dispatchID
     isSpeakingCue = true
     Task { @MainActor [weak self] in
-      await onSpeakCue(cue)
+      await onSpeakCue(stamped, decision)
       guard let self else { return }
       if self.activeCueDispatchID == dispatchID {
         self.activeCueDispatchID = nil

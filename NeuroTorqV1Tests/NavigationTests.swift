@@ -212,6 +212,7 @@ final class NavigationTests: XCTestCase {
     var driver = SimulatedGPSDriver(route: indexed, speedKmh: 72.0) // 20 m/s
     let t0 = Date(timeIntervalSince1970: 1_700_000_000)
     var spokenKinds: [NavigationCueKind] = []
+    var emittedCues: [NavigationCue] = []
 
     for tick in 0..<60 {
       let fix = driver.step(dt: 1.0, timestamp: t0.addingTimeInterval(Double(tick)))
@@ -225,6 +226,7 @@ final class NavigationTests: XCTestCase {
         for action in res.actions {
           if case .speak(let cue) = action {
             spokenKinds.append(cue.kind)
+            emittedCues.append(cue)
           }
         }
       }
@@ -237,6 +239,12 @@ final class NavigationTests: XCTestCase {
     XCTAssertTrue(spokenKinds.contains(.trafficJam))
     XCTAssertTrue(spokenKinds.contains(.curve) || spokenKinds.contains(.hairpin))
     XCTAssertTrue(spokenKinds.contains(.arrived))
+    // Emitted maneuver/hazard cues carry target geometry for stale-cue suppression.
+    let turnCue = emittedCues.first { $0.kind == .turnNow }
+    XCTAssertNotNil(turnCue?.targetStepIndex)
+    XCTAssertNotNil(turnCue?.targetAlongM)
+    XCTAssertNotNil(emittedCues.first { $0.kind == .flyover }?.targetAlongM)
+    XCTAssertNotNil(emittedCues.first { $0.kind == .curve || $0.kind == .hairpin }?.targetAlongM)
     // Deduplication check: each tier fires at most once for this step
     XCTAssertEqual(spokenKinds.filter { $0 == .turnNow }.count, 1)
     XCTAssertEqual(spokenKinds.filter { $0 == .flyover }.count, 1)
@@ -603,6 +611,208 @@ final class NavigationTests: XCTestCase {
     XCTAssertFalse(NavigationSpeechPolicy.canSpeakProactiveCue(
       isNavMuted: false, isUserSpeaking: false, isLLMGenerating: false,
       isTTSSpeaking: false, isTTSSweeping: false, ridePhase: .entReady, hasActiveNavCue: true))
+  }
+
+  func testImminentCueInterruptionAndStaleSuppression() {
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    let routeA = UUID()
+    let routeB = UUID()
+
+    let turnNow = NavigationCue(
+      kind: .turnNow,
+      text: "Turn left now.",
+      timestamp: t0,
+      isTimeCritical: true,
+      targetStepIndex: 2,
+      targetAlongM: 500.0,
+      routeID: routeA
+    )
+    let turnWarning = NavigationCue(
+      kind: .turnWarning,
+      text: "Turn left in 150 meters.",
+      timestamp: t0,
+      isTimeCritical: true,
+      targetStepIndex: 2,
+      targetAlongM: 500.0,
+      routeID: routeA
+    )
+    let turnPreview = NavigationCue(
+      kind: .turnPreview,
+      text: "In 700 meters, turn left.",
+      timestamp: t0,
+      isTimeCritical: true,
+      targetStepIndex: 2,
+      targetAlongM: 1200.0,
+      routeID: routeA
+    )
+    let hairpin = NavigationCue(
+      kind: .hairpin,
+      text: "Hairpin right in 100 meters.",
+      timestamp: t0,
+      isTimeCritical: true,
+      targetAlongM: 600.0,
+      routeID: routeA
+    )
+    let flyover = NavigationCue(
+      kind: .flyover,
+      text: "Flyover in 250 meters.",
+      timestamp: t0,
+      isTimeCritical: true,
+      targetAlongM: 750.0,
+      routeID: routeA
+    )
+    let jam = NavigationCue(
+      kind: .trafficJam,
+      text: "Traffic jam in 400 meters.",
+      timestamp: t0,
+      isTimeCritical: false,
+      targetAlongM: 900.0,
+      routeID: routeA
+    )
+    let ack = NavigationCue(kind: .commandAck, text: "Navigation muted.", timestamp: t0, isTimeCritical: false)
+
+    // Freshness checks: age, route mismatch, nav stopped, step passed, overshoot tolerance.
+    XCTAssertTrue(NavigationCueFreshness.isFresh(
+      turnNow, isNavigating: true, activeRouteID: routeA, currentStepIndex: 1, currentAlongM: 480, now: t0.addingTimeInterval(2.0)))
+    XCTAssertFalse(NavigationCueFreshness.isFresh(
+      turnNow, isNavigating: true, activeRouteID: routeA, currentStepIndex: 1, currentAlongM: 480, now: t0.addingTimeInterval(4.0)))
+    XCTAssertFalse(NavigationCueFreshness.isFresh(
+      turnNow, isNavigating: true, activeRouteID: routeB, currentStepIndex: 1, currentAlongM: 480, now: t0.addingTimeInterval(0.5)))
+    XCTAssertFalse(NavigationCueFreshness.isFresh(
+      turnNow, isNavigating: false, activeRouteID: routeA, currentStepIndex: 1, currentAlongM: 480, now: t0.addingTimeInterval(0.5)))
+    XCTAssertFalse(NavigationCueFreshness.isFresh(
+      turnNow, isNavigating: true, activeRouteID: routeA, currentStepIndex: 2, currentAlongM: 495, now: t0.addingTimeInterval(0.5)))
+    XCTAssertTrue(NavigationCueFreshness.isFresh(
+      turnNow, isNavigating: true, activeRouteID: routeA, currentStepIndex: 1, currentAlongM: 514, now: t0.addingTimeInterval(0.5)))
+    XCTAssertFalse(NavigationCueFreshness.isFresh(
+      turnNow, isNavigating: true, activeRouteID: routeA, currentStepIndex: 1, currentAlongM: 516, now: t0.addingTimeInterval(0.5)))
+    XCTAssertFalse(NavigationCueFreshness.isFresh(
+      hairpin, isNavigating: true, activeRouteID: routeA, currentStepIndex: 1, currentAlongM: 611, now: t0.addingTimeInterval(1.0)))
+    XCTAssertFalse(NavigationCueFreshness.isFresh(
+      turnWarning, isNavigating: true, activeRouteID: routeA, currentStepIndex: 1, currentAlongM: 400, now: t0.addingTimeInterval(8.0)))
+    XCTAssertFalse(NavigationCueFreshness.isFresh(
+      flyover, isNavigating: true, activeRouteID: routeA, currentStepIndex: 1, currentAlongM: 500, now: t0.addingTimeInterval(10.0)))
+    XCTAssertTrue(NavigationCueFreshness.isFresh(
+      ack, isNavigating: false, activeRouteID: nil, currentStepIndex: 0, currentAlongM: 0, now: t0.addingTimeInterval(1.0)))
+
+    // Imminent cues interrupt assistant responses (LLM generating, TTS speaking, thinking, speaking).
+    for cue in [turnNow, turnWarning, hairpin, flyover] {
+      XCTAssertEqual(
+        NavigationSpeechPolicy.decision(
+          for: cue, isFresh: true, isNavMuted: false, isTTSReady: true,
+          isUserSpeaking: false, isLLMGenerating: true, isTTSSpeaking: false,
+          isTTSSweeping: false, ridePhase: .thinking, activeNavCuePriority: nil),
+        .interruptAssistantAndSpeak
+      )
+      XCTAssertEqual(
+        NavigationSpeechPolicy.decision(
+          for: cue, isFresh: true, isNavMuted: false, isTTSReady: true,
+          isUserSpeaking: false, isLLMGenerating: false, isTTSSpeaking: true,
+          isTTSSweeping: false, ridePhase: .speaking, activeNavCuePriority: nil),
+        .interruptAssistantAndSpeak
+      )
+    }
+
+    // Distant preview drops during assistant response; non-critical defers.
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: turnPreview, isFresh: true, isNavMuted: false, isTTSReady: true,
+        isUserSpeaking: false, isLLMGenerating: true, isTTSSpeaking: true,
+        isTTSSweeping: false, ridePhase: .speaking, activeNavCuePriority: nil),
+      .drop
+    )
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: jam, isFresh: true, isNavMuted: false, isTTSReady: true,
+        isUserSpeaking: false, isLLMGenerating: true, isTTSSpeaking: true,
+        isTTSSweeping: false, ridePhase: .speaking, activeNavCuePriority: nil),
+      .deferNonCritical
+    )
+
+    // Rider speaking / listening holds the floor (never interrupted).
+    for phase in [RideVoicePhase.activatingAudio, .listeningTurn, .listeningFollowUp] {
+      XCTAssertEqual(
+        NavigationSpeechPolicy.decision(
+          for: turnNow, isFresh: true, isNavMuted: false, isTTSReady: true,
+          isUserSpeaking: false, isLLMGenerating: false, isTTSSpeaking: false,
+          isTTSSweeping: false, ridePhase: phase, activeNavCuePriority: nil),
+        .drop
+      )
+      XCTAssertEqual(
+        NavigationSpeechPolicy.decision(
+          for: jam, isFresh: true, isNavMuted: false, isTTSReady: true,
+          isUserSpeaking: false, isLLMGenerating: false, isTTSSpeaking: false,
+          isTTSSweeping: false, ridePhase: phase, activeNavCuePriority: nil),
+        .deferNonCritical
+      )
+    }
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: turnNow, isFresh: true, isNavMuted: false, isTTSReady: true,
+        isUserSpeaking: true, isLLMGenerating: false, isTTSSpeaking: false,
+        isTTSSweeping: false, ridePhase: .listeningGated, activeNavCuePriority: nil),
+      .drop
+    )
+
+    // Higher-priority imminent cue preempts lower-priority active nav cue only.
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: turnNow, isFresh: true, isNavMuted: false, isTTSReady: true,
+        isUserSpeaking: false, isLLMGenerating: false, isTTSSpeaking: true,
+        isTTSSweeping: false, ridePhase: .off, activeNavCuePriority: jam.kind.speechPriority),
+      .preemptActiveNavCue
+    )
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: turnNow, isFresh: true, isNavMuted: false, isTTSReady: true,
+        isUserSpeaking: false, isLLMGenerating: false, isTTSSpeaking: true,
+        isTTSSweeping: false, ridePhase: .off, activeNavCuePriority: turnWarning.kind.speechPriority),
+      .preemptActiveNavCue
+    )
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: turnWarning, isFresh: true, isNavMuted: false, isTTSReady: true,
+        isUserSpeaking: false, isLLMGenerating: false, isTTSSpeaking: true,
+        isTTSSweeping: false, ridePhase: .off, activeNavCuePriority: hairpin.kind.speechPriority),
+      .drop
+    )
+
+    // Stale cues always suppress; mute/unready TTS/sweep never interrupt.
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: turnNow, isFresh: false, isNavMuted: false, isTTSReady: true,
+        isUserSpeaking: false, isLLMGenerating: true, isTTSSpeaking: true,
+        isTTSSweeping: false, ridePhase: .speaking, activeNavCuePriority: nil),
+      .dropStale
+    )
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: turnNow, isFresh: true, isNavMuted: true, isTTSReady: true,
+        isUserSpeaking: false, isLLMGenerating: true, isTTSSpeaking: true,
+        isTTSSweeping: false, ridePhase: .speaking, activeNavCuePriority: nil),
+      .drop
+    )
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: turnNow, isFresh: true, isNavMuted: false, isTTSReady: false,
+        isUserSpeaking: false, isLLMGenerating: true, isTTSSpeaking: true,
+        isTTSSweeping: false, ridePhase: .speaking, activeNavCuePriority: nil),
+      .drop
+    )
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: turnNow, isFresh: true, isNavMuted: false, isTTSReady: true,
+        isUserSpeaking: false, isLLMGenerating: true, isTTSSpeaking: true,
+        isTTSSweeping: true, ridePhase: .speaking, activeNavCuePriority: nil),
+      .drop
+    )
+    XCTAssertEqual(
+      NavigationSpeechPolicy.decision(
+        for: ack, isFresh: true, isNavMuted: true, isTTSReady: true,
+        isUserSpeaking: false, isLLMGenerating: false, isTTSSpeaking: false,
+        isTTSSweeping: false, ridePhase: .off, activeNavCuePriority: nil),
+      .speakNow
+    )
   }
 
   func testAuditRegressionsBrandMatchingJamMergeAndSpeechRounding() {
