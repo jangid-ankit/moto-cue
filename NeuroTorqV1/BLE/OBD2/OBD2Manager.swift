@@ -476,16 +476,30 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
   }
 
-  func startRide(fuelModel: String?, milOn: Bool?, dtcCount: Int?, milDistanceKm: Double?) {
+  func startRide(
+    fuelModel: String?,
+    milOn: Bool?,
+    dtcCount: Int?,
+    milDistanceKm: Double?,
+    rideIdOverride: String? = nil,
+    fileStemOverride: String? = nil
+  ) {
     rideLogger.startRide(
       fuelModelRaw: fuelModel,
       milOn: milOn,
       dtcCount: dtcCount,
-      milDistanceKm: milDistanceKm)
+      milDistanceKm: milDistanceKm,
+      rideIdOverride: rideIdOverride,
+      fileStemOverride: fileStemOverride)
   }
 
   func stopRide() {
     rideLogger.stopRide()
+  }
+
+  /// Forwards synthetic Mock Ride samples into `OBD2RideLogger` when manual CSV recording is active.
+  func recordExternalSample(_ sample: OBDRideCsvSample) {
+    rideLogger.record(sample)
   }
 
   func setFuelModel(_ fuelModel: String) {

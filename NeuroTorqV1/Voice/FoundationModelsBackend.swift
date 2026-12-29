@@ -93,6 +93,7 @@ final class FoundationModelsBackend: LLMGenerating, @unchecked Sendable {
   func generate(
     query: String,
     turnContext: String?,
+    history: [ConversationTurn],
     config: LLMConfig,
     onDelta: @escaping @Sendable (String) -> Void
   ) async throws -> LLMTurnMetrics {
@@ -114,11 +115,12 @@ final class FoundationModelsBackend: LLMGenerating, @unchecked Sendable {
         wasWarm = false
       }
 
+      let historyPrefix = ConversationHistoryBuffer.plainTextPrefix(for: history)
       let effectivePrompt: String
       if let turnContext, !turnContext.isEmpty {
-        effectivePrompt = "\(turnContext)\n\nRider question: \(query)"
+        effectivePrompt = "\(historyPrefix)\(turnContext)\n\nRider question: \(query)"
       } else {
-        effectivePrompt = query
+        effectivePrompt = "\(historyPrefix)\(query)"
       }
 
       let options = GenerationOptions(

@@ -39,6 +39,36 @@ struct DeferredNavigationCueSlot: Equatable, Sendable {
 
 /// Pure staleness gate preventing late or post-maneuver navigation cues from playing.
 enum NavigationCueFreshness {
+  static func staleReason(
+    for cue: NavigationCue,
+    isNavigating: Bool,
+    activeRouteID: UUID?,
+    currentStepIndex: Int,
+    currentAlongM: Double,
+    now: Date = Date()
+  ) -> String? {
+    if cue.kind == .commandAck {
+      return now.timeIntervalSince(cue.timestamp) < cue.kind.maxFreshAgeSec ? nil : "age_expired"
+    }
+    guard isNavigating else { return "not_navigating" }
+    if let cueRouteID = cue.routeID, cueRouteID != activeRouteID {
+      return "route_mismatch"
+    }
+    if now.timeIntervalSince(cue.timestamp) >= cue.kind.maxFreshAgeSec {
+      return "age_expired"
+    }
+    if let targetStep = cue.targetStepIndex, currentStepIndex >= targetStep {
+      return "step_passed"
+    }
+    if let targetAlongM = cue.targetAlongM,
+       cue.kind.passToleranceM.isFinite,
+       currentAlongM > targetAlongM + cue.kind.passToleranceM
+    {
+      return "overshoot_m"
+    }
+    return nil
+  }
+
   static func isFresh(
     _ cue: NavigationCue,
     isNavigating: Bool,
@@ -47,26 +77,14 @@ enum NavigationCueFreshness {
     currentAlongM: Double,
     now: Date = Date()
   ) -> Bool {
-    if cue.kind == .commandAck {
-      return now.timeIntervalSince(cue.timestamp) < cue.kind.maxFreshAgeSec
-    }
-    guard isNavigating else { return false }
-    if let cueRouteID = cue.routeID, cueRouteID != activeRouteID {
-      return false
-    }
-    if now.timeIntervalSince(cue.timestamp) >= cue.kind.maxFreshAgeSec {
-      return false
-    }
-    if let targetStep = cue.targetStepIndex, currentStepIndex >= targetStep {
-      return false
-    }
-    if let targetAlongM = cue.targetAlongM,
-       cue.kind.passToleranceM.isFinite,
-       currentAlongM > targetAlongM + cue.kind.passToleranceM
-    {
-      return false
-    }
-    return true
+    staleReason(
+      for: cue,
+      isNavigating: isNavigating,
+      activeRouteID: activeRouteID,
+      currentStepIndex: currentStepIndex,
+      currentAlongM: currentAlongM,
+      now: now
+    ) == nil
   }
 }
 
@@ -166,6 +184,19 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       if options.isMuted && !oldValue.isMuted {
         cancelPendingAndResetSpeakingCue(notifyHandler: true)
       }
+      if options.isMuted != oldValue.isMuted {
+        rideLogger?.recordNavEvent(RideNavEventPayload(
+          eventKind: "mute_changed",
+          routeID: activeRouteID?.uuidString,
+          destLabel: destinationLabel.isEmpty ? nil : String(destinationLabel.prefix(64)),
+          reason: nil,
+          etaMin: nil,
+          remKm: nil,
+          poiCategory: nil,
+          poiCount: nil,
+          isMuted: options.isMuted
+        ))
+      }
     }
   }
 
@@ -193,6 +224,8 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   @Published private(set) var distanceToNextStepM: Double = 0
   @Published private(set) var timeToNextStepSec: TimeInterval?
   @Published private(set) var effectiveSpeedKmh: Double = 0
+  /// Always-fresh non-published backing speed for background logging & traffic refresh (ADR-005).
+  private var latestEffectiveSpeedKmh: Double = 0
   @Published private(set) var speedSource: SpeedSource = .none
   @Published private(set) var distanceFromRouteM: Double = 0
   @Published private(set) var isOffRoute = false
@@ -246,6 +279,11 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   var onNavigationActiveChanged: ((Bool) -> Void)?
 
   private let telemetry: TelemetryStore
+  private weak var rideLogger: RideSessionLogger?
+
+  func attachRideLogger(_ logger: RideSessionLogger) {
+    rideLogger = logger
+  }
   private let routesClient: GoogleRoutesClient
   private let placesClient: GooglePlacesClient
   private let locationManager = CLLocationManager()
@@ -590,7 +628,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
     emitOrEnqueueCue(NavigationCue(
       kind: .rerouted,
-      text: "Route ready. \(Int((primary.durationSeconds / 60.0).rounded())) minutes, \(String(format: "%.1f", Double(primary.distanceMeters ?? 0) / 1000.0)) kilometers.",
+      text: "Route ready. \(NavigationInstruction.formatMinutesRemaining(Int((primary.durationSeconds / 60.0).rounded()))), \(String(format: "%.1f", Double(primary.distanceMeters ?? 0) / 1000.0)) kilometers.",
       isTimeCritical: false
     ))
   }
@@ -637,6 +675,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     distanceToNextStepM = 0
     timeToNextStepSec = nil
     effectiveSpeedKmh = 0
+    latestEffectiveSpeedKmh = 0
     speedSource = .none
     distanceFromRouteM = 0
     isOffRoute = false
@@ -652,6 +691,18 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     poiError = nil
     if wasNavigating {
       onNavigationActiveChanged?(false)
+      rideLogger?.recordNavEvent(RideNavEventPayload(
+        eventKind: "stopped",
+        routeID: nil,
+        destLabel: destinationLabel.isEmpty ? nil : String(destinationLabel.prefix(64)),
+        reason: "nav_stopped",
+        etaMin: nil,
+        remKm: nil,
+        poiCategory: nil,
+        poiCount: nil,
+        isMuted: options.isMuted
+      ))
+      rideLogger?.endTrigger(.navigation, reason: "nav_stopped")
     }
   }
 
@@ -703,7 +754,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       self.activateRoute(primary, alternates: Array(routes.dropFirst()), resetCooldown: false)
       self.emitOrEnqueueCue(NavigationCue(
         kind: .rerouted,
-        text: "Rerouted. \(Int((primary.durationSeconds / 60.0).rounded())) minutes remaining.",
+        text: "Rerouted. \(NavigationInstruction.formatMinutesRemaining(Int((primary.durationSeconds / 60.0).rounded()))) remaining.",
         isTimeCritical: false
       ))
     }
@@ -778,6 +829,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     } catch {
       guard routeGeneration == gen && isNavigating else { return nil }
       poiError = error.localizedDescription
+      rideLogger?.recordError(subsystem: "nav_places", message: error.localizedDescription, recoverable: true)
       return nil
     }
   }
@@ -826,7 +878,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     activateRoute(accepted, alternates: alternateRoutes.filter { $0 != accepted }, resetCooldown: false)
     emitOrEnqueueCue(NavigationCue(
       kind: .rerouted,
-      text: "Switched to faster route. \(Int((accepted.durationSeconds / 60.0).rounded())) minutes remaining.",
+      text: "Switched to faster route. \(NavigationInstruction.formatMinutesRemaining(Int((accepted.durationSeconds / 60.0).rounded()))) remaining.",
       isTimeCritical: false
     ))
     return true
@@ -1072,6 +1124,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     } catch {
       guard requestGen == routeGeneration else { return nil }
       lastError = error.localizedDescription
+      rideLogger?.recordError(subsystem: "nav_routes", message: error.localizedDescription, recoverable: true)
       return nil
     }
   }
@@ -1112,12 +1165,13 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     remainingDurationSec = indexed.totalDurationSec
     etaDate = Date().addingTimeInterval(indexed.totalDurationSec)
     distanceToNextStepM = indexed.steps.first?.distanceMeters ?? indexed.totalDistanceM
+    latestEffectiveSpeedKmh = 0
     let initialSnapshot = NavigationSnapshot(
       active: true,
-      dest: String(destinationLabel.prefix(36)),
+      dest: NavigationInstruction.truncateCleanly(destinationLabel, maxChars: 48),
       etaMin: max(0, Int((indexed.totalDurationSec / 60.0).rounded())),
       remKm: ((indexed.totalDistanceM / 1000.0) * 10.0).rounded() / 10.0,
-      nextStep: String(currentStepInstruction.prefix(48)),
+      nextStep: NavigationInstruction.truncateCleanly(currentStepInstruction, maxChars: 72),
       nextDistM: Int(distanceToNextStepM.rounded()),
       jamAheadKm: 0,
       onFlyover: false,
@@ -1128,7 +1182,19 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
 
     if !wasNavigating {
       onNavigationActiveChanged?(true)
+      rideLogger?.beginTrigger(.navigation)
     }
+    rideLogger?.recordNavEvent(RideNavEventPayload(
+      eventKind: wasNavigating ? "route_switched" : "route_started",
+      routeID: activeRouteID?.uuidString,
+      destLabel: destinationLabel.isEmpty ? nil : String(destinationLabel.prefix(64)),
+      reason: lastFetchReason == "—" ? nil : lastFetchReason,
+      etaMin: initialSnapshot.etaMin,
+      remKm: initialSnapshot.remKm,
+      poiCategory: nil,
+      poiCount: nil,
+      isMuted: options.isMuted
+    ))
 
     if isSimulating {
       simDriver = SimulatedGPSDriver(route: indexed, speedKmh: simSpeedKmh)
@@ -1174,6 +1240,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
 
   private func publishUpdate(_ u: NavigationUpdateResult, forceUI: Bool) {
     latestSnapshot = u.snapshot
+    latestEffectiveSpeedKmh = u.effectiveSpeedKmh
     guard isNavigationUIVisible else {
       pendingUiUpdate = u
       return
@@ -1229,15 +1296,19 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
   }
 
-  func isCueFresh(_ cue: NavigationCue, now: Date = Date()) -> Bool {
-    NavigationCueFreshness.isFresh(
-      cue,
+  func cueStaleReason(_ cue: NavigationCue, now: Date = Date()) -> String? {
+    NavigationCueFreshness.staleReason(
+      for: cue,
       isNavigating: isNavigating,
       activeRouteID: activeRouteID,
       currentStepIndex: engine.currentStepIndexForFreshness,
       currentAlongM: engine.currentAlongRouteM,
       now: now
     )
+  }
+
+  func isCueFresh(_ cue: NavigationCue, now: Date = Date()) -> Bool {
+    cueStaleReason(cue, now: now) == nil
   }
 
   private func handleEngineActions(_ actions: [NavigationAction]) {
@@ -1247,9 +1318,31 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       case .speak(let cue):
         pendingCues.append(cue)
       case .requestReroute(let reason):
+        rideLogger?.recordNavEvent(RideNavEventPayload(
+          eventKind: "reroute_requested",
+          routeID: activeRouteID?.uuidString,
+          destLabel: destinationLabel.isEmpty ? nil : String(destinationLabel.prefix(64)),
+          reason: reason,
+          etaMin: latestSnapshot.etaMin,
+          remKm: latestSnapshot.remKm,
+          poiCategory: nil,
+          poiCount: nil,
+          isMuted: options.isMuted
+        ))
         triggerReroute(reason: reason, forceIgnoreCooldown: true, alreadyDispatched: true)
       case .offerAlternate(_, let saveMinutes):
         pendingAlternate = engine.pendingAlternate
+        rideLogger?.recordNavEvent(RideNavEventPayload(
+          eventKind: "alt_offered",
+          routeID: activeRouteID?.uuidString,
+          destLabel: destinationLabel.isEmpty ? nil : String(destinationLabel.prefix(64)),
+          reason: "saves_\(saveMinutes)m",
+          etaMin: latestSnapshot.etaMin,
+          remKm: latestSnapshot.remKm,
+          poiCategory: nil,
+          poiCount: nil,
+          isMuted: options.isMuted
+        ))
         pendingCues.append(NavigationCue(
           kind: .alternateAvailable,
           text: "Faster route saves \(saveMinutes) minutes. Press ENT to switch.",
@@ -1284,17 +1377,35 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
   }
 
+  private func logNavCue(_ cue: NavigationCue, decision: String, staleReason: String? = nil) {
+    rideLogger?.recordNavCue(RideNavCuePayload(
+      cueID: cue.id.uuidString,
+      cueKind: cue.kind.rawValue,
+      text: cue.text,
+      decision: decision,
+      staleReason: staleReason,
+      targetStepIndex: cue.targetStepIndex,
+      targetAlongM: cue.targetAlongM,
+      currentAlongM: isNavigating ? engine.currentAlongRouteM : nil,
+      speedKmh: isNavigating ? latestEffectiveSpeedKmh : nil,
+      routeID: (cue.routeID ?? activeRouteID)?.uuidString
+    ))
+  }
+
   private func emitOrEnqueueCue(_ cue: NavigationCue, recordInLog: Bool = true) {
     let stamped = cue.kind == .commandAck ? cue : cue.withRouteID(activeRouteID)
-    guard isCueFresh(stamped) else {
-      print("NAV_CUE: suppressed stale \(stamped.kind.rawValue): \(stamped.text)")
+    if let staleReason = cueStaleReason(stamped) {
+      print("NAV_CUE: suppressed stale \(stamped.kind.rawValue) (\(staleReason)): \(stamped.text)")
+      logNavCue(stamped, decision: "dropStale", staleReason: staleReason)
       return
     }
     guard !options.isMuted || stamped.kind == .commandAck else {
+      logNavCue(stamped, decision: "drop")
       if recordInLog { recordCueOnly(stamped, updateLastSpoken: false) }
       return
     }
     guard let onSpeakCue else {
+      logNavCue(stamped, decision: "drop")
       if recordInLog { recordCueOnly(stamped, updateLastSpoken: false) }
       return
     }
@@ -1309,19 +1420,27 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
 
     switch decision {
     case .dropStale:
-      print("NAV_CUE: suppressed stale \(stamped.kind.rawValue): \(stamped.text)")
+      let staleReason = cueStaleReason(stamped) ?? "stale"
+      print("NAV_CUE: suppressed stale \(stamped.kind.rawValue) (\(staleReason)): \(stamped.text)")
+      logNavCue(stamped, decision: "dropStale", staleReason: staleReason)
       return
     case .drop:
+      logNavCue(stamped, decision: "drop")
       if recordInLog { recordCueOnly(stamped, updateLastSpoken: false) }
       return
     case .deferNonCritical:
+      logNavCue(stamped, decision: "deferNonCritical")
       if !options.isMuted {
         deferredCueSlot.enqueueIfEligible(stamped)
       }
       if recordInLog { recordCueOnly(stamped, updateLastSpoken: false) }
       return
-    case .speakNow, .interruptAssistantAndSpeak, .preemptActiveNavCue:
-      break
+    case .speakNow:
+      logNavCue(stamped, decision: "speakNow")
+    case .interruptAssistantAndSpeak:
+      logNavCue(stamped, decision: "interruptAssistantAndSpeak")
+    case .preemptActiveNavCue:
+      logNavCue(stamped, decision: "preemptActiveNavCue")
     }
 
     if recordInLog {
@@ -1397,7 +1516,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     // Optional 12-min traffic refresh while moving.
     if options.trafficRefreshEnabled,
        !isSimulating,
-       effectiveSpeedKmh >= 5.0,
+       latestEffectiveSpeedKmh >= 5.0,
        let lastRefresh = lastTrafficRefreshAt,
        now.timeIntervalSince(lastRefresh) >= Self.trafficRefreshIntervalSec,
        let destination = currentDestination,

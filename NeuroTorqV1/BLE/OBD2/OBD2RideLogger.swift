@@ -215,6 +215,8 @@ final class OBD2RideLogger {
     milOn: Bool? = nil,
     dtcCount: Int? = nil,
     milDistanceKm: Double? = nil,
+    rideIdOverride: String? = nil,
+    fileStemOverride: String? = nil,
     completion: ((OBDRideSummaryPayload?) -> Void)? = nil
   ) {
     ioQueue.async { [weak self] in
@@ -229,13 +231,18 @@ final class OBD2RideLogger {
       }
       do {
         try self.fileManager.createDirectory(at: self.baseRidesURL, withIntermediateDirectories: true)
-        let fileName = uniqueFileName(startedAtMs: startedAtMs)
+        let fileName: String
+        if let fileStemOverride, !fileStemOverride.isEmpty {
+          fileName = self.uniqueFileName(baseStem: fileStemOverride, startSuffix: 2)
+        } else {
+          fileName = self.uniqueFileName(startedAtMs: startedAtMs)
+        }
         let fileURL = self.baseRidesURL.appendingPathComponent(fileName)
         let headerData = Data((Self.csvHeader + "\n").utf8)
         try headerData.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
 
         let summary = OBDRideSummaryPayload(
-          id: "ride_\(startedAtMs)",
+          id: rideIdOverride ?? "ride_\(startedAtMs)",
           fileName: fileName,
           filePath: fileURL.path,
           startedAtMs: startedAtMs,
@@ -468,15 +475,20 @@ final class OBD2RideLogger {
 
   private func uniqueFileName(startedAtMs: Int64) -> String {
     let base = Self.formatFileName(startedAtMs: startedAtMs)
-    if !fileManager.fileExists(atPath: baseRidesURL.appendingPathComponent(base).path) {
-      return base
-    }
     let stem = String(base.dropLast(4))
-    var suffix = 1
-    while fileManager.fileExists(atPath: baseRidesURL.appendingPathComponent("\(stem)_\(suffix).csv").path) {
+    return uniqueFileName(baseStem: stem, startSuffix: 1)
+  }
+
+  private func uniqueFileName(baseStem: String, startSuffix: Int) -> String {
+    let first = "\(baseStem).csv"
+    if !fileManager.fileExists(atPath: baseRidesURL.appendingPathComponent(first).path) {
+      return first
+    }
+    var suffix = max(1, startSuffix)
+    while fileManager.fileExists(atPath: baseRidesURL.appendingPathComponent("\(baseStem)_\(suffix).csv").path) {
       suffix += 1
     }
-    return "\(stem)_\(suffix).csv"
+    return "\(baseStem)_\(suffix).csv"
   }
 
   static func formatFileName(startedAtMs: Int64) -> String {

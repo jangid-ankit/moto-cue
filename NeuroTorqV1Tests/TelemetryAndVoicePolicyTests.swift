@@ -1,3 +1,4 @@
+import CallKit
 import Foundation
 #if canImport(UIKit)
 import UIKit
@@ -634,5 +635,405 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     let promptBlock = BikePromptFormatter.formatLiveSnapshotForPrompt(ridingSnap)
     XCTAssertTrue(promptBlock.contains("engine idling"))
     XCTAssertFalse(promptBlock.contains("state stopped"))
+  }
+
+  func testRideLogRedactorAndErrorRateLimiter() {
+    let raw = "GET https://routes.googleapis.com/v2?key=AIzaFakeSecret123&foo=bar failed with Bearer eyJhbGciOiJIUzI1NiJ9.abc X-Goog-Api-Key: AIzaHeaderSecret key=another_secret"
+    let redacted = RideLogRedactor.redact(raw)
+    XCTAssertFalse(redacted.contains("AIzaFakeSecret123"))
+    XCTAssertFalse(redacted.contains("eyJhbGciOiJIUzI1NiJ9"))
+    XCTAssertFalse(redacted.contains("AIzaHeaderSecret"))
+    XCTAssertFalse(redacted.contains("another_secret"))
+    XCTAssertTrue(redacted.contains("https://routes.googleapis.com/v2?[REDACTED]"))
+    XCTAssertTrue(redacted.contains("Bearer [REDACTED]"))
+    XCTAssertTrue(redacted.contains("X-Goog-Api-Key: [REDACTED]"))
+
+    var limiter = RideErrorRateLimiter(maxPerWindow: 3, windowMs: 60_000)
+    XCTAssertTrue(limiter.evaluate(subsystem: "obd2", nowMs: 1_000).emit)
+    XCTAssertTrue(limiter.evaluate(subsystem: "obd2", nowMs: 2_000).emit)
+    XCTAssertTrue(limiter.evaluate(subsystem: "obd2", nowMs: 3_000).emit)
+    XCTAssertFalse(limiter.evaluate(subsystem: "obd2", nowMs: 4_000).emit)
+    XCTAssertFalse(limiter.evaluate(subsystem: "obd2", nowMs: 5_000).emit)
+
+    let rollover = limiter.evaluate(subsystem: "obd2", nowMs: 62_000)
+    XCTAssertTrue(rollover.emit)
+    XCTAssertEqual(rollover.flushedSuppressed, 2)
+  }
+
+  func testRideSessionLoggerWriteThroughCsvBoundReconnectAndCap() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ride_jsonl_\(UUID().uuidString)", isDirectory: true)
+    let ridesDir = tempDir.appendingPathComponent("rides", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    var fakeNow: Int64 = 1_700_000_000_000
+    var fakeMono: Int64 = 10_000
+    var fakeBattery = RideBatteryReading(batteryPct: 84, batteryState: "unplugged", lowPowerMode: false)
+
+    let priorBattery = await MainActor.run { UIDevice.current.isBatteryMonitoringEnabled }
+    let logger = RideSessionLogger(
+      ridesDirectoryURL: ridesDir,
+      nowMs: { fakeNow },
+      uptimeMs: { fakeMono },
+      batteryProvider: { fakeBattery },
+      maxFileBytes: 100_000,
+      healthIntervalSec: 3600,
+      installObservers: false
+    )
+
+    let summariesBox = await MainActor.run { () -> [RideSummary] in [] }
+    _ = summariesBox
+    let lastSummary = await MainActor.run { () -> RideSummary? in nil }
+    _ = lastSummary
+
+    var latestSummary: RideSummary?
+    logger.onSummaryUpdate = { summary in
+      latestSummary = summary
+    }
+
+    await MainActor.run {
+      logger.beginTrigger(.navigation)
+    }
+    let rideID = logger.activeRideID!
+    let stem = logger.activeFileStem!
+
+    // Simulate screen-lock gap advancing monotonic clock independently of wall clock.
+    fakeNow += 5_000
+    fakeMono += 120_000
+    fakeBattery = RideBatteryReading.from(level: -1.0, state: .unknown, lowPowerMode: true)
+    await MainActor.run {
+      logger.recordDeviceHealth(reason: "interval")
+    }
+
+    // Bind first OBD2 CSV and a reconnect _2.csv segment without overwriting.
+    let obdLogger = OBD2RideLogger(ridesDirectoryURL: ridesDir)
+    let firstCsv = await withCheckedContinuation { cont in
+      obdLogger.startRide(
+        startedAtMs: fakeNow,
+        rideIdOverride: rideID,
+        fileStemOverride: stem
+      ) { cont.resume(returning: $0) }
+    }
+    XCTAssertEqual(firstCsv?.id, rideID)
+    XCTAssertEqual(firstCsv?.fileName, "\(stem).csv")
+    logger.bindCSV(fileName: firstCsv!.fileName)
+    await withCheckedContinuation { cont in
+      obdLogger.stopRide(endedAtMs: fakeNow + 1_000) { _ in cont.resume() }
+    }
+
+    let secondCsv = await withCheckedContinuation { cont in
+      obdLogger.startRide(
+        startedAtMs: fakeNow + 2_000,
+        rideIdOverride: rideID,
+        fileStemOverride: stem
+      ) { cont.resume(returning: $0) }
+    }
+    XCTAssertEqual(secondCsv?.id, rideID)
+    XCTAssertEqual(secondCsv?.fileName, "\(stem)_2.csv")
+    logger.bindCSV(fileName: secondCsv!.fileName)
+    await withCheckedContinuation { cont in
+      obdLogger.stopRide(endedAtMs: fakeNow + 3_000) { _ in cont.resume() }
+    }
+
+    logger.recordComputeSwitch(RideComputeSwitchPayload(
+      summary: "CPU (0) · Device locked",
+      reason: "Device locked",
+      fromGpuLayers: 99,
+      toGpuLayers: 0,
+      action: "switch",
+      appState: "background",
+      loadMs: 320
+    ))
+    logger.recordError(subsystem: "nav_routes", code: "403", message: "https://routes.googleapis.com/v2?key=SECRET123", recoverable: true)
+    logger.recordVoiceTurn(RideVoiceTurnPayload(
+      query: "What is my oil temp?",
+      reply: "Engine oil temperature is 62°C.",
+      route: "Fast-Path (oil_temp)",
+      usedFastPath: true,
+      cancelled: false,
+      sttMs: 140,
+      llmTtftMs: 0,
+      llmFirstSentMs: 0,
+      llmTotalMs: 0.4,
+      ttsTtfaMs: 310,
+      ttsAudioSec: 1.8,
+      tokPerSec: 0,
+      memFootprintMB: 210.5,
+      thermalState: "Nominal",
+      telemetrySnapshot: RideTelemetrySnapshotPayload(
+        rpm: 3100, speedKmh: 45, mapKpa: 52, oilTempC: 62, iatC: 29,
+        estFuelLh: 1.05, estKmpl: 42.9, fuelRemainingL: 13.8, obdConnected: true
+      ),
+      navSnapshot: RideNavSnapshotPayload(
+        active: true, dest: "Work", etaMin: 18, remKm: 9.2,
+        nextDistM: 400, jamAheadKm: 0, onFlyover: false
+      )
+    ))
+
+    await MainActor.run {
+      logger.endTrigger(.navigation, reason: "nav_stopped")
+    }
+    await withCheckedContinuation { cont in
+      logger.flushNow(sync: true) { cont.resume() }
+    }
+
+    // Battery monitoring state is restored to prior value on close.
+    let restoredBattery = await MainActor.run { UIDevice.current.isBatteryMonitoringEnabled }
+    XCTAssertEqual(restoredBattery, priorBattery)
+
+    // Verify JSONL write-through contents, monotonic ordering, redaction, and CSV bindings.
+    let logURL = ridesDir.appendingPathComponent("\(stem).jsonl")
+    let raw = try String(contentsOf: logURL, encoding: .utf8)
+    let lines = raw.split(whereSeparator: \.isNewline).map(String.init)
+    let decoder = JSONDecoder()
+    let records = try lines.map { try decoder.decode(RideLogRecord.self, from: Data($0.utf8)) }
+
+    XCTAssertTrue(records.allSatisfy { $0.rideID == rideID })
+    XCTAssertEqual(records.map(\.seq), Array(1...records.count))
+    XCTAssertEqual(records.first?.type, .sessionStart)
+    XCTAssertNil(records.first?.sessionStart?.csvFile)
+    XCTAssertEqual(records.last?.type, .sessionEnd)
+    XCTAssertTrue(records.contains { $0.type == .csvBound && $0.csvBound?.csvFile == "\(stem).csv" && $0.csvBound?.segmentIndex == 1 })
+    XCTAssertTrue(records.contains { $0.type == .csvBound && $0.csvBound?.csvFile == "\(stem)_2.csv" && $0.csvBound?.segmentIndex == 2 })
+    XCTAssertTrue(records.contains { $0.type == .deviceHealth && $0.deviceHealth?.batteryPct == 84 })
+    XCTAssertTrue(records.contains { $0.type == .deviceHealth && $0.deviceHealth?.batteryPct == nil && $0.deviceHealth?.lowPowerMode == true })
+    XCTAssertTrue(records.contains { $0.type == .deviceHealth && $0.monoMs == 120_000 })
+    XCTAssertTrue(records.contains { $0.type == .voiceTurn && $0.voiceTurn?.telemetrySnapshot?.oilTempC == 62 })
+    XCTAssertFalse(raw.contains("SECRET123"))
+
+    // Verify RideStorage recovers CSV-less orphan JSONL and deletes ride + all CSV segments.
+    let storage = RideStorage(baseDirectoryURL: tempDir)
+    if let s = latestSummary {
+      await storage.upsertRideSummary(s)
+    }
+    let loaded = await storage.loadAndRecoverRides()
+    XCTAssertEqual(loaded.count, 1)
+    XCTAssertEqual(loaded[0].allCsvFileNames, ["\(stem).csv", "\(stem)_2.csv"])
+    XCTAssertEqual(loaded[0].eventLogFileName, "\(stem).jsonl")
+
+    let remaining = await storage.deleteRide(loaded[0])
+    XCTAssertTrue(remaining.isEmpty)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: ridesDir.appendingPathComponent("\(stem).csv").path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: ridesDir.appendingPathComponent("\(stem)_2.csv").path))
+
+    // Verify maxFileBytes emits one log_capped marker and stops growing.
+    let capLogger = RideSessionLogger(
+      ridesDirectoryURL: ridesDir,
+      nowMs: { fakeNow },
+      uptimeMs: { fakeMono },
+      batteryProvider: { fakeBattery },
+      maxFileBytes: 400,
+      healthIntervalSec: 3600,
+      installObservers: false
+    )
+    await MainActor.run { capLogger.beginTrigger(.rideVoice) }
+    for i in 0..<20 {
+      capLogger.recordHondaEvent(state: "Ready", entAction: "tap_\(i)")
+    }
+    await MainActor.run { capLogger.endTrigger(.rideVoice, reason: "cap_test") }
+    await withCheckedContinuation { cont in capLogger.flushNow(sync: true) { cont.resume() } }
+    let capFiles = try FileManager.default.contentsOfDirectory(at: ridesDir, includingPropertiesForKeys: nil)
+      .filter { $0.pathExtension == "jsonl" }
+    XCTAssertEqual(capFiles.count, 1)
+    let capLines = try String(contentsOf: capFiles[0], encoding: .utf8)
+      .split(whereSeparator: \.isNewline)
+      .map { try decoder.decode(RideLogRecord.self, from: Data(String($0).utf8)) }
+    XCTAssertEqual(capLines.filter { $0.type == .logCapped }.count, 1)
+    XCTAssertEqual(capLines.last?.type, .sessionEnd)
+  }
+
+  func testRideStorageHandlesCsvLessVoiceRideAndOrphanJSONL() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("ride_csvless_\(UUID().uuidString)", isDirectory: true)
+    let ridesDir = tempDir.appendingPathComponent("rides", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    try FileManager.default.createDirectory(at: ridesDir, withIntermediateDirectories: true)
+
+    let rec = RideLogRecord(
+      schemaVersion: 1,
+      rideID: "ride_1700000005000",
+      seq: 1,
+      tsMs: 1_700_000_005_000,
+      monoMs: 0,
+      type: .sessionStart
+    )
+    let data = try JSONEncoder().encode(rec) + Data("\n".utf8)
+    let jsonlURL = ridesDir.appendingPathComponent("ride_20261229_100000.jsonl")
+    try data.write(to: jsonlURL)
+
+    let storage = RideStorage(baseDirectoryURL: tempDir)
+    let recovered = await storage.loadAndRecoverRides()
+    XCTAssertEqual(recovered.count, 1)
+    XCTAssertFalse(recovered[0].hasCSV)
+    XCTAssertTrue(recovered[0].hasEventLog)
+    XCTAssertEqual(recovered[0].displayName, "ride_20261229_100000.jsonl")
+    XCTAssertEqual(recovered[0].id, "ride_1700000005000")
+    let csvURL = await storage.resolveRideFileURL(for: recovered[0])
+    XCTAssertNil(csvURL)
+    let logURL = await storage.resolveEventLogURL(for: recovered[0])
+    XCTAssertEqual(logURL?.lastPathComponent, "ride_20261229_100000.jsonl")
+  }
+
+  func testLLMTurnMetricsDecodeTokPerSecAvoidsNearZeroSpike() {
+    let flushedAtEnd = LLMTurnMetrics(
+      backend: .llamaLFM3Q4_0,
+      computeLabel: "Metal GPU (ngl=99)",
+      query: "What is my ETA?",
+      responseText: "38 minutes.",
+      isWarmPrefix: true,
+      sttLatencyMs: 170,
+      prefillTokens: 120,
+      prefillMs: 120,
+      ttftMs: 2177.717,
+      firstSentenceMs: nil,
+      totalMs: 2177.740,
+      outputTokens: 64,
+      peakMemoryMB: 444.4,
+      thermalStateLabel: "nominal",
+      timestamp: Date()
+    )
+    XCTAssertLessThan(flushedAtEnd.decodeTokPerSec, 35.0)
+    XCTAssertGreaterThan(flushedAtEnd.decodeTokPerSec, 25.0)
+
+    let normalStream = LLMTurnMetrics(
+      backend: .llamaLFM3Q4_0,
+      computeLabel: "Metal GPU (ngl=99)",
+      query: "Test",
+      responseText: "Hello",
+      isWarmPrefix: true,
+      sttLatencyMs: 100,
+      prefillTokens: 100,
+      prefillMs: 100,
+      ttftMs: 400,
+      firstSentenceMs: 600,
+      totalMs: 1400,
+      outputTokens: 31,
+      peakMemoryMB: 450,
+      thermalStateLabel: "nominal",
+      timestamp: Date()
+    )
+    XCTAssertEqual(normalStream.decodeTokPerSec, 30.0, accuracy: 0.1)
+  }
+
+  func testCallKitAndAudioSessionRetryPoliciesAndDefaultPrompt() {
+    let cannotInterrupt = NSError(domain: NSOSStatusErrorDomain, code: 560557684, userInfo: nil)
+    let otherAudioErr = NSError(domain: NSOSStatusErrorDomain, code: 12345, userInfo: nil)
+    XCTAssertTrue(CallKitSessionController.isCannotInterruptOthers(cannotInterrupt))
+    XCTAssertFalse(CallKitSessionController.isCannotInterruptOthers(otherAudioErr))
+
+    let maxGroupsErr = NSError(
+      domain: CXErrorDomainRequestTransaction,
+      code: CXErrorCodeRequestTransactionError.Code.maximumCallGroupsReached.rawValue,
+      userInfo: nil
+    )
+    let otherCallKitErr = NSError(
+      domain: CXErrorDomainRequestTransaction,
+      code: CXErrorCodeRequestTransactionError.Code.unknownCallProvider.rawValue,
+      userInfo: nil
+    )
+    XCTAssertTrue(CallKitSessionController.isMaximumCallGroupsError(maxGroupsErr))
+    XCTAssertTrue(CallKitSessionController.shouldRetryStartAfterError(maxGroupsErr, alreadyRetried: false))
+    XCTAssertFalse(CallKitSessionController.shouldRetryStartAfterError(maxGroupsErr, alreadyRetried: true))
+    XCTAssertFalse(CallKitSessionController.shouldRetryStartAfterError(otherCallKitErr, alreadyRetried: false))
+
+    XCTAssertEqual(CallKitSessionController.endTimeout, 2.0)
+    XCTAssertEqual(CallKitSessionController.maxCallDuration, 90.0)
+    XCTAssertTrue(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 1, hasLastCallUUID: false))
+    XCTAssertTrue(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 0, hasLastCallUUID: true))
+    XCTAssertFalse(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 0, hasLastCallUUID: false))
+    XCTAssertFalse(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: false, observedCallCount: 1, hasLastCallUUID: true))
+
+    XCTAssertFalse(LLMConfig.defaultSystemPrompt.contains("NeuroTorq"))
+    XCTAssertTrue(LLMConfig.defaultSystemPrompt.contains("meters"))
+    XCTAssertTrue(LLMConfig.defaultSystemPrompt.contains("kilometers"))
+  }
+
+  func testConversationHistoryBufferFormattingContextAndJSONLField() throws {
+    // 1. Default cap is 4 turns and oldest turns drop cleanly.
+    var buffer = ConversationHistoryBuffer()
+    XCTAssertEqual(buffer.maxTurns, 4)
+    for i in 1...5 {
+      buffer.append(user: "Question \(i)", assistant: "Answer \(i).")
+    }
+    XCTAssertEqual(buffer.count, 4)
+    XCTAssertEqual(buffer.turns.first?.user, "Question 2")
+    XCTAssertEqual(buffer.turns.last?.assistant, "Answer 5.")
+
+    // 2. Native ChatML + FoundationModels plain-text prefixes emit expected roles.
+    let chatML = ConversationHistoryBuffer.chatMLPrefix(for: buffer.turns)
+    XCTAssertTrue(chatML.hasPrefix("<|im_start|>user\nQuestion 2<|im_end|>\n<|im_start|>assistant\nAnswer 2.<|im_end|>\n"))
+    XCTAssertFalse(chatML.contains("Question 1"))
+    let plain = ConversationHistoryBuffer.plainTextPrefix(for: buffer.turns)
+    XCTAssertTrue(plain.hasPrefix("RECENT CONVERSATION:\nUser: Question 2\nAssistant: Answer 2."))
+    XCTAssertEqual(ConversationHistoryBuffer.chatMLPrefix(for: []), "")
+    XCTAssertEqual(ConversationHistoryBuffer.plainTextPrefix(for: []), "")
+
+    // 3. Blank turns ignored & clear resets to empty.
+    buffer.append(user: "   ", assistant: "Ignored")
+    XCTAssertEqual(buffer.count, 4)
+    buffer.clear()
+    XCTAssertTrue(buffer.isEmpty)
+
+    // 4. Truncation respects word boundaries.
+    let longUser = String(repeating: "word ", count: 40)
+    let truncated = ConversationHistoryBuffer.truncate(longUser, maxChars: ConversationHistoryBuffer.maxUserChars)
+    XCTAssertLessThanOrEqual(truncated.count, ConversationHistoryBuffer.maxUserChars)
+    XCTAssertTrue(truncated.hasSuffix("word"))
+
+    // 5. Pronoun follow-up inherits fresh nav/bike context from priorQueries.
+    let connectedSnap = LiveContextSnapshot(
+      connected: true, riding: false, fuelModel: .ols, latest: nil,
+      remainingFuelL: 11.5, tankCapacityL: 15.0, estRangeKm: 250,
+      rideDistanceKm: 0, rideFuelUsedL: 0, rideDurationSec: 0,
+      rideAvgKmpl: nil, rideAvgRpm: nil, milOn: false, dtcCount: 0, milDistanceKm: 0, sweepHz: 5.0
+    )
+    let navSnap = NavigationSnapshot(
+      active: true, dest: "Pahadi Road", etaMin: 10, remKm: 4.5,
+      nextStep: "Turn left", nextDistM: 120, jamAheadKm: 0, onFlyover: false, altSaveMin: 0
+    )
+    XCTAssertNil(BikePromptFormatter.buildEphemeralTurnContext(
+      query: "Which one is closer?",
+      snap: connectedSnap,
+      ringBuffer: TelemetryRingBuffer(),
+      recentRides: [],
+      navSnapshot: navSnap,
+      poiContext: "AHEAD ON ROUTE: BPCL Fuel 2.1 km"
+    ))
+    let followUpCtx = BikePromptFormatter.buildEphemeralTurnContext(
+      query: "Which one is closer?",
+      snap: connectedSnap,
+      ringBuffer: TelemetryRingBuffer(),
+      recentRides: [],
+      navSnapshot: navSnap,
+      poiContext: "AHEAD ON ROUTE: BPCL Fuel 2.1 km",
+      priorQueries: ["Find a petrol pump ahead."]
+    )
+    XCTAssertNotNil(followUpCtx)
+    XCTAssertTrue(followUpCtx!.contains("NAVIGATION_JSON:"))
+    XCTAssertTrue(followUpCtx!.contains("BPCL Fuel"))
+
+    // 6. RideVoiceTurnPayload encodes optional history_turns snake_case key.
+    let payload = RideVoiceTurnPayload(
+      query: "What about its detour?",
+      reply: "0.2 km detour.",
+      route: "CPU",
+      usedFastPath: false,
+      cancelled: false,
+      sttMs: 120,
+      llmTtftMs: 500,
+      llmFirstSentMs: 800,
+      llmTotalMs: 950,
+      ttsTtfaMs: 1000,
+      ttsAudioSec: 2.0,
+      tokPerSec: 30.0,
+      memFootprintMB: 620.0,
+      thermalState: "nominal",
+      telemetrySnapshot: nil,
+      navSnapshot: nil,
+      historyTurns: 2
+    )
+    let json = String(data: try JSONEncoder().encode(payload), encoding: .utf8)!
+    XCTAssertTrue(json.contains("\"history_turns\":2"))
   }
 }

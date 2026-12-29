@@ -113,7 +113,7 @@ final class LLMSession: ObservableObject {
   private static let keySelectedBackend = "lab.llm.selectedBackend"
   private static let keySystemPrompt = "lab.llm.systemPrompt"
   private static let keySystemPromptMigrationVersion = "lab.llm.systemPromptMigrationVersion"
-  private static let currentSystemPromptMigrationVersion = 1
+  private static let currentSystemPromptMigrationVersion = 2
   private static let keyUsePrefixCache = "lab.llm.usePrefixCache"
   private static let keyMaxTokens = "lab.llm.maxTokens"
   private static let keyNGpuLayers = "lab.llm.nGpuLayers"
@@ -174,7 +174,12 @@ final class LLMSession: ObservableObject {
   private var activeTurnID: UUID?
   private var cancelledTurnID: UUID?
   private var cancelEpoch: UInt64 = 0
+  private weak var rideLogger: RideSessionLogger?
   private var isAppActive: Bool { UIApplication.shared.applicationState == .active }
+
+  func attachRideLogger(_ logger: RideSessionLogger) {
+    rideLogger = logger
+  }
 
   private static let switchTimeFormatter: DateFormatter = {
     let fmt = DateFormatter()
@@ -493,6 +498,23 @@ final class LLMSession: ObservableObject {
       computeSwitchLog.removeLast()
     }
     print("COMPUTE_SWITCH: \(line)")
+    let appState: String
+    switch UIApplication.shared.applicationState {
+    case .active: appState = "active"
+    case .inactive: appState = "inactive"
+    case .background: appState = "background"
+    @unknown default: appState = "unknown"
+    }
+    let isUnload = summary.lowercased().contains("unload")
+    rideLogger?.recordComputeSwitch(RideComputeSwitchPayload(
+      summary: summary,
+      reason: summary,
+      fromGpuLayers: nil,
+      toGpuLayers: isUnload ? nil : Int(activeRuntimeGpuLayers),
+      action: isUnload ? "unloadIdle" : "switch",
+      appState: appState,
+      loadMs: isUnload ? nil : lastLoadMs
+    ))
   }
 
   func prewarmPrefix() async {
@@ -572,26 +594,28 @@ final class LLMSession: ObservableObject {
   /// Triggered by Moonshine `LineCompleted` in either Always-On Gated or ENT On-Demand mode.
   /// Runs deterministic telemetry routing first (<1 ms), then falls back to LFM3 with ephemeral
   /// live telemetry context so the KV prefix stays warm.
+  @discardableResult
   func handlePipelineTranscript(
     _ text: String,
     sttLatencyMs: Double,
     tts: TTSSession? = nil,
     telemetry: TelemetryStore? = nil,
     navigation: NavigationStore? = nil,
+    conversationHistory: [ConversationTurn] = [],
     configureAudioSessionForTTS: Bool = true,
     onBeforeTTSSpeak: (() async -> Void)? = nil,
     muteMic: ((Bool) -> Void)? = nil
-  ) async {
+  ) async -> ConversationTurn? {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
+    guard !trimmed.isEmpty else { return nil }
     if DeterministicIntentRouter.isFillerOnlyUtterance(trimmed) {
       print("PIPELINE: ignored filler fragment: \(trimmed)")
       if isAppActive { status = "Ignored filler: \"\(trimmed)\"" }
-      return
+      return nil
     }
     guard !isGenerating else {
       print("PIPELINE: skipped overlapping transcript while generating: \(trimmed)")
-      return
+      return nil
     }
 
     let utilityAnswer = DeterministicIntentRouter.tryUtilityAnswer(query: trimmed)
@@ -643,13 +667,26 @@ final class LLMSession: ObservableObject {
 
     if deterministic == nil && !isReady {
       status = "LLM not ready for query: \(trimmed)"
-      return
+      return nil
     }
 
     let turnCancelEpoch = cancelEpoch
     let turnClockStart = Date()
     let firstAudioBox = FirstAudioTimestampBox()
     let ttsAvailable = tts?.isReady == true
+    let turnTelSnap = telemetry?.eventLogSnapshot
+    let turnNavSnap = navigation.map { nav in
+      let s = nav.currentSnapshot
+      return RideNavSnapshotPayload(
+        active: s.active,
+        dest: s.active ? s.dest : nil,
+        etaMin: s.active ? s.etaMin : nil,
+        remKm: s.active ? s.remKm : nil,
+        nextDistM: s.active ? s.nextDistM : nil,
+        jamAheadKm: s.active ? s.jamAheadKm : nil,
+        onFlyover: s.active ? s.onFlyover : nil
+      )
+    }
 
     var liveTTS: (any TTSLiveStream)?
     var didMuteMic = false
@@ -667,7 +704,7 @@ final class LLMSession: ObservableObject {
       muteMic?(true)
       didMuteMic = true
       await onBeforeTTSSpeak?()
-      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
+      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return nil }
       if isAppActive {
         status = "1/4 Opening \(tts.loadedBackend?.shortName ?? "TTS") stream…"
       }
@@ -677,11 +714,12 @@ final class LLMSession: ObservableObject {
         }
       } catch {
         status = "TTS open error: \(error.localizedDescription)"
+        rideLogger?.recordError(subsystem: "tts", message: error.localizedDescription, recoverable: true)
         liveTTS = nil
       }
       if Task.isCancelled || self.cancelEpoch != turnCancelEpoch {
         await liveTTS?.cancel()
-        return
+        return nil
       }
     }
 
@@ -712,24 +750,44 @@ final class LLMSession: ObservableObject {
         liveTTS.enqueue(deterministic.text)
         let summary = await liveTTS.finish()
         ttsAudioSec = summary.totalAudioSec
-        guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
-        let drainTimeout = max(3.0, summary.totalAudioSec + 2.0)
-        _ = await tts?.player.waitUntilDrained(timeoutSeconds: drainTimeout)
-        guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
-        if configureAudioSessionForTTS {
-          try? await Task.sleep(nanoseconds: 250_000_000)
-          guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
+        if !Task.isCancelled && self.cancelEpoch == turnCancelEpoch {
+          let drainTimeout = max(3.0, summary.totalAudioSec + 2.0)
+          _ = await tts?.player.waitUntilDrained(timeoutSeconds: drainTimeout)
+          if configureAudioSessionForTTS && !Task.isCancelled && self.cancelEpoch == turnCancelEpoch {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+          }
         }
       }
 
-      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
+      let fastCancelled = Task.isCancelled || self.cancelEpoch != turnCancelEpoch
+      let ttfa = firstAudioBox.value
+      let memMB = MemorySampler.currentFootprintMB()
+      let thermal = ThermalHelper.label()
+      rideLogger?.recordVoiceTurn(RideVoiceTurnPayload(
+        query: trimmed,
+        reply: deterministic.text,
+        route: "Fast-Path (\(deterministic.intent))",
+        usedFastPath: true,
+        cancelled: fastCancelled,
+        sttMs: sttLatencyMs,
+        llmTtftMs: 0,
+        llmFirstSentMs: 0,
+        llmTotalMs: initialRecord.llmTotalMs,
+        ttsTtfaMs: ttfa,
+        ttsAudioSec: ttsAudioSec,
+        tokPerSec: 0,
+        memFootprintMB: (memMB * 10.0).rounded() / 10.0,
+        thermalState: thermal,
+        telemetrySnapshot: turnTelSnap,
+        navSnapshot: turnNavSnap,
+        historyTurns: conversationHistory.count
+      ))
+      guard !fastCancelled else { return nil }
       if let navCommand = navIntent?.command, let navigation {
         Task { @MainActor in
           navigation.execute(navCommand)
         }
       }
-
-      let ttfa = firstAudioBox.value
 
       let updated = PipelineTurnRecord(
         query: trimmed,
@@ -741,8 +799,8 @@ final class LLMSession: ObservableObject {
         ttsTTFAMs: ttfa,
         ttsAudioSec: ttsAudioSec,
         tokPerSec: 0,
-        combinedMemoryMB: MemorySampler.currentFootprintMB(),
-        thermalState: ThermalHelper.label(),
+        combinedMemoryMB: memMB,
+        thermalState: thermal,
         computeTag: "Fast-Path (\(deterministic.intent))",
         usedFastPath: true
       )
@@ -754,7 +812,7 @@ final class LLMSession: ObservableObject {
       } else {
         status = String(format: "Fast-Path: %.0f ms (%@)", sttLatencyMs, deterministic.intent)
       }
-      return
+      return ConversationTurn(user: trimmed, assistant: deterministic.text)
     }
 
     // Standard LFM3 / FM path with ephemeral bike telemetry + compact nav JSON + optional POI context
@@ -765,7 +823,8 @@ final class LLMSession: ObservableObject {
         ringBuffer: store.ringBuffer,
         recentRides: store.rides,
         navSnapshot: navigation?.currentSnapshot,
-        poiContext: dynamicPOIContext ?? navigation?.currentPOIPromptBlock())
+        poiContext: dynamicPOIContext ?? navigation?.currentPOIPromptBlock(),
+        priorQueries: conversationHistory.map(\.user))
     }
 
     let chunkerBox = PhraseChunkerBox()
@@ -777,6 +836,7 @@ final class LLMSession: ObservableObject {
     guard let metrics = await runSingle(
       query: trimmed,
       turnContext: turnContext,
+      history: conversationHistory,
       sttLatencyMs: sttLatencyMs,
       onFullTextUpdate: { [weak self] full in
         guard let self, let activeTTS, !Task.isCancelled, self.cancelEpoch == turnCancelEpoch else { return }
@@ -786,7 +846,26 @@ final class LLMSession: ObservableObject {
       }
     ), !Task.isCancelled, self.cancelEpoch == turnCancelEpoch else {
       await liveTTS?.cancel()
-      return
+      rideLogger?.recordVoiceTurn(RideVoiceTurnPayload(
+        query: trimmed,
+        reply: streamingText,
+        route: activeComputeTag,
+        usedFastPath: false,
+        cancelled: true,
+        sttMs: sttLatencyMs,
+        llmTtftMs: nil,
+        llmFirstSentMs: nil,
+        llmTotalMs: Date().timeIntervalSince(turnClockStart) * 1000.0,
+        ttsTtfaMs: firstAudioBox.value,
+        ttsAudioSec: nil,
+        tokPerSec: nil,
+        memFootprintMB: (MemorySampler.currentFootprintMB() * 10.0).rounded() / 10.0,
+        thermalState: ThermalHelper.label(),
+        telemetrySnapshot: turnTelSnap,
+        navSnapshot: turnNavSnap,
+        historyTurns: conversationHistory.count
+      ))
+      return nil
     }
 
     let initialRecord = PipelineTurnRecord(
@@ -809,30 +888,51 @@ final class LLMSession: ObservableObject {
 
     var ttsAudioSec: Double?
     if let liveTTS {
-      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else {
+      if !Task.isCancelled && self.cancelEpoch == turnCancelEpoch {
+        if let remainder = chunkerBox.flushRemainder(fullText: metrics.responseText) {
+          liveTTS.enqueue(remainder)
+        }
+        if isAppActive { status = "3/4 Waiting for TTS synth…" }
+        let summary = await liveTTS.finish()
+        ttsAudioSec = summary.totalAudioSec
+        if !Task.isCancelled && self.cancelEpoch == turnCancelEpoch {
+          let drainTimeout = max(3.0, summary.totalAudioSec + 2.0)
+          if isAppActive {
+            status = String(format: "4/4 Playing %.1fs audio…", summary.totalAudioSec)
+          }
+          _ = await tts?.player.waitUntilDrained(timeoutSeconds: drainTimeout)
+          if configureAudioSessionForTTS && !Task.isCancelled && self.cancelEpoch == turnCancelEpoch {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+          }
+        }
+      } else {
         await liveTTS.cancel()
-        return
-      }
-      if let remainder = chunkerBox.flushRemainder(fullText: metrics.responseText) {
-        liveTTS.enqueue(remainder)
-      }
-      if isAppActive { status = "3/4 Waiting for TTS synth…" }
-      let summary = await liveTTS.finish()
-      ttsAudioSec = summary.totalAudioSec
-      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
-      let drainTimeout = max(3.0, summary.totalAudioSec + 2.0)
-      if isAppActive {
-        status = String(format: "4/4 Playing %.1fs audio…", summary.totalAudioSec)
-      }
-      _ = await tts?.player.waitUntilDrained(timeoutSeconds: drainTimeout)
-      guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
-      if configureAudioSessionForTTS {
-        try? await Task.sleep(nanoseconds: 250_000_000)
-        guard !Task.isCancelled && self.cancelEpoch == turnCancelEpoch else { return }
       }
     }
 
+    let llmCancelled = Task.isCancelled || self.cancelEpoch != turnCancelEpoch
     let totalToFirstAudio = firstAudioBox.value
+    let computeTag = Self.normalizedComputeTag(from: metrics.computeLabel, fallback: activeComputeTag)
+    rideLogger?.recordVoiceTurn(RideVoiceTurnPayload(
+      query: trimmed,
+      reply: metrics.responseText,
+      route: computeTag,
+      usedFastPath: false,
+      cancelled: llmCancelled,
+      sttMs: sttLatencyMs,
+      llmTtftMs: metrics.ttftMs,
+      llmFirstSentMs: metrics.firstSentenceMs,
+      llmTotalMs: metrics.totalMs,
+      ttsTtfaMs: totalToFirstAudio,
+      ttsAudioSec: ttsAudioSec,
+      tokPerSec: metrics.decodeTokPerSec,
+      memFootprintMB: (metrics.peakMemoryMB * 10.0).rounded() / 10.0,
+      thermalState: metrics.thermalStateLabel,
+      telemetrySnapshot: turnTelSnap,
+      navSnapshot: turnNavSnap,
+      historyTurns: conversationHistory.count
+    ))
+    guard !llmCancelled else { return nil }
 
     let record = PipelineTurnRecord(
       query: trimmed,
@@ -846,7 +946,7 @@ final class LLMSession: ObservableObject {
       tokPerSec: metrics.decodeTokPerSec,
       combinedMemoryMB: MemorySampler.currentFootprintMB(),
       thermalState: metrics.thermalStateLabel,
-      computeTag: Self.normalizedComputeTag(from: metrics.computeLabel, fallback: activeComputeTag),
+      computeTag: computeTag,
       usedFastPath: false
     )
     if let idx = pipelineTurns.firstIndex(where: { $0.id == recordID }) {
@@ -866,11 +966,13 @@ final class LLMSession: ObservableObject {
         record.totalToFirstSentenceMs, sttLatencyMs, metrics.firstSentenceMs ?? metrics.ttftMs
       )
     }
+    return ConversationTurn(user: trimmed, assistant: metrics.responseText)
   }
 
   private func runSingle(
     query: String,
     turnContext: String? = nil,
+    history: [ConversationTurn] = [],
     sttLatencyMs: Double? = nil,
     onFullTextUpdate: ((String) -> Void)? = nil
   ) async -> LLMTurnMetrics? {
@@ -895,7 +997,7 @@ final class LLMSession: ObservableObject {
     }
 
     do {
-      let raw = try await backend.generate(query: query, turnContext: turnContext, config: currentConfig) { [weak self] delta in
+      let raw = try await backend.generate(query: query, turnContext: turnContext, history: history, config: currentConfig) { [weak self] delta in
         Task { @MainActor in
           guard let self, self.activeTurnID == turnID, self.cancelledTurnID != turnID else { return }
           self.currentTurnAccumulatedText += delta
@@ -943,6 +1045,7 @@ final class LLMSession: ObservableObject {
       return metrics
     } catch {
       status = "Generation error: \(error.localizedDescription)"
+      rideLogger?.recordError(subsystem: "llm", message: error.localizedDescription, recoverable: true)
       return nil
     }
   }

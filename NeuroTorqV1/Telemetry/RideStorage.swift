@@ -73,23 +73,41 @@ actor RideStorage {
       }
 
       var recovered: [RideSummary] = loaded.map { ride in
-        let resolvedPath = resolveRideFilePath(fileName: ride.fileName, storedPath: ride.filePath)
         var updated = ride
-        if let resolvedPath, resolvedPath != ride.filePath {
-          updated.filePath = resolvedPath
-          repairedAny = true
+        if updated.hasCSV {
+          let resolvedPath = resolveRideFilePath(fileName: updated.fileName, storedPath: updated.filePath)
+          if let resolvedPath, resolvedPath != updated.filePath {
+            updated.filePath = resolvedPath
+            repairedAny = true
+          }
+        }
+        if let logName = updated.eventLogFileName, !logName.isEmpty {
+          let resolvedLog = resolveRideFilePath(fileName: logName, storedPath: updated.eventLogFilePath ?? "")
+          if let resolvedLog, resolvedLog != updated.eventLogFilePath {
+            updated.eventLogFilePath = resolvedLog
+            repairedAny = true
+          }
         }
         if updated.endedAtMs == nil {
           repairedAny = true
-          let tail = inspectRideCsvTail(filePath: updated.filePath)
-          updated.endedAtMs = tail.lastTimestampMs ?? updated.startedAtMs
-          updated.rowCount = max(updated.rowCount, tail.rowCount)
+          if updated.hasCSV {
+            let tail = inspectRideCsvTail(filePath: updated.filePath)
+            updated.endedAtMs = tail.lastTimestampMs ?? updated.startedAtMs
+            updated.rowCount = max(updated.rowCount, tail.rowCount)
+          } else if let logPath = updated.eventLogFilePath,
+                    let logTail = inspectEventLogMeta(filePath: logPath)
+          {
+            updated.endedAtMs = logTail.lastTimestampMs ?? updated.startedAtMs
+          } else {
+            updated.endedAtMs = updated.startedAtMs
+          }
         }
         return updated
       }
 
       // Scan rides/ for any orphan CSV files not yet registered in rides_index.json.
-      let knownFiles = Set(recovered.map(\.fileName))
+      let knownCsvFiles = Set(recovered.flatMap(\.allCsvFileNames))
+      var knownLogFiles = Set(recovered.compactMap(\.eventLogFileName))
       if let entries = try? fileManager.contentsOfDirectory(
         at: ridesDirectory,
         includingPropertiesForKeys: nil,
@@ -97,7 +115,7 @@ actor RideStorage {
       ) {
         for url in entries where url.pathExtension.lowercased() == "csv" && url.lastPathComponent.hasPrefix("ride_") {
           let fileName = url.lastPathComponent
-          guard !knownFiles.contains(fileName) else { continue }
+          guard !knownCsvFiles.contains(fileName) else { continue }
           let tail = inspectRideCsvTail(filePath: url.path)
           guard tail.rowCount > 0 else { continue }
           let stem = url.deletingPathExtension().lastPathComponent
@@ -109,11 +127,44 @@ actor RideStorage {
               filePath: url.path,
               startedAtMs: tail.firstTimestampMs ?? ts,
               endedAtMs: ts,
-              rowCount: tail.rowCount
+              rowCount: tail.rowCount,
+              csvSegments: [fileName]
             ),
             at: 0
           )
           repairedAny = true
+        }
+
+        // Recover or attach orphan unified event logs (`ride_*.jsonl`).
+        for url in entries where url.pathExtension.lowercased() == "jsonl" && url.lastPathComponent.hasPrefix("ride_") {
+          let fileName = url.lastPathComponent
+          guard !knownLogFiles.contains(fileName) else { continue }
+          guard let meta = inspectEventLogMeta(filePath: url.path) else { continue }
+          let stem = url.deletingPathExtension().lastPathComponent
+          if let matchIdx = recovered.firstIndex(where: {
+            $0.id == meta.rideID || $0.fileName == "\(stem).csv"
+          }) {
+            recovered[matchIdx].eventLogFileName = fileName
+            recovered[matchIdx].eventLogFilePath = url.path
+            knownLogFiles.insert(fileName)
+            repairedAny = true
+          } else {
+            let ts = meta.lastTimestampMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+            recovered.insert(
+              RideSummary(
+                id: meta.rideID ?? stem,
+                fileName: "",
+                filePath: "",
+                startedAtMs: meta.firstTimestampMs ?? ts,
+                endedAtMs: ts,
+                eventLogFileName: fileName,
+                eventLogFilePath: url.path
+              ),
+              at: 0
+            )
+            knownLogFiles.insert(fileName)
+            repairedAny = true
+          }
         }
       }
 
@@ -135,7 +186,7 @@ actor RideStorage {
         return
       }
       if let idx = list.firstIndex(where: { $0.id == summary.id }) {
-        list[idx] = summary
+        list[idx].merge(with: summary)
       } else {
         list.insert(summary, at: 0)
       }
@@ -146,7 +197,19 @@ actor RideStorage {
   }
 
   func deleteRide(_ summary: RideSummary) -> [RideSummary] {
-    if let path = resolveRideFilePath(fileName: summary.fileName, storedPath: summary.filePath) {
+    for csvName in summary.allCsvFileNames {
+      let stored = csvName == summary.fileName ? summary.filePath : ""
+      if let path = resolveRideFilePath(fileName: csvName, storedPath: stored) {
+        do {
+          try fileManager.removeItem(atPath: path)
+        } catch {
+          NSLog("[RideStorage] removeItem failed for %@: %@", path, error.localizedDescription)
+        }
+      }
+    }
+    if let logName = summary.eventLogFileName, !logName.isEmpty,
+       let path = resolveRideFilePath(fileName: logName, storedPath: summary.eventLogFilePath ?? "")
+    {
       do {
         try fileManager.removeItem(atPath: path)
       } catch {
@@ -160,9 +223,16 @@ actor RideStorage {
   }
 
   func resolveRideFileURL(for summary: RideSummary) -> URL? {
-    guard let path = resolveRideFilePath(fileName: summary.fileName, storedPath: summary.filePath) else {
-      return nil
-    }
+    guard summary.hasCSV,
+          let path = resolveRideFilePath(fileName: summary.fileName, storedPath: summary.filePath)
+    else { return nil }
+    return URL(fileURLWithPath: path)
+  }
+
+  func resolveEventLogURL(for summary: RideSummary) -> URL? {
+    guard let logName = summary.eventLogFileName, !logName.isEmpty,
+          let path = resolveRideFilePath(fileName: logName, storedPath: summary.eventLogFilePath ?? "")
+    else { return nil }
     return URL(fileURLWithPath: path)
   }
 
@@ -199,11 +269,49 @@ actor RideStorage {
   }
 
   private func resolveRideFilePath(fileName: String, storedPath: String) -> String? {
+    guard !fileName.isEmpty else { return nil }
     let current = ridesDirectory.appendingPathComponent(fileName).path
     if fileManager.fileExists(atPath: current) { return current }
     let cleanStored = storedPath.replacingOccurrences(of: "file://", with: "")
-    if cleanStored != current && fileManager.fileExists(atPath: cleanStored) { return cleanStored }
+    if !cleanStored.isEmpty && cleanStored != current && fileManager.fileExists(atPath: cleanStored) {
+      return cleanStored
+    }
     return nil
+  }
+
+  private func inspectEventLogMeta(filePath: String) -> (rideID: String?, firstTimestampMs: Int64?, lastTimestampMs: Int64?)? {
+    guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: filePath)) else { return nil }
+    defer { try? handle.close() }
+    let fileSize = (try? fileManager.attributesOfItem(atPath: filePath)[.size] as? UInt64) ?? 0
+    guard fileSize > 0 else { return nil }
+
+    let chunkSize: UInt64 = 16_384
+    let headData = (try? handle.read(upToCount: Int(min(fileSize, chunkSize)))) ?? Data()
+    let tailData: Data
+    if fileSize > chunkSize {
+      try? handle.seek(toOffset: fileSize - chunkSize)
+      tailData = (try? handle.read(upToCount: Int(chunkSize))) ?? Data()
+    } else {
+      tailData = headData
+    }
+
+    let firstLine = String(data: headData, encoding: .utf8)?
+      .split(whereSeparator: \.isNewline)
+      .first
+      .map(String.init)
+    let lastLine = String(data: tailData, encoding: .utf8)?
+      .split(whereSeparator: \.isNewline)
+      .last
+      .map(String.init)
+
+    let firstRec = firstLine.flatMap { try? decoder.decode(RideLogRecord.self, from: Data($0.utf8)) }
+    let lastRec = lastLine.flatMap { try? decoder.decode(RideLogRecord.self, from: Data($0.utf8)) }
+    guard firstRec != nil || lastRec != nil else { return nil }
+    return (
+      firstRec?.rideID ?? lastRec?.rideID,
+      firstRec?.tsMs,
+      lastRec?.tsMs
+    )
   }
 
   private func inspectRideCsvTail(filePath: String) -> (rowCount: Int, firstTimestampMs: Int64?, lastTimestampMs: Int64?) {

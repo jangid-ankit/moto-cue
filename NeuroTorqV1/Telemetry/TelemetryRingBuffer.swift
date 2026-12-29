@@ -273,7 +273,7 @@ enum BikePromptFormatter {
   }
 
   static func formatNavigationSnapshotForPrompt(_ nav: NavigationSnapshot) -> String {
-    "NAVIGATION_JSON: \(nav.toCompactJSON())"
+    "NAVIGATION_JSON: \(nav.toCompactJSON()) (units: nextDistM is meters, remKm and jamAheadKm are kilometers, etaMin is minutes)"
   }
 
   static func buildEphemeralTurnContext(
@@ -283,12 +283,15 @@ enum BikePromptFormatter {
     recentRides: [RideSummary],
     navSnapshot: NavigationSnapshot? = nil,
     poiContext: String? = nil,
+    priorQueries: [String] = [],
     nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
   ) -> String? {
     let windowSec = DeterministicIntentRouter.parseRequestedWindowSeconds(query)
     let pastLimit = DeterministicIntentRouter.parseRequestedPastRidesLimit(query)
     let isBikeQuery = DeterministicIntentRouter.isBikeTelemetryQuery(query)
+      || priorQueries.contains(where: { DeterministicIntentRouter.isBikeTelemetryQuery($0) })
     let isNavQuery = DeterministicIntentRouter.isNavigationQuery(query)
+      || priorQueries.contains(where: { DeterministicIntentRouter.isNavigationQuery($0) })
     let hasNav = navSnapshot?.active == true
     let hasLiveOrRides = snap.connected || snap.riding || !recentRides.isEmpty
 

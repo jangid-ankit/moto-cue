@@ -66,7 +66,7 @@ struct LLMConfig: Sendable {
   var usePrefixCache: Bool
 
   static let defaultSystemPrompt = """
-    You are NeuroTorq, an ultra-concise motorcycle riding voice assistant. Answer in one short spoken sentence (under 22 words), plain text only, no markdown or bullet points. Answer ONLY from provided bike telemetry, saved rides, or context facts; never invent numbers.
+    You are an ultra-concise motorcycle riding voice assistant. Answer in one short spoken sentence (under 22 words), plain text only, no markdown or bullet points. Answer ONLY from provided bike telemetry, saved rides, or context facts; keep meters as meters and kilometers as kilometers; never invent numbers.
     """
 
   static let bikeNavigationSystemPrompt = """
@@ -118,8 +118,9 @@ struct LLMTurnMetrics: Identifiable, Sendable {
   let timestamp: Date
 
   var decodeTokPerSec: Double {
-    let decodeMs = max(1.0, totalMs - ttftMs)
-    guard outputTokens > 1 else {
+    let decodeMs = totalMs - ttftMs
+    // When all tokens flush together (ttft ≈ total), avoid near-zero division spikes like 63,000 tok/s.
+    guard outputTokens > 1, decodeMs >= 10.0 else {
       return totalMs > 0 ? Double(outputTokens) / (totalMs / 1000.0) : 0
     }
     return Double(outputTokens - 1) / (decodeMs / 1000.0)
@@ -131,6 +132,88 @@ struct LLMTurnMetrics: Identifiable, Sendable {
   }
 }
 
+struct ConversationTurn: Equatable, Sendable {
+  let user: String
+  let assistant: String
+}
+
+/// Bounded, session-scoped follow-up memory buffer (cleared on ENT closure).
+/// Stores ONLY spoken `user`/`assistant` text — never old telemetry/nav/POI blocks.
+struct ConversationHistoryBuffer: Equatable, Sendable {
+  static let defaultMaxTurns = 4
+  static let maxUserChars = 120
+  static let maxAssistantChars = 180
+
+  let maxTurns: Int
+  private(set) var turns: [ConversationTurn] = []
+
+  init(maxTurns: Int = Self.defaultMaxTurns) {
+    self.maxTurns = max(0, maxTurns)
+  }
+
+  var count: Int { turns.count }
+  var isEmpty: Bool { turns.isEmpty }
+  var priorQueries: [String] { turns.map(\.user) }
+
+  mutating func append(user: String, assistant: String) {
+    guard maxTurns > 0 else { return }
+    let cleanUser = Self.truncate(user, maxChars: Self.maxUserChars)
+    let cleanAssistant = Self.truncate(assistant, maxChars: Self.maxAssistantChars)
+    guard !cleanUser.isEmpty, !cleanAssistant.isEmpty else { return }
+    turns.append(ConversationTurn(user: cleanUser, assistant: cleanAssistant))
+    if turns.count > maxTurns {
+      turns.removeFirst(turns.count - maxTurns)
+    }
+  }
+
+  mutating func append(_ turn: ConversationTurn) {
+    append(user: turn.user, assistant: turn.assistant)
+  }
+
+  mutating func clear() {
+    turns.removeAll()
+  }
+
+  /// Native ChatML history turns emitted right after the cached static system prefix.
+  static func chatMLPrefix(for history: [ConversationTurn]) -> String {
+    guard !history.isEmpty else { return "" }
+    var out = ""
+    for turn in history {
+      let u = truncate(turn.user, maxChars: maxUserChars)
+      let a = truncate(turn.assistant, maxChars: maxAssistantChars)
+      guard !u.isEmpty, !a.isEmpty else { continue }
+      out += "<|im_start|>user\n\(u)<|im_end|>\n<|im_start|>assistant\n\(a)<|im_end|>\n"
+    }
+    return out
+  }
+
+  /// Compact plain-text history block for FoundationModels (keeps prewarmed session stateless).
+  static func plainTextPrefix(for history: [ConversationTurn]) -> String {
+    guard !history.isEmpty else { return "" }
+    let lines = history.compactMap { turn -> String? in
+      let u = truncate(turn.user, maxChars: maxUserChars)
+      let a = truncate(turn.assistant, maxChars: maxAssistantChars)
+      guard !u.isEmpty, !a.isEmpty else { return nil }
+      return "User: \(u)\nAssistant: \(a)"
+    }
+    guard !lines.isEmpty else { return "" }
+    return "RECENT CONVERSATION:\n" + lines.joined(separator: "\n") + "\n\n"
+  }
+
+  static func truncate(_ raw: String, maxChars: Int) -> String {
+    let cleaned = raw
+      .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard maxChars > 0, cleaned.count > maxChars else { return cleaned }
+    let slice = cleaned.prefix(maxChars)
+    if let lastSpace = slice.lastIndex(of: " ") {
+      let wordBound = String(slice[..<lastSpace]).trimmingCharacters(in: CharacterSet(charactersIn: " ,;/"))
+      if !wordBound.isEmpty { return wordBound }
+    }
+    return String(slice).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+}
+
 protocol LLMGenerating: AnyObject, Sendable {
   var kind: LLMBackendKind { get }
   func load(modelPath: String?, config: LLMConfig) async throws -> (loadMs: Double, memDeltaMB: Double, totalMemMB: Double)
@@ -138,12 +221,24 @@ protocol LLMGenerating: AnyObject, Sendable {
   func generate(
     query: String,
     turnContext: String?,
+    history: [ConversationTurn],
     config: LLMConfig,
     onDelta: @escaping @Sendable (String) -> Void
   ) async throws -> LLMTurnMetrics
   func requestCancel()
   func resetPrefix() async
   func unload() async
+}
+
+extension LLMGenerating {
+  func generate(
+    query: String,
+    turnContext: String?,
+    config: LLMConfig,
+    onDelta: @escaping @Sendable (String) -> Void
+  ) async throws -> LLMTurnMetrics {
+    try await generate(query: query, turnContext: turnContext, history: [], config: config, onDelta: onDelta)
+  }
 }
 
 enum SentenceBoundary {

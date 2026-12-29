@@ -102,11 +102,12 @@ flowchart TD
 5. **Telemetry & ride deterministic (`<1 ms`):** `tryDeterministicAnswer(..., deferToPromptWhenDisconnected: true)` handles simple direct queries.
    - **Analytical / trend bypass:** Queries containing reasoning/comparison/trend/history words (e.g., `why`, `compare`, `trend`, `explain`, `should`, `last N`, oil-temp rate/change verbs) bypass deterministic answers and defer to the LLM.
    - **Disconnected telemetry:** When `deferToPromptWhenDisconnected == true` and neither live OBD2/riding nor saved rides exist (`!hasRealContext`), deterministic telemetry routing returns `nil` so LLM/desk prompt presets can answer.
-6. **LLM fallback & ephemeral `turnContext`:** `BikePromptFormatter.buildEphemeralTurnContext(...)` returns `nil` (no context injected) unless at least one holds:
+6. **LLM fallback, ephemeral `turnContext` & ENT-scoped follow-up memory:** `BikePromptFormatter.buildEphemeralTurnContext(...)` returns `nil` (no context injected) unless at least one holds (checking both current `query` and `priorQueries` on ENT follow-ups so pronoun queries like *"Which one is closer?"* inherit fresh context):
    - `(hasLiveOrRides && (isBikeQuery || windowSec != nil || pastLimit != nil))`
    - `(hasNav && (isNavQuery || isBikeQuery))`
    - `(poiContext != nil && isNavQuery)`
    When non-nil, only the relevant blocks (`LIVE BIKE STATUS`, `NAVIGATION_JSON`, `POIS_*`, `LAST Xs STATS`, `RECENT SAVED RIDES`) are appended to the turn; `systemPrompt` stays static ([ADR-002](decisions/002-ephemeral-context.md)).
+   - **Follow-up memory (`ENT On-Demand` only):** `RideVoiceCoordinator.runOnDemandEntTurn` holds a local `ConversationHistoryBuffer(maxTurns: 4)` (spoken `user`/`assistant` text only, never old telemetry blocks; fast-path + LLM completed turns included, cancelled turns excluded). `LlamaLFM3Backend` emits native ChatML turns after the cached static system prefix; `FoundationModelsBackend` prepends `RECENT CONVERSATION:`. Memory is destroyed immediately when the ENT session closes (`8 s` silence, cancel, filler exit, `maxFollowUpTurns = 4`, bike disconnect, or nav-cue preemption). `Always-On Gated` stays single-turn. `voice_turn` logs `history_turns`.
 
 ---
 

@@ -164,7 +164,7 @@ struct BluetoothTelemetryView: View {
           compact: true,
           cornerRadius: 8
         ))
-        .disabled((telemetry.connectedDeviceId == nil || telemetry.isMockMode) && !telemetry.isRecording)
+        .disabled(telemetry.connectedDeviceId == nil && !telemetry.isRecording)
 
         if let hc = telemetry.healthCheck {
           Text("MIL: \(hc.milOn == true ? "ON" : "OFF") (\(hc.dtcCount ?? 0) DTC)")
@@ -180,25 +180,47 @@ struct BluetoothTelemetryView: View {
   private var ridesHistorySection: some View {
     Section("Saved Rides (\(telemetry.rides.count))") {
       if telemetry.rides.isEmpty {
-        Text("No ride CSV files recorded yet.")
+        Text("No rides recorded yet.")
           .font(.caption)
           .foregroundStyle(.secondary)
       } else {
         ForEach(telemetry.rides) { ride in
-          HStack {
+          HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-              Text(ride.fileName)
+              Text(ride.displayName)
                 .font(.caption.bold())
-              Text(rideSummaryLine(ride))
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .lineLimit(1)
+              HStack(spacing: 6) {
+                Text(rideSummaryLine(ride))
+                  .font(.caption2.monospacedDigit())
+                  .foregroundStyle(.secondary)
+                if ride.hasCSV {
+                  Text(ride.allCsvFileNames.count > 1 ? "CSV×\(ride.allCsvFileNames.count)" : "CSV")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(theme.accentBlue)
+                }
+                if ride.hasEventLog {
+                  Text("LOG")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(theme.textSecondary)
+                }
+              }
             }
             Spacer()
-            ShareLink(item: URL(fileURLWithPath: ride.filePath)) {
-              Image(systemName: "square.and.arrow.up")
+            if ride.hasCSV {
+              ShareLink(item: URL(fileURLWithPath: ride.filePath)) {
+                Image(systemName: "tablecells")
+              }
+              .buttonStyle(.borderless)
+              .accessibilityLabel("Share CSV for \(ride.displayName)")
             }
-            .buttonStyle(.borderless)
-            .accessibilityLabel("Share \(ride.fileName)")
+            if let logPath = ride.eventLogFilePath, ride.hasEventLog {
+              ShareLink(item: URL(fileURLWithPath: logPath)) {
+                Image(systemName: "doc.text")
+              }
+              .buttonStyle(.borderless)
+              .accessibilityLabel("Share event log for \(ride.displayName)")
+            }
           }
           .swipeActions {
             Button(role: .destructive) {
@@ -229,7 +251,12 @@ struct BluetoothTelemetryView: View {
   }
 
   private func rideSummaryLine(_ ride: RideSummary) -> String {
-    var parts: [String] = [String(format: "%.2f km", ride.distanceEstKm)]
+    var parts: [String] = []
+    if ride.hasCSV {
+      parts.append(String(format: "%.2f km", ride.distanceEstKm))
+    } else {
+      parts.append("Voice/Nav")
+    }
     if let ended = ride.endedAtMs, ended > ride.startedAtMs {
       let mins = max(1, Int(((Double(ended - ride.startedAtMs)) / 60_000.0).rounded()))
       parts.append("\(mins) min")

@@ -357,10 +357,39 @@ struct NavigationInstruction: Codable, Equatable, Sendable {
     case "ROUNDABOUT_LEFT": return "Take roundabout left"
     case "ROUNDABOUT_RIGHT": return "Take roundabout right"
     case "STRAIGHT": return "Continue straight"
+    case "NAME_CHANGE": return "Continue ahead"
     case "DEPART": return "Head out"
     default:
       return maneuver.lowercased().replacingOccurrences(of: "_", with: " ").capitalized
     }
+  }
+
+  static func formatMinutesRemaining(_ minutes: Int) -> String {
+    minutes == 1 ? "1 minute" : "\(minutes) minutes"
+  }
+
+  /// Strips verbose trailing "Pass by ..." landmark clauses when over budget and cuts on a word boundary.
+  static func truncateCleanly(_ raw: String, maxChars: Int) -> String {
+    let trimmed = raw
+      .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard maxChars > 0, trimmed.count > maxChars else { return trimmed }
+
+    var candidate = trimmed
+    if let passRange = candidate.range(of: " Pass by ", options: [.caseInsensitive]) {
+      let stripped = String(candidate[..<passRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if !stripped.isEmpty {
+        candidate = stripped
+      }
+    }
+    guard candidate.count > maxChars else { return candidate }
+
+    let prefixSlice = candidate.prefix(maxChars)
+    if let lastSpace = prefixSlice.lastIndex(where: { $0 == " " || $0 == "/" }) {
+      let wordBound = String(prefixSlice[..<lastSpace]).trimmingCharacters(in: CharacterSet(charactersIn: " ,;/"))
+      if !wordBound.isEmpty { return wordBound }
+    }
+    return String(prefixSlice).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }
 

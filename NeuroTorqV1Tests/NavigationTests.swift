@@ -280,7 +280,7 @@ final class NavigationTests: XCTestCase {
     XCTAssertEqual(dr?.isOffRoute, false)
     XCTAssertGreaterThan(dr?.progressFraction ?? 0, 0)
 
-    // Inject +80 m off-route fixes: must wait > 5 s before requesting reroute.
+    // Inject +80 m off-route fixes: must wait >= 8 s before requesting reroute.
     let offCoord = IndexedRoute.offsetCoordinate(
       indexed.interpolate(atAlongM: 200).coordinate,
       courseDeg: 0,
@@ -291,14 +291,27 @@ final class NavigationTests: XCTestCase {
     XCTAssertEqual(r1?.isOffRoute, true)
     XCTAssertFalse(r1?.actions.contains(where: { if case .requestReroute = $0 { return true }; return false }) ?? true)
 
-    let r2 = engine.processFix(NavigationLocationInput(
+    let rEarly = engine.processFix(NavigationLocationInput(
       coordinate: offCoord, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0.addingTimeInterval(16), isSimulated: false))
-    XCTAssertTrue(r2?.actions.contains(where: { if case .requestReroute = $0 { return true }; return false }) == true)
+    XCTAssertFalse(rEarly?.actions.contains(where: { if case .requestReroute = $0 { return true }; return false }) ?? true)
 
-    // Immediate repeated off-route inside 15 s cooldown must NOT fire another reroute.
+    let r2 = engine.processFix(NavigationLocationInput(
+      coordinate: offCoord, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0.addingTimeInterval(19), isSimulated: false))
+    XCTAssertTrue(r2?.actions.contains(where: { if case .requestReroute = $0 { return true }; return false }) == true)
+    XCTAssertEqual(engine.consecutiveAutoReroutes, 1)
+
+    // Immediate repeated off-route inside 30 s cooldown must NOT fire another reroute.
     let r3 = engine.processFix(NavigationLocationInput(
-      coordinate: offCoord, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0.addingTimeInterval(22), isSimulated: false))
+      coordinate: offCoord, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0.addingTimeInterval(25), isSimulated: false))
     XCTAssertFalse(r3?.actions.contains(where: { if case .requestReroute = $0 { return true }; return false }) ?? true)
+
+    // A single fix inside hysteresis must NOT immediately clear consecutiveAutoReroutes.
+    _ = engine.processFix(NavigationLocationInput(
+      coordinate: indexed.interpolate(atAlongM: 200).coordinate, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0.addingTimeInterval(26), isSimulated: false))
+    XCTAssertEqual(engine.consecutiveAutoReroutes, 1)
+    _ = engine.processFix(NavigationLocationInput(
+      coordinate: indexed.interpolate(atAlongM: 260).coordinate, speedMps: 10, horizontalAccuracyM: 5, timestamp: t0.addingTimeInterval(42), isSimulated: false))
+    XCTAssertEqual(engine.consecutiveAutoReroutes, 0)
 
     // Alternate route 10 s ENT prompt window & expiry
     let faster = RouteResult(
@@ -559,6 +572,14 @@ final class NavigationTests: XCTestCase {
     XCTAssertEqual(
       DeterministicIntentRouter.tryNavigationIntent(query: "Am I supposed to take a left or a right next?", navSnapshot: navSnap)?.answer.intent,
       "nav_next_turn"
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "Okay, and what is my expected time of arrival?", navSnapshot: navSnap)?.answer.intent,
+      "nav_eta"
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "What's my estimated time of arrival?", navSnapshot: navSnap)?.answer.intent,
+      "nav_eta"
     )
   }
 
@@ -951,6 +972,84 @@ final class NavigationTests: XCTestCase {
     XCTAssertEqual(details.coordinate.latitude, 13.3702, accuracy: 0.0001)
     XCTAssertEqual(details.coordinate.longitude, 77.6835, accuracy: 0.0001)
     XCTAssertEqual(seenURLs.value.count, 2)
+  }
+
+  func testRide2NavFormattingUnitsNameChangeAndClinicETA() {
+    // 1. NAME_CHANGE humanized cleanly and suppressed from spoken turn alerts.
+    XCTAssertEqual(NavigationInstruction.humanizeManeuver("NAME_CHANGE"), "Continue ahead")
+
+    let p0 = CLLocationCoordinate2D(latitude: 19.0000, longitude: 72.8000)
+    let p1 = CLLocationCoordinate2D(latitude: 19.0020, longitude: 72.8000)
+    let p2 = CLLocationCoordinate2D(latitude: 19.0040, longitude: 72.8000)
+    let step0 = RouteStep(
+      distanceMeters: 222, staticDuration: "20s",
+      startLocation: RouteLocation(latLng: RouteLatLng(p0)),
+      endLocation: RouteLocation(latLng: RouteLatLng(p1)),
+      polyline: EncodedPolyline(encodedPolyline: PolylineDecoder.encode([p0, p1])),
+      navigationInstruction: NavigationInstruction(maneuver: "DEPART", instructions: "Head north")
+    )
+    let step1 = RouteStep(
+      distanceMeters: 222, staticDuration: "20s",
+      startLocation: RouteLocation(latLng: RouteLatLng(p1)),
+      endLocation: RouteLocation(latLng: RouteLatLng(p2)),
+      polyline: EncodedPolyline(encodedPolyline: PolylineDecoder.encode([p1, p2])),
+      navigationInstruction: NavigationInstruction(maneuver: "NAME_CHANGE", instructions: "Continue onto New Rd")
+    )
+    let route = RouteResult(
+      distanceMeters: 444, duration: "40s", staticDuration: "40s",
+      description: "Test", routeLabels: ["DEFAULT_ROUTE"],
+      polyline: EncodedPolyline(encodedPolyline: PolylineDecoder.encode([p0, p1, p2])),
+      polylineDetails: nil, travelAdvisory: nil,
+      legs: [RouteLeg(distanceMeters: 444, duration: "40s", steps: [step0, step1])]
+    )
+    var engine = NavigationEngine()
+    _ = engine.loadRoute(route, destinationLabel: "Dest", now: Date(timeIntervalSince1970: 1000))
+    let nearNameChange = engine.processFix(NavigationLocationInput(
+      coordinate: p1, speedMps: 10, horizontalAccuracyM: 5, timestamp: Date(timeIntervalSince1970: 1001), isSimulated: false))
+    let emittedTurnCue = nearNameChange?.actions.contains(where: {
+      if case .speak(let cue) = $0 { return cue.kind == .turnNow || cue.kind == .turnWarning }
+      return false
+    }) ?? false
+    XCTAssertFalse(emittedTurnCue)
+
+    // 2. Singular/plural minutes remaining.
+    XCTAssertEqual(NavigationInstruction.formatMinutesRemaining(1), "1 minute")
+    XCTAssertEqual(NavigationInstruction.formatMinutesRemaining(0), "0 minutes")
+    XCTAssertEqual(NavigationInstruction.formatMinutesRemaining(3), "3 minutes")
+
+    // 3. Word-boundary truncation + Pass by stripping.
+    XCTAssertEqual(
+      NavigationInstruction.truncateCleanly("Barfiwala School Rd Pass by Ridiculously Long Shop Name (on the left)", maxChars: 40),
+      "Barfiwala School Rd"
+    )
+    let slashTruncated = NavigationInstruction.truncateCleanly("Bhaktivedanta Swami Rd/Gulmohar Road Extension West", maxChars: 34)
+    XCTAssertFalse(slashTruncated.hasSuffix("R"))
+    XCTAssertLessThanOrEqual(slashTruncated.count, 34)
+
+    // 4. Destination ETA containing "Clinic" / "Hospital" routes to nav_eta, while "nearest clinic" does not.
+    let navSnap = NavigationSnapshot(
+      active: true, dest: "Sharma Clinic", etaMin: 7, remKm: 2.1,
+      nextStep: "Turn left", nextDistM: 151, jamAheadKm: 0, onFlyover: false, altSaveMin: 0
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "What is my ETA to Sharma Clinic?", navSnapshot: navSnap)?.answer.intent,
+      "nav_eta"
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryNavigationIntent(query: "When will I reach City Hospital?", navSnapshot: navSnap)?.answer.intent,
+      "nav_eta"
+    )
+    XCTAssertNil(
+      DeterministicIntentRouter.tryNavigationIntent(query: "Find the nearest clinic", navSnapshot: navSnap)
+    )
+    XCTAssertNil(
+      DeterministicIntentRouter.tryNavigationIntent(query: "ETA to nearest clinic", navSnapshot: navSnap)
+    )
+
+    // 5. Explicit unit legend accompanies NAVIGATION_JSON to prevent m->km hallucination.
+    let formatted = BikePromptFormatter.formatNavigationSnapshotForPrompt(navSnap)
+    XCTAssertTrue(formatted.contains("nextDistM is meters"))
+    XCTAssertTrue(formatted.contains("remKm and jamAheadKm are kilometers"))
   }
 }
 

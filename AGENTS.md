@@ -102,4 +102,15 @@ Do not regress any of these. Follow links for rationale and full state machines:
 9. Store new profiling or ride-audit evidence in dedicated files under `docs/benchmarks/` or `docs/ride-reports/`.
 10. Explicitly record anything that remains unverified or blocked.
 
-Skip doc updates for trivial edits that do not change state, contracts, or decisions.
+## Context Discipline
+
+- Read AGENTS.md and STATE.md at session start.
+- Inspect relevant source code first.
+- Load additional documentation only when necessary.
+- Read individual relevant sections instead of entire documents.
+- Never bulk-read ADRs, benchmarks or ride reports by default.
+- Do not load historical context for isolated implementation tasks.
+- Expand context incrementally when dependencies or uncertainties
+  are discovered.
+- Treat documentation as an indexed knowledge base available
+  on demand.

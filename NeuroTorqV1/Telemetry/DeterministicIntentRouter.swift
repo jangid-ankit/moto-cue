@@ -190,10 +190,14 @@ enum DeterministicIntentRouter {
     }
 
     let poiOrRideOrJamGuard = "\\b(petrol|diesel|fuel|gas|pumps?|cafes?|coffee|malls?|restaurants?|dhabas?|hospitals?|clinics?|mechanics?|garages?|bathrooms?|washrooms?|restrooms?|toilets?|loos?|ridden|covered|riding|last ride|previous ride|jam|traffic)\\b"
+    let explicitPOISearchQualifier = "\\b(nearest|closest|find|where is|where'?s|any|open|along|on (?:my |the )?way)\\b"
+    let isDestinationArrivalQuery = matches("\\b(eta|expected time of arrival|estimated time of arrival|time of arrival|when will i arrive|when do i arrive|when will i reach|when do i reach|arrive at|reach)\\b", in: q)
+      && !matches(explicitPOISearchQualifier, in: q)
+      && !matches("\\b(ridden|covered|riding|last ride|previous ride|jam|traffic)\\b", in: q)
 
     if words <= 14,
        !matches("\\b(time|minutes?|hours?|eta)\\b", in: q),
-       !matches(poiOrRideOrJamGuard, in: q),
+       (!matches(poiOrRideOrJamGuard, in: q) || isDestinationArrivalQuery),
        matches("\\b(distance left|how far|km left|kilometers? left|kilometres? left|remaining distance|how many km|how many kilometers?|how many kilometres?|km remaining|kilometers? remaining|kilometres? remaining|km away|kilometers? away|kilometres? away|away from (?:my |the )?destination)\\b", in: q)
     {
       return NavigationIntentResult(
@@ -207,8 +211,8 @@ enum DeterministicIntentRouter {
 
     if words <= 14,
        !matches("\\b(kilometers?|kilometres?|km|distance|how far)\\b", in: q),
-       !matches(poiOrRideOrJamGuard, in: q),
-       matches("\\b(eta|time left|arrival time|when will i arrive|when do i arrive|when will i reach|when do i reach|reach (?:my |the )?destination|how long left|how long)\\b", in: q)
+       (!matches(poiOrRideOrJamGuard, in: q) || isDestinationArrivalQuery),
+       matches("\\b(eta|expected time of arrival|estimated time of arrival|time of arrival|time left|arrival time|when will i arrive|when do i arrive|when will i reach|when do i reach|reach (?:my |the )?destination|how long left|how long)\\b", in: q)
     {
       let arrivalPart: String
       if let etaDate {

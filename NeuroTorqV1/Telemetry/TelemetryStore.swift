@@ -159,6 +159,36 @@ final class TelemetryStore: ObservableObject {
   private var didMutateFuelTank = false
   private var didMutateLastAdapter = false
   private var observers: [NSObjectProtocol] = []
+  private weak var rideLogger: RideSessionLogger?
+
+  func attachRideLogger(_ logger: RideSessionLogger) {
+    rideLogger = logger
+  }
+
+  var eventLogSnapshot: RideTelemetrySnapshotPayload {
+    let latest = ringBuffer.getLatest()
+    let est = latest.flatMap {
+      OBDFuelEstimator.estimate(
+        rpm: $0.rpm,
+        mapKpa: $0.mapKpa,
+        speedKmh: $0.speedKmh,
+        iatC: $0.iatC,
+        stftPct: $0.stftB1Pct,
+        mode: fuelModelMode
+      )
+    }
+    return RideTelemetrySnapshotPayload(
+      rpm: latest?.rpm,
+      speedKmh: latest?.speedKmh,
+      mapKpa: latest?.mapKpa,
+      oilTempC: latest?.oilTempC,
+      iatC: latest?.iatC,
+      estFuelLh: est?.fuelRateLh,
+      estKmpl: est?.kmpl,
+      fuelRemainingL: (fuelTank.remainingL * 100.0).rounded() / 100.0,
+      obdConnected: connectedDeviceId != nil
+    )
+  }
 
   init(manager: OBD2Manager = .shared) {
     self.manager = manager
@@ -284,7 +314,7 @@ final class TelemetryStore: ObservableObject {
   }
 
   func startRideRecording() {
-    guard !isRecording, !isMockMode else { return }
+    guard !isRecording, connectedDeviceId != nil else { return }
     lastSampleAtMs = 0
     lastSpeedKmh = nil
     lastFuelRateLh = nil
@@ -294,7 +324,9 @@ final class TelemetryStore: ObservableObject {
       fuelModel: fuelModelMode.rawValue,
       milOn: healthCheck?.milOn,
       dtcCount: healthCheck?.dtcCount,
-      milDistanceKm: healthCheck?.milDistanceKm)
+      milDistanceKm: healthCheck?.milDistanceKm,
+      rideIdOverride: rideLogger?.activeRideID,
+      fileStemOverride: rideLogger?.activeFileStem)
   }
 
   func autoStartRideRecordingIfEnabled(trigger: String) {
@@ -336,6 +368,10 @@ final class TelemetryStore: ObservableObject {
     await storage.resolveRideFileURL(for: ride)
   }
 
+  func shareEventLogURL(for ride: RideSummary) async -> URL? {
+    await storage.resolveEventLogURL(for: ride)
+  }
+
   func sendRawCommand(_ command: String) async -> ELMRawCommandResult {
     await withCheckedContinuation { continuation in
       manager.sendRawCommand(command) { result in
@@ -370,6 +406,9 @@ final class TelemetryStore: ObservableObject {
   func stopMockSession() {
     mockTimer?.invalidate()
     mockTimer = nil
+    if isRecording {
+      manager.stopRide()
+    }
     isMockMode = false
     clearLiveState("Disconnected")
   }
@@ -398,6 +437,29 @@ final class TelemetryStore: ObservableObject {
     sweepHz = 5.0
     cmdRateHz = 5.0
     ingestLiveSample(nowMs: now)
+    if isRecording {
+      manager.recordExternalSample(OBDRideCsvSample(
+        timestampMs: now,
+        sweepMs: 200,
+        rpm: rpm,
+        speedKmh: speed,
+        mapKpa: map,
+        throttlePct: tps,
+        stftB1Pct: 0,
+        iatC: 29,
+        oilTempC: oil,
+        fuelSys: "CL",
+        slowPidPolled: "",
+        polledPids: "0C,0D,0B,11,06,5C",
+        sweepHz: 5.0,
+        cmdRateHz: 5.0,
+        interCmdDelayMs: 0,
+        writeNoResp: false,
+        appState: appStateString,
+        screenAwake: keepScreenAwake,
+        sweepErrors: 0
+      ))
+    }
     if appStateString == "active" {
       maybeBumpUiTick(nowMs: now)
     }
@@ -438,6 +500,10 @@ final class TelemetryStore: ObservableObject {
       Task { @MainActor [weak self] in
         self?.handleNativeRideUpdate(summary)
       }
+    }
+    manager.onRollup = { [weak self] payload in
+      // RideSessionLogger is lock/queue thread-safe; log directly so rollups never stall behind MainActor.
+      self?.rideLogger?.recordTelemetryRollup(dictionary: payload)
     }
   }
 
@@ -496,6 +562,9 @@ final class TelemetryStore: ObservableObject {
     supportedPids = state.supportedPids
     pidModes = state.pidModes
     statusMessage = state.statusMessage
+    if let err = state.errorMessage, !err.isEmpty, err != errorMessage {
+      rideLogger?.recordError(subsystem: "obd2", message: err, recoverable: true)
+    }
     errorMessage = state.errorMessage
     sweepHz = state.sweepHz
     cmdRateHz = state.cmdRateHz
@@ -543,8 +612,26 @@ final class TelemetryStore: ObservableObject {
 
   private func handleNativeRideUpdate(_ summary: RideSummary) {
     let isEnded = summary.endedAtMs != nil
+    if !isEnded && summary.hasCSV {
+      if rideLogger?.isActive == true {
+        rideLogger?.bindCSV(fileName: summary.fileName)
+      } else {
+        let stem = summary.fileName.lowercased().hasSuffix(".csv")
+          ? String(summary.fileName.dropLast(4))
+          : nil
+        rideLogger?.beginTrigger(
+          .obd2CSV,
+          preferredRideID: summary.id,
+          preferredFileStem: stem,
+          initialCsvFileName: summary.fileName
+        )
+      }
+    }
+
+    var merged = summary
     if let idx = rides.firstIndex(where: { $0.id == summary.id }) {
-      rides[idx] = summary
+      rides[idx].merge(with: summary)
+      merged = rides[idx]
     } else {
       rides.insert(summary, at: 0)
     }
@@ -553,13 +640,28 @@ final class TelemetryStore: ObservableObject {
         activeRide = nil
         isRecording = false
       }
+      rideLogger?.endTrigger(.obd2CSV, reason: "obd2_stopped")
       let persisted = PersistedAppState(fuelTank: fuelTank, lastAdapter: lastAdapter)
       Task { await storage.saveAppState(persisted) }
     } else {
-      activeRide = summary
+      activeRide = merged
       isRecording = true
     }
-    Task { await storage.upsertRideSummary(summary) }
+    Task { await storage.upsertRideSummary(merged) }
+  }
+
+  func handleEventLogSummaryUpdate(_ summary: RideSummary) {
+    var merged = summary
+    if let idx = rides.firstIndex(where: { $0.id == summary.id }) {
+      rides[idx].merge(with: summary)
+      merged = rides[idx]
+    } else {
+      rides.insert(summary, at: 0)
+    }
+    if activeRide?.id == summary.id {
+      activeRide = merged
+    }
+    Task { await storage.upsertRideSummary(merged) }
   }
 
   private func initMetrics(for pids: [Int]) {

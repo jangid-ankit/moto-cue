@@ -6,12 +6,13 @@ struct NavigationEngineConfig: Equatable, Sendable {
   var actionWarningSec: TimeInterval = 3.0
   var highwayPreviewSec: TimeInterval = 40.0
   var highwayPreviewMinSpeedMps: Double = 16.7 // ~60 km/h
-  var offRouteDistanceM: Double = 50.0
+  var offRouteDistanceM: Double = 65.0
   var onRouteHysteresisM: Double = 35.0
-  var offRouteDurationSec: TimeInterval = 5.0
+  var onRouteResetDurationSec: TimeInterval = 15.0
+  var offRouteDurationSec: TimeInterval = 8.0
   var maxOffRouteAccuracyM: Double = 30.0
   var minOffRouteSpeedMps: Double = 1.5
-  var rerouteCooldownSec: TimeInterval = 15.0
+  var rerouteCooldownSec: TimeInterval = 30.0
   var maxConsecutiveAutoReroutes: Int = 4
   var gpsStaleThresholdSec: TimeInterval = 1.5
   var maxDeadReckoningSec: TimeInterval = 15.0
@@ -62,6 +63,7 @@ struct NavigationEngine: Sendable {
   private var wasDeadReckoning = false
   private var lastAdvanceAt: Date?
   private var offRouteSince: Date?
+  private var onRouteSince: Date?
   private var didAnnounceArrival = false
 
   private var emittedStepCues: Set<String> = []
@@ -98,6 +100,7 @@ struct NavigationEngine: Sendable {
     wasDeadReckoning = false
     lastAdvanceAt = now
     offRouteSince = nil
+    onRouteSince = nil
     didAnnounceArrival = false
     pendingAlternate = nil
     emittedStepCues.removeAll()
@@ -125,6 +128,7 @@ struct NavigationEngine: Sendable {
     wasDeadReckoning = false
     lastAdvanceAt = nil
     offRouteSince = nil
+    onRouteSince = nil
     didAnnounceArrival = false
     consecutiveAutoReroutes = 0
     emittedStepCues.removeAll()
@@ -137,6 +141,7 @@ struct NavigationEngine: Sendable {
     lastRerouteRequestAt = now
     consecutiveAutoReroutes += 1
     offRouteSince = nil
+    onRouteSince = nil
   }
 
   mutating func canTriggerManualReroute(at now: Date = Date()) -> Bool {
@@ -372,9 +377,17 @@ struct NavigationEngine: Sendable {
 
     if distanceFromRouteM <= config.onRouteHysteresisM {
       offRouteSince = nil
-      consecutiveAutoReroutes = 0
+      if let since = onRouteSince {
+        if now.timeIntervalSince(since) >= config.onRouteResetDurationSec {
+          consecutiveAutoReroutes = 0
+        }
+      } else {
+        onRouteSince = now
+      }
       return false
     }
+
+    onRouteSince = nil
 
     guard distanceFromRouteM > config.offRouteDistanceM else {
       return offRouteSince != nil
@@ -430,7 +443,8 @@ struct NavigationEngine: Sendable {
     // 1. Maneuver cues (time-to-maneuver when moving >= 2 m/s, distance fallback when slow).
     let nextStepIdx = min(currentStepIndex + 1, max(0, indexed.steps.count - 1))
     let targetStep = indexed.steps[nextStepIdx]
-    if nextStepIdx > currentStepIndex || indexed.steps.count == 1 {
+    let isNameChangeOnly = targetStep.maneuver == "NAME_CHANGE"
+    if !isNameChangeOnly && (nextStepIdx > currentStepIndex || indexed.steps.count == 1) {
       let distToTurn = max(0, targetStep.startAlongM - alongM)
       let ttm = speedMps >= 2.0 ? (distToTurn / speedMps) : nil
       let flyoverHint = indexed.flyoverStatus(atIndex: targetStep.startRouteIndex, alongM: targetStep.startAlongM, lookaheadM: 120).onFlyover
@@ -600,8 +614,8 @@ struct NavigationEngine: Sendable {
     let nextCurve = indexed.upcomingCurve(atAlongM: alongM, lookaheadM: max(120, speedMps * 8.0))
     let altSaveMin = pendingAlternate.flatMap { now <= $0.expiresAt ? $0.saveMinutes : nil } ?? 0
 
-    let shortNextStep = String(nextStep.instruction.prefix(48))
-    let shortDest = String(destinationLabel.prefix(36))
+    let shortNextStep = NavigationInstruction.truncateCleanly(nextStep.instruction, maxChars: 72)
+    let shortDest = NavigationInstruction.truncateCleanly(destinationLabel, maxChars: 48)
     let snapshot = NavigationSnapshot(
       active: true,
       dest: shortDest,

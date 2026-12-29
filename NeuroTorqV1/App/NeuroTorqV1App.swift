@@ -9,6 +9,7 @@ final class AppContainer: ObservableObject {
   let telemetry: TelemetryStore
   let navigation: NavigationStore
   let rideVoice: RideVoiceCoordinator
+  let rideLogger: RideSessionLogger
 
   @Published private(set) var hasCheckedAssets = false
   @Published private(set) var isPreparingStack = false
@@ -22,19 +23,50 @@ final class AppContainer: ObservableObject {
     let honda = HondaBTUStore()
     let telemetry = TelemetryStore()
     let navigation = NavigationStore(telemetry: telemetry)
-    self.stt = stt
-    self.llm = llm
-    self.tts = tts
-    self.honda = honda
-    self.telemetry = telemetry
-    self.navigation = navigation
-    self.rideVoice = RideVoiceCoordinator(
+    let rideVoice = RideVoiceCoordinator(
       stt: stt,
       llm: llm,
       tts: tts,
       honda: honda,
       telemetry: telemetry,
       navigation: navigation)
+    let rideLogger = RideSessionLogger()
+
+    self.stt = stt
+    self.llm = llm
+    self.tts = tts
+    self.honda = honda
+    self.telemetry = telemetry
+    self.navigation = navigation
+    self.rideVoice = rideVoice
+    self.rideLogger = rideLogger
+
+    rideLogger.configureProviders(
+      context: { [weak rideVoice, weak stt, weak llm, weak tts, weak telemetry] in
+        RideSessionLogger.RideSessionStartContext(
+          voiceMode: rideVoice?.audioEngineMode.rawValue ?? "unknown",
+          sttModel: stt?.loadedModel?.modelName ?? stt?.selectedModel.modelName ?? "unknown",
+          llmBackend: llm?.loadedBackend?.shortName ?? llm?.selectedBackend.shortName ?? "unknown",
+          llmNGpuSaved: Int(llm?.nGpuLayers ?? 0),
+          llmNGpuRuntime: (llm?.loadedBackend != nil) ? Int(llm?.activeRuntimeGpuLayers ?? 0) : 0,
+          ttsBackend: tts?.loadedBackend?.shortName ?? tts?.selectedBackend.shortName ?? "unknown",
+          fuelModel: telemetry?.fuelModelMode.rawValue ?? "ols"
+        )
+      },
+      csvRowCount: { [weak telemetry] in
+        telemetry?.activeRide?.rowCount
+      }
+    )
+    rideLogger.onSummaryUpdate = { [weak telemetry] summary in
+      Task { @MainActor [weak telemetry] in
+        telemetry?.handleEventLogSummaryUpdate(summary)
+      }
+    }
+
+    telemetry.attachRideLogger(rideLogger)
+    llm.attachRideLogger(rideLogger)
+    navigation.attachRideLogger(rideLogger)
+    rideVoice.attachRideLogger(rideLogger)
   }
 
   var isAnyLoading: Bool {

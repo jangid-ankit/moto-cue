@@ -231,16 +231,24 @@ final class VoiceSessionCoordinator: @unchecked Sendable {
     }
 
     if pipeline == .directDocked && useA2DPForDockedTTS {
-      do {
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .defaultToSpeaker])
-        try session.setActive(true)
-        StreamingAudioPlayer.overrideToSpeakerIfInternalRoute(for: session)
-      } catch {
-        emitState(reason: "followup_direct_failed")
-        completion(.failure(Self.makeError(code: "FOLLOWUP_SESSION_FAILED", message: error.localizedDescription)))
-        return
-      }
+      configurePlayAndRecordWithRetry(
+        expectedState: { [weak self] in self != nil && self!.state != .idle && self!.activePipeline == .directDocked },
+        retriesRemaining: 2,
+        onSuccess: { [weak self] in
+          guard let self, self.state != .idle else {
+            completion(.failure(Self.makeError(code: "SESSION_IDLE", message: "Turn cancelled during follow-up.")))
+            return
+          }
+          self.state = .listening
+          self.emitState(reason: "followup_listening")
+          completion(.success(()))
+        },
+        onFailure: { [weak self] error in
+          self?.emitState(reason: "followup_direct_failed")
+          completion(.failure(Self.makeError(code: "FOLLOWUP_SESSION_FAILED", message: error.localizedDescription)))
+        }
+      )
+      return
     }
 
     state = .listening
@@ -251,6 +259,7 @@ final class VoiceSessionCoordinator: @unchecked Sendable {
   func endTurn(reason: String = "done") {
     dispatchPrecondition(condition: .onQueue(.main))
     if state == .idle && !callKit.isActiveOrActivating {
+      callKit.endOrphanedCallsIfNeeded()
       return
     }
 
@@ -272,17 +281,52 @@ final class VoiceSessionCoordinator: @unchecked Sendable {
   // MARK: - Private
 
   private func activateDirectForASR(completion: @escaping (Result<ResolvedAudioPipeline, Error>) -> Void) {
+    configurePlayAndRecordWithRetry(
+      expectedState: { [weak self] in self?.state == .activating && self?.activePipeline == .directDocked },
+      retriesRemaining: 2,
+      onSuccess: { [weak self] in
+        guard let self, self.state == .activating else {
+          completion(.failure(Self.makeError(code: "TURN_CANCELLED", message: "Turn cancelled during activation.")))
+          return
+        }
+        self.state = .listening
+        self.emitState(reason: "direct_activated")
+        completion(.success(.directDocked))
+      },
+      onFailure: { [weak self] error in
+        self?.handleActivationFailure(reason: "direct_activate_failed:\(error.localizedDescription)")
+        completion(.failure(Self.makeError(code: "DIRECT_ACTIVATE_FAILED", message: error.localizedDescription)))
+      }
+    )
+  }
+
+  private func configurePlayAndRecordWithRetry(
+    expectedState: @escaping () -> Bool,
+    retriesRemaining: Int,
+    onSuccess: @escaping () -> Void,
+    onFailure: @escaping (Error) -> Void
+  ) {
+    guard expectedState() else { return }
     do {
       let session = AVAudioSession.sharedInstance()
       try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .defaultToSpeaker])
       try session.setActive(true)
       StreamingAudioPlayer.overrideToSpeakerIfInternalRoute(for: session)
-      state = .listening
-      emitState(reason: "direct_activated")
-      completion(.success(.directDocked))
+      onSuccess()
     } catch {
-      handleActivationFailure(reason: "direct_activate_failed:\(error.localizedDescription)")
-      completion(.failure(Self.makeError(code: "DIRECT_ACTIVATE_FAILED", message: error.localizedDescription)))
+      if CallKitSessionController.isCannotInterruptOthers(error) && retriesRemaining > 0 {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+          guard self != nil else { return }
+          self?.configurePlayAndRecordWithRetry(
+            expectedState: expectedState,
+            retriesRemaining: retriesRemaining - 1,
+            onSuccess: onSuccess,
+            onFailure: onFailure
+          )
+        }
+        return
+      }
+      onFailure(error)
     }
   }
 

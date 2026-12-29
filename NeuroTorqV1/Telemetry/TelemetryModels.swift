@@ -24,7 +24,7 @@ struct PersistedAppState: Codable, Equatable, Sendable {
 
 struct RideSummary: Codable, Identifiable, Equatable, Sendable {
   let id: String
-  let fileName: String
+  var fileName: String
   var filePath: String
   let startedAtMs: Int64
   var endedAtMs: Int64?
@@ -38,6 +38,38 @@ struct RideSummary: Codable, Identifiable, Equatable, Sendable {
   var milOn: Bool?
   var dtcCount: Int?
   var milDistanceKm: Double?
+  /// Optional unified event log sidecar (`ride_*.jsonl`). Nil for legacy CSV-only rides.
+  var eventLogFileName: String?
+  var eventLogFilePath: String?
+  /// All CSV segment filenames linked to this ride (e.g. `ride_x.csv`, `ride_x_2.csv`).
+  var csvSegments: [String]?
+
+  var hasCSV: Bool {
+    !fileName.isEmpty && fileName.lowercased().hasSuffix(".csv")
+  }
+
+  var hasEventLog: Bool {
+    guard let eventLogFileName else { return false }
+    return !eventLogFileName.isEmpty
+  }
+
+  var allCsvFileNames: [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    if hasCSV && seen.insert(fileName).inserted {
+      out.append(fileName)
+    }
+    for name in csvSegments ?? [] where !name.isEmpty && seen.insert(name).inserted {
+      out.append(name)
+    }
+    return out
+  }
+
+  var displayName: String {
+    if hasCSV { return fileName }
+    if let eventLogFileName, !eventLogFileName.isEmpty { return eventLogFileName }
+    return id
+  }
 
   var avgKmpl: Double? {
     guard estFuelUsedL > 0.005 else { return nil }
@@ -46,8 +78,8 @@ struct RideSummary: Codable, Identifiable, Equatable, Sendable {
 
   init(
     id: String,
-    fileName: String,
-    filePath: String,
+    fileName: String = "",
+    filePath: String = "",
     startedAtMs: Int64,
     endedAtMs: Int64? = nil,
     rowCount: Int = 0,
@@ -59,7 +91,10 @@ struct RideSummary: Codable, Identifiable, Equatable, Sendable {
     maxOilTempC: Double? = nil,
     milOn: Bool? = nil,
     dtcCount: Int? = nil,
-    milDistanceKm: Double? = nil
+    milDistanceKm: Double? = nil,
+    eventLogFileName: String? = nil,
+    eventLogFilePath: String? = nil,
+    csvSegments: [String]? = nil
   ) {
     self.id = id
     self.fileName = fileName
@@ -76,6 +111,9 @@ struct RideSummary: Codable, Identifiable, Equatable, Sendable {
     self.milOn = milOn
     self.dtcCount = dtcCount
     self.milDistanceKm = milDistanceKm
+    self.eventLogFileName = eventLogFileName
+    self.eventLogFilePath = eventLogFilePath
+    self.csvSegments = csvSegments
   }
 
   init?(dictionary dict: [String: Any]) {
@@ -99,6 +137,43 @@ struct RideSummary: Codable, Identifiable, Equatable, Sendable {
     self.milOn = (dict["milOn"] as? NSNumber)?.boolValue
     self.dtcCount = (dict["dtcCount"] as? NSNumber)?.intValue
     self.milDistanceKm = (dict["milDistanceKm"] as? NSNumber)?.doubleValue
+    self.eventLogFileName = dict["eventLogFileName"] as? String
+    self.eventLogFilePath = dict["eventLogFilePath"] as? String
+    self.csvSegments = dict["csvSegments"] as? [String]
+  }
+
+  /// Merges incoming CSV/logger metadata without wiping an attached `.jsonl` log or prior CSV segments.
+  mutating func merge(with incoming: RideSummary) {
+    if !fileName.isEmpty {
+      var segs = allCsvFileNames
+      for seg in incoming.allCsvFileNames where !segs.contains(seg) {
+        segs.append(seg)
+      }
+      csvSegments = segs.isEmpty ? nil : segs
+    } else if incoming.hasCSV {
+      fileName = incoming.fileName
+      filePath = incoming.filePath
+      csvSegments = incoming.allCsvFileNames.isEmpty ? nil : incoming.allCsvFileNames
+    }
+    if eventLogFileName == nil, let name = incoming.eventLogFileName {
+      eventLogFileName = name
+      eventLogFilePath = incoming.eventLogFilePath
+    }
+    if let end = incoming.endedAtMs {
+      endedAtMs = max(endedAtMs ?? end, end)
+    }
+    rowCount = max(rowCount, incoming.rowCount)
+    errorCount = max(errorCount, incoming.errorCount)
+    estFuelUsedL = max(estFuelUsedL, incoming.estFuelUsedL)
+    distanceEstKm = max(distanceEstKm, incoming.distanceEstKm)
+    maxRpm = max(maxRpm, incoming.maxRpm)
+    maxSpeedKmh = max(maxSpeedKmh, incoming.maxSpeedKmh)
+    if let oil = incoming.maxOilTempC {
+      maxOilTempC = max(maxOilTempC ?? oil, oil)
+    }
+    if milOn == nil { milOn = incoming.milOn }
+    if dtcCount == nil { dtcCount = incoming.dtcCount }
+    if milDistanceKm == nil { milDistanceKm = incoming.milDistanceKm }
   }
 }
 

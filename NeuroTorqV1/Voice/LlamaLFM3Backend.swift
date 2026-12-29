@@ -117,6 +117,12 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
           cparams.n_threads = cpuThreads
           cparams.n_threads_batch = cpuThreads
           cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
+          if config.nGpuLayers == 0 {
+            // Prevent llama.cpp from offloading KQV attention or host tensor ops to Metal GPU
+            // while iOS forbids GPU command buffers in background / locked CPU-only mode.
+            cparams.offload_kqv = false
+            cparams.op_offload = false
+          }
 
           guard let ctx = llama_init_from_model(loaded, cparams) else {
             self.unloadLocked()
@@ -152,6 +158,7 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
   func generate(
     query: String,
     turnContext: String?,
+    history: [ConversationTurn],
     config: LLMConfig,
     onDelta: @escaping @Sendable (String) -> Void
   ) async throws -> LLMTurnMetrics {
@@ -162,6 +169,7 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
           let metrics = try self.runGenerationLocked(
             query: query,
             turnContext: turnContext,
+            history: history,
             config: config,
             cancelGeneration: callGen,
             onDelta: onDelta)
@@ -266,6 +274,7 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
   private func runGenerationLocked(
     query: String,
     turnContext: String?,
+    history: [ConversationTurn],
     config: LLMConfig,
     cancelGeneration: UInt64,
     onDelta: @Sendable (String) -> Void
@@ -317,20 +326,35 @@ final class LlamaLFM3Backend: LLMGenerating, @unchecked Sendable {
     }
 
     // LFM3-1.7B defaults to reasoning (`<think>`) unless we close the think block in the opener.
+    let historyPrefix = ConversationHistoryBuffer.chatMLPrefix(for: history)
     let assistantOpener = "<|im_start|>assistant\n<think></think>"
     let userPrompt: String
     let startPos: Int32
     if config.usePrefixCache {
-      userPrompt = "<|im_start|>user\n\(effectiveUserTurn)<|im_end|>\n\(assistantOpener)"
+      userPrompt = "\(historyPrefix)<|im_start|>user\n\(effectiveUserTurn)<|im_end|>\n\(assistantOpener)"
       startPos = cachedPrefixTokens
     } else {
-      userPrompt = "<|startoftext|><|im_start|>system\n\(config.systemPrompt)<|im_end|>\n<|im_start|>user\n\(effectiveUserTurn)<|im_end|>\n\(assistantOpener)"
+      userPrompt = "<|startoftext|><|im_start|>system\n\(config.systemPrompt)<|im_end|>\n\(historyPrefix)<|im_start|>user\n\(effectiveUserTurn)<|im_end|>\n\(assistantOpener)"
       startPos = 0
     }
 
     let userToks = try tokenize(vocab: vocab, text: userPrompt, addSpecial: false, parseSpecial: true)
     let prefillStart = Date()
-    try decodeTokens(lctx: lctx, tokens: userToks, startPos: startPos, logitsLast: true)
+    do {
+      try decodeTokens(lctx: lctx, tokens: userToks, startPos: startPos, logitsLast: true)
+    } catch {
+      // Clear cached hybrid/KV prefix state on decode failure so a single bad state cannot poison subsequent turns.
+      llama_memory_clear(llama_get_memory(lctx), true)
+      cachedSystemPrompt = nil
+      cachedPrefixTokens = 0
+      cachedStateBytes = nil
+      if prefixInfo.wasWarm && !isCancelled(for: cancelGeneration) && config.usePrefixCache {
+        _ = try ensurePrefixLocked(systemPrompt: config.systemPrompt, force: true)
+        try decodeTokens(lctx: lctx, tokens: userToks, startPos: cachedPrefixTokens, logitsLast: true)
+      } else {
+        throw error
+      }
+    }
     llama_synchronize(lctx)
     let prefillMs = prefixInfo.ms + Date().timeIntervalSince(prefillStart) * 1000.0
     let totalPrefillTokens = prefixInfo.tokens + userToks.count

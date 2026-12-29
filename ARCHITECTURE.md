@@ -166,7 +166,8 @@ Rationale and profiling evidence: [ADR-005](docs/decisions/005-telemetry-isolati
 | App/UI stores (`AppContainer`, `RideVoiceCoordinator`, `STTSession`, `LLMSession`, `TTSSession`, `TelemetryStore`, `HondaBTUStore`, `NavigationStore`) | `@MainActor` | UI updates gated behind visibility/active checks |
 | Persistence metadata (`RideStorage`) | Swift `actor` | Serializes `rides_index.json` / `app_state.json` and orphan recovery |
 | OBD2 BLE & commands (`OBD2Manager`) | `DispatchQueue("NeuroTorq.OBD2.serial", .userInitiated)` | Lock-guarded callbacks; `activeToken` drains queue on disconnect |
-| CSV disk IO (`OBD2RideLogger`) | `DispatchQueue("NeuroTorq.OBD2.csvIO", .utility)` | Memory buffer retained until write succeeds (500-row cap) |
+| CSV disk IO (`OBD2RideLogger`) | `DispatchQueue("NeuroTorq.OBD2.csvIO", .utility)` | Memory buffer retained until write succeeds (500-row cap); reconnects suffix `_2.csv` |
+| Unified event log (`RideSessionLogger`) | `DispatchQueue("NeuroTorq.RideLog.io", .utility)` | Write-through NDJSON (`mach_continuous_time()` `mono_ms`), regex redaction, 10/min error cap, 10 MB file cap |
 | STT audio pump (`STTSession`) | `DispatchQueue("com.ankit.neurotorq.stt.audio")` | Flush & stop capture before closing `micStream` |
 | Audio duplex hub (`StreamingAudioPlayer`) | `DispatchQueue("com.ankit.neurotorq.audiohub")` + `NSRecursiveLock` | Never call `removeTap(onBus: 0)` while holding `self.lock` |
 | LLM inference (`LlamaLFM3Backend`) | `DispatchQueue("com.ankit.neurotorq.llm.llama", .userInitiated)` | `llama_synchronize` + cancel token before unload/CPU switch |
@@ -178,7 +179,8 @@ Rationale and profiling evidence: [ADR-005](docs/decisions/005-telemetry-isolati
 
 | Store / Path | Contents | Security / Lifecycle |
 |---|---|---|
-| `Documents/neurotorq/rides/*.csv` | Per-ride OBD2 telemetry CSVs | `UIFileSharingEnabled = YES`, `.completeFileProtectionUntilFirstUserAuthentication`; raw CSVs never committed to Git |
+| `Documents/neurotorq/rides/*.csv` | Per-ride OBD2 telemetry CSVs (reconnect segments suffix `_2.csv`, `_3.csv`) | `UIFileSharingEnabled = YES`, `.completeFileProtectionUntilFirstUserAuthentication`; raw CSVs never committed to Git |
+| `Documents/neurotorq/rides/*.jsonl` | Unified per-ride event logs (`session_start`/`end`, `csv_bound`, `device_health` 60 s battery/thermal/RAM, `telemetry_rollup`, `voice_turn`, `nav_event`, `nav_cue`, `compute_switch`, `honda_event`, redacted `error`) | Write-through, `.completeUntilFirstUserAuthentication`; omits raw `lat`/`lon`, **but** cue/destination/transcript text may reveal location — never commit to Git |
 | `Documents/neurotorq/rides_index.json` | Ride summaries & file paths | Actor-serialized via `RideStorage`; corrupt JSON backed up; orphan CSVs recovered on launch |
 | `Documents/neurotorq/app_state.json` | Fuel tank state & last OBD2 adapter | Actor-serialized via `RideStorage`; flushed on refill and backgrounding |
 | `Documents/Models/*.gguf` | Downloaded LFM3 GGUF weights | Managed by `GGUFDownloader` (Hugging Face `LiquidAI/LFM3-1.7B-GGUF`) |

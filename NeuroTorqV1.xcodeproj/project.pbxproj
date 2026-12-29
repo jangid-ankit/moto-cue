@@ -19,6 +19,7 @@
 		AA000000000000000000000A /* TelemetryRingBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000A /* TelemetryRingBuffer.swift */; };
 		AA000000000000000000000B /* DeterministicIntentRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000B /* DeterministicIntentRouter.swift */; };
 		AA000000000000000000000C /* RideStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000C /* RideStorage.swift */; };
+		AA0000000000000000000043 /* RideSessionLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000043 /* RideSessionLogger.swift */; };
 		AA000000000000000000000D /* HondaBTUStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000D /* HondaBTUStore.swift */; };
 		AA000000000000000000000E /* TelemetryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000E /* TelemetryStore.swift */; };
 		AA000000000000000000000F /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000F /* Models.swift */; };
@@ -105,6 +106,7 @@
 		BB000000000000000000000A /* TelemetryRingBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelemetryRingBuffer.swift; sourceTree = "<group>"; };
 		BB000000000000000000000B /* DeterministicIntentRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeterministicIntentRouter.swift; sourceTree = "<group>"; };
 		BB000000000000000000000C /* RideStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideStorage.swift; sourceTree = "<group>"; };
+		BB0000000000000000000043 /* RideSessionLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideSessionLogger.swift; sourceTree = "<group>"; };
 		BB000000000000000000000D /* HondaBTUStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HondaBTUStore.swift; sourceTree = "<group>"; };
 		BB000000000000000000000E /* TelemetryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelemetryStore.swift; sourceTree = "<group>"; };
 		BB000000000000000000000F /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
@@ -251,6 +253,7 @@
 				BB000000000000000000000A /* TelemetryRingBuffer.swift */,
 				BB000000000000000000000B /* DeterministicIntentRouter.swift */,
 				BB000000000000000000000C /* RideStorage.swift */,
+				BB0000000000000000000043 /* RideSessionLogger.swift */,
 				BB000000000000000000000D /* HondaBTUStore.swift */,
 				BB000000000000000000000E /* TelemetryStore.swift */,
 			);
@@ -489,6 +492,7 @@
 				AA000000000000000000000A /* TelemetryRingBuffer.swift in Sources */,
 				AA000000000000000000000B /* DeterministicIntentRouter.swift in Sources */,
 				AA000000000000000000000C /* RideStorage.swift in Sources */,
+				AA0000000000000000000043 /* RideSessionLogger.swift in Sources */,
 				AA000000000000000000000D /* HondaBTUStore.swift in Sources */,
 				AA000000000000000000000E /* TelemetryStore.swift in Sources */,
 				AA000000000000000000000F /* Models.swift in Sources */,

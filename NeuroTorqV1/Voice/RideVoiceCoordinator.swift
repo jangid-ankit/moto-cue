@@ -243,6 +243,11 @@ final class RideVoiceCoordinator: ObservableObject {
   let navigation: NavigationStore?
 
   private let sessionCoordinator = VoiceSessionCoordinator.shared
+  private weak var rideLogger: RideSessionLogger?
+
+  func attachRideLogger(_ logger: RideSessionLogger) {
+    rideLogger = logger
+  }
   private var bikeWasConnectedInSession = false
   private var onDemandTurnTask: Task<Void, Never>?
   private var onDemandTurnID: UUID?
@@ -259,6 +264,8 @@ final class RideVoiceCoordinator: ObservableObject {
   private var activeNavCueDuplexActive: Bool = false
   private var activeNavCueWasMuted: Bool = false
   private var activeNavCueDidInterruptAssistant: Bool = false
+  private var lastLoggedHondaState: String?
+  private let navSessionQueue = DispatchQueue(label: "NeuroTorq.NavTTS.session", qos: .userInitiated)
   private var noSpeechTimer: Task<Void, Never>?
   private var maxSpeechTimer: Task<Void, Never>?
   private var activeLineContinuation: CheckedContinuation<CompletedLineRecord?, Never>?
@@ -275,6 +282,7 @@ final class RideVoiceCoordinator: ObservableObject {
   private static let noSpeechTimeoutSeconds: Double = 8.0
   private static let followUpAcousticTailNs: UInt64 = 250_000_000
   private static let maxSpeechTimeoutSeconds: Double = 25.0
+  private static let maxFollowUpTurns: Int = ConversationHistoryBuffer.defaultMaxTurns
   static let metalSwitchPromptDurationSec: TimeInterval = 5.0
 
   init(
@@ -407,6 +415,7 @@ final class RideVoiceCoordinator: ObservableObject {
     }
 
     startEngineNoiseMonitor()
+    rideLogger?.beginTrigger(.rideVoice)
 
     switch audioEngineMode {
     case .alwaysOnGated:
@@ -454,6 +463,7 @@ final class RideVoiceCoordinator: ObservableObject {
     }
     ridePhase = .off
     statusBanner = reason
+    rideLogger?.endTrigger(.rideVoice, reason: reason)
 
     // Restore user's foreground Metal preference if returning to unlocked idle.
     let isAppActive = UIApplication.shared.applicationState == .active
@@ -504,6 +514,8 @@ final class RideVoiceCoordinator: ObservableObject {
   func triggerEntTap() {
     // Allow accepting a faster alternate route during its 10s window without waking the mic.
     if navigation?.consumePendingEntConfirmation() == true {
+      lastLoggedHondaState = honda.snapshot.state
+      rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "accept_alt")
       statusBanner = "Switched to faster route via ENT"
       return
     }
@@ -511,6 +523,8 @@ final class RideVoiceCoordinator: ObservableObject {
     switch audioEngineMode {
     case .alwaysOnGated:
       if activeNavCueToken != nil {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "cancel_nav_cue")
         Task { @MainActor [weak self] in
           guard let self else { return }
           await self.cancelActiveNavCueAsync(clearDeferred: false)
@@ -523,27 +537,41 @@ final class RideVoiceCoordinator: ObservableObject {
           self.statusBanner = "Nav cue interrupted via ENT"
         }
       } else if llm.isGenerating || tts.isSpeaking {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "barge_in")
         cancelActiveTurn(reason: "ent_barge_in")
         statusBanner = "Turn interrupted via ENT"
       } else if isRideVoiceArmed && ridePhase == .entReady {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "start_turn_fallback")
         // Locked Always-On reconnect fallback routes ENT taps through CallKit HFP.
         startOnDemandEntTurn()
       } else if isRideVoiceArmed && stt.isRecording {
         stt.setMuted(!stt.isMicMuted)
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: stt.isMicMuted ? "mute_mic" : "unmute_mic")
         statusBanner = stt.isMicMuted ? "Mic muted (tap ENT to resume)" : "Listening (Gated)"
       } else {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "arm_voice")
         Task { await startRideVoice() }
       }
 
     case .entOnDemand:
       guard isRideVoiceArmed else {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "arm_voice")
         Task { await startRideVoice() }
         return
       }
       switch ridePhase {
       case .entReady:
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "start_turn")
         startOnDemandEntTurn()
       case .activatingAudio, .listeningTurn, .listeningFollowUp, .thinking, .speaking:
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "cancel_turn")
         cancelActiveTurn(reason: "ent_cancel")
         ridePhase = .entReady
         statusBanner = "Cancelled · ENT Ready"
@@ -636,6 +664,7 @@ final class RideVoiceCoordinator: ObservableObject {
       if onDemandTurnID == turnID && isRideVoiceArmed {
         ridePhase = .entReady
         statusBanner = "Audio activation failed: \(error.localizedDescription)"
+        rideLogger?.recordError(subsystem: "audio", code: "activation_failed", message: error.localizedDescription, recoverable: true)
       }
       return
     }
@@ -648,7 +677,11 @@ final class RideVoiceCoordinator: ObservableObject {
     }
 
     var isFollowUp = false
+    var followUpCount = 0
     var endReason = "done"
+    // Session-scoped follow-up memory: lives only for this ENT turn + its 8 s follow-ups,
+    // and is destroyed automatically on timeout, cancel, filler exit, nav preemption, or disconnect.
+    var sessionHistory = ConversationHistoryBuffer(maxTurns: Self.maxFollowUpTurns)
 
     while onDemandTurnID == turnID && !Task.isCancelled && isRideVoiceArmed && ridePhase != .waitingBikeReconnect {
       if isFollowUp {
@@ -672,18 +705,25 @@ final class RideVoiceCoordinator: ObservableObject {
         break
       }
 
+      // Stop looping on ambient helmet wind / filler fragments so CallKit cannot stay pinned open.
+      if DeterministicIntentRouter.isFillerOnlyUtterance(line.text) {
+        endReason = isFollowUp ? "followup_filler" : "filler"
+        break
+      }
+
       ridePhase = .thinking
       sessionCoordinator.setPhase(.thinking)
       statusBanner = "Answering: \(line.text)"
       await ensureCpuIfLockedBeforeTurn(reason: "Locked safety guard")
       guard onDemandTurnID == turnID, !Task.isCancelled, isRideVoiceArmed else { break }
 
-      await llm.handlePipelineTranscript(
+      if let completed = await llm.handlePipelineTranscript(
         line.text,
         sttLatencyMs: Double(line.latencyMs),
         tts: tts,
         telemetry: telemetry,
         navigation: navigation,
+        conversationHistory: sessionHistory.turns,
         configureAudioSessionForTTS: false,
         onBeforeTTSSpeak: { [weak self] in
           await MainActor.run {
@@ -693,10 +733,13 @@ final class RideVoiceCoordinator: ObservableObject {
           }
           await self?.sessionCoordinator.prepareForTTSAsync()
         }
-      )
+      ), onDemandTurnID == turnID, !Task.isCancelled {
+        sessionHistory.append(completed)
+      }
 
       guard onDemandTurnID == turnID,
             followUpWindowEnabled,
+            followUpCount < Self.maxFollowUpTurns,
             !Task.isCancelled,
             isRideVoiceArmed,
             ridePhase != .waitingBikeReconnect
@@ -705,6 +748,7 @@ final class RideVoiceCoordinator: ObservableObject {
         break
       }
       isFollowUp = true
+      followUpCount += 1
     }
 
     // If a nav cue or cancelActiveTurn invalidated this turnID, ownership moved elsewhere.
@@ -739,12 +783,24 @@ final class RideVoiceCoordinator: ObservableObject {
         }
       }
 
+      self.maxSpeechTimer = Task { [weak self] in
+        try? await Task.sleep(nanoseconds: UInt64(Self.maxSpeechTimeoutSeconds * 1_000_000_000))
+        guard !Task.isCancelled else { return }
+        await MainActor.run {
+          guard self?.activeListenID == listenID else { return }
+          self?.finishWaitingForSpeech(with: nil)
+        }
+      }
+
       Task { @MainActor [weak self] in
         guard let self else { return }
         // Bypass RMS gate in ENT On-Demand so rider speech inside the 8s window starts immediately.
         let ok = await self.stt.startRecording(configureAudioSession: false, bypassGate: true)
         guard self.activeListenID == listenID, self.activeLineContinuation != nil, self.isRideVoiceArmed, !Task.isCancelled else {
           if ok { self.stt.stopRecording() }
+          if self.activeListenID == listenID {
+            self.finishWaitingForSpeech(with: nil)
+          }
           return
         }
         guard ok else {
@@ -753,14 +809,6 @@ final class RideVoiceCoordinator: ObservableObject {
         }
         self.noSpeechTimer = Task { [weak self] in
           try? await Task.sleep(nanoseconds: UInt64(Self.noSpeechTimeoutSeconds * 1_000_000_000))
-          guard !Task.isCancelled else { return }
-          await MainActor.run {
-            guard self?.activeListenID == listenID else { return }
-            self?.finishWaitingForSpeech(with: nil)
-          }
-        }
-        self.maxSpeechTimer = Task { [weak self] in
-          try? await Task.sleep(nanoseconds: UInt64(Self.maxSpeechTimeoutSeconds * 1_000_000_000))
           guard !Task.isCancelled else { return }
           await MainActor.run {
             guard self?.activeListenID == listenID else { return }
@@ -830,6 +878,11 @@ final class RideVoiceCoordinator: ObservableObject {
 
     honda.onStateTransition = { [weak self] snap in
       guard let self else { return }
+      // Deduplicate unchanged state callbacks (e.g. ENT press/release gesture updates on Ready).
+      if self.lastLoggedHondaState != snap.state {
+        self.lastLoggedHondaState = snap.state
+        self.rideLogger?.recordHondaEvent(state: snap.state, entAction: nil)
+      }
       if snap.isConnected || snap.isReady {
         self.bikeWasConnectedInSession = true
       }
@@ -864,6 +917,7 @@ final class RideVoiceCoordinator: ObservableObject {
     sessionCoordinator.onInterruption = { [weak self] reason in
       Task { @MainActor [weak self] in
         guard let self else { return }
+        self.rideLogger?.recordError(subsystem: "audio", code: "interruption", message: reason, recoverable: true)
         if self.isRideVoiceArmed {
           self.cancelActiveTurn(reason: reason)
           if self.audioEngineMode == .entOnDemand {
@@ -969,7 +1023,7 @@ final class RideVoiceCoordinator: ObservableObject {
       stt.setMuted(false)
     }
     if activatedPlayback && !stt.isRecording && !ridePhase.isInteractiveVoiceActive && !llm.isGenerating {
-      StreamingAudioPlayer.deactivateAudioSession()
+      deactivateNavPlaybackSessionAsync()
     }
     Task { @MainActor [weak self] in
       if let ownedStream {
@@ -1104,8 +1158,9 @@ final class RideVoiceCoordinator: ObservableObject {
       guard let self else { return }
 
       defer {
-        let stillOwnsLine = self.activeNavCueToken == token && !Task.isCancelled
-        if self.activeNavCueToken == token {
+        let wasTokenOwner = self.activeNavCueToken == token
+        let stillOwnsLine = wasTokenOwner && !Task.isCancelled
+        if wasTokenOwner {
           self.clearActiveNavCueState()
         }
         if stillOwnsLine {
@@ -1129,7 +1184,13 @@ final class RideVoiceCoordinator: ObservableObject {
               self.stt.setMuted(false)
             }
           } else if activatedPlaybackSession {
-            StreamingAudioPlayer.deactivateAudioSession()
+            self.deactivateNavPlaybackSessionAsync()
+          }
+        } else if wasTokenOwner && adoptedCoordinator && self.onDemandTurnID == nil {
+          // Ensure an external task cancellation never leaks an adopted CallKit session.
+          self.sessionCoordinator.endTurn(reason: "nav_cue_cancelled")
+          if self.isRideVoiceArmed && self.ridePhase != .waitingBikeReconnect {
+            self.ridePhase = .entReady
           }
         }
       }
@@ -1144,16 +1205,40 @@ final class RideVoiceCoordinator: ObservableObject {
       }
 
       guard self.activeNavCueToken == token && !Task.isCancelled else { return }
-      guard self.navigation?.isCueFresh(cue) ?? true else {
-        print("NAV_TTS: suppressed stale cue after cancel \(cue.kind.rawValue): \(cue.text)")
+      if let staleReason = self.navigation?.cueStaleReason(cue) {
+        print("NAV_TTS: suppressed stale cue after cancel \(cue.kind.rawValue) (\(staleReason)): \(cue.text)")
+        self.rideLogger?.recordNavCue(RideNavCuePayload(
+          cueID: cue.id.uuidString,
+          cueKind: cue.kind.rawValue,
+          text: cue.text,
+          decision: "dropStale",
+          staleReason: "post_cancel:\(staleReason)",
+          targetStepIndex: cue.targetStepIndex,
+          targetAlongM: cue.targetAlongM,
+          currentAlongM: nil,
+          speedKmh: nil,
+          routeID: cue.routeID?.uuidString
+        ))
         return
       }
 
       if adoptedCoordinator {
         await self.sessionCoordinator.prepareForTTSAsync()
         guard self.activeNavCueToken == token && !Task.isCancelled else { return }
-        guard self.navigation?.isCueFresh(cue) ?? true else {
-          print("NAV_TTS: suppressed stale cue after TTS prep \(cue.kind.rawValue): \(cue.text)")
+        if let staleReason = self.navigation?.cueStaleReason(cue) {
+          print("NAV_TTS: suppressed stale cue after TTS prep \(cue.kind.rawValue) (\(staleReason)): \(cue.text)")
+          self.rideLogger?.recordNavCue(RideNavCuePayload(
+            cueID: cue.id.uuidString,
+            cueKind: cue.kind.rawValue,
+            text: cue.text,
+            decision: "dropStale",
+            staleReason: "post_prep:\(staleReason)",
+            targetStepIndex: cue.targetStepIndex,
+            targetAlongM: cue.targetAlongM,
+            currentAlongM: nil,
+            speedKmh: nil,
+            routeID: cue.routeID?.uuidString
+          ))
           return
         }
       } else if duplexActive {
@@ -1162,17 +1247,20 @@ final class RideVoiceCoordinator: ObservableObject {
           self.activeNavCueDidMuteMic = true
         }
       } else if !activatedPlaybackSession {
-        let session = AVAudioSession.sharedInstance()
-        do {
-          try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-          try session.setActive(true)
-          StreamingAudioPlayer.overrideToSpeakerIfInternalRoute(for: session)
-          activatedPlaybackSession = true
-          self.activeNavCueActivatedPlayback = true
-        } catch {
-          print("NAV_TTS: AVAudioSession playback error: \(error.localizedDescription)")
+        let activateError = await self.activateNavPlaybackSessionAsync()
+        guard self.activeNavCueToken == token && !Task.isCancelled else {
+          if activateError == nil {
+            self.deactivateNavPlaybackSessionAsync()
+          }
           return
         }
+        if let activateError {
+          print("NAV_TTS: AVAudioSession playback error: \(activateError.localizedDescription)")
+          self.rideLogger?.recordError(subsystem: "audio", message: "nav_tts_session: \(activateError.localizedDescription)", recoverable: true)
+          return
+        }
+        activatedPlaybackSession = true
+        self.activeNavCueActivatedPlayback = true
       }
 
       guard self.activeNavCueToken == token && !Task.isCancelled else { return }
@@ -1195,10 +1283,35 @@ final class RideVoiceCoordinator: ObservableObject {
         try? await Task.sleep(nanoseconds: duplexActive ? 250_000_000 : 120_000_000)
       } catch {
         print("NAV_TTS: failed to speak cue: \(error.localizedDescription)")
+        self.rideLogger?.recordError(subsystem: "tts", message: "nav_tts_speak: \(error.localizedDescription)", recoverable: true)
       }
     }
     activeNavCueTask = task
     await task.value
+  }
+
+  /// Runs AVAudioSession activation on a dedicated background queue so a slow or stalled
+  /// background route change in mediaserverd can never freeze `@MainActor` (ENT / logger).
+  private func activateNavPlaybackSessionAsync() async -> Error? {
+    await withCheckedContinuation { continuation in
+      navSessionQueue.async {
+        let session = AVAudioSession.sharedInstance()
+        do {
+          try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+          try session.setActive(true)
+          StreamingAudioPlayer.overrideToSpeakerIfInternalRoute(for: session)
+          continuation.resume(returning: nil)
+        } catch {
+          continuation.resume(returning: error)
+        }
+      }
+    }
+  }
+
+  private func deactivateNavPlaybackSessionAsync() {
+    navSessionQueue.async {
+      StreamingAudioPlayer.deactivateAudioSession()
+    }
   }
 
   private func rearmAfterBikeReconnect(target: RideVoicePhase) async {
