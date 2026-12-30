@@ -142,8 +142,8 @@ final class TelemetryStore: ObservableObject {
   private let manager: OBD2Manager
   private let storage = RideStorage()
 
-  static let autoRecordRideKey = "neurotorq.autoRecordRideCSV"
-  private static let fuelModelKey = "neurotorq.fuelModelMode"
+  static let autoRecordRideKey = "motocue.autoRecordRideCSV"
+  private static let fuelModelKey = "motocue.fuelModelMode"
   private static let uiThrottleMs: Int64 = 200
 
   private var lastUiEmitMs: Int64 = 0

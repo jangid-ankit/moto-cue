@@ -1,10 +1,10 @@
-# NeuroTorq — Behavioral Contracts (`docs/FLOWS.md`)
+# moto-cue — Behavioral Contracts (`docs/FLOWS.md`)
 
-Non-obvious state machines and arbitration rules only. Source code under `NeuroTorqV1/` is authoritative.
+Non-obvious state machines and arbitration rules only. Source code under `MotoCue/` is authoritative.
 
 ## A. ENT Tap Priority
 
-Entrypoint: `RideVoiceCoordinator.triggerEntTap()` (`NeuroTorqV1/Voice/RideVoiceCoordinator.swift`).
+Entrypoint: `RideVoiceCoordinator.triggerEntTap()` (`MotoCue/Voice/RideVoiceCoordinator.swift`).
 
 | Priority | Precondition | Mode(s) | Action |
 |---:|---|---|---|

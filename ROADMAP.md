@@ -1,4 +1,4 @@
-# NeuroTorq — Roadmap
+# moto-cue — Roadmap
 
 Prioritized open backlog only (completed work lives in Git history).
 

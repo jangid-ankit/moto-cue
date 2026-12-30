@@ -1,4 +1,4 @@
-# NeuroTorq v1 (`neurotorq-ai-v1`)
+# moto-cue
 
 Pure-Swift iOS motorcycle riding voice assistant combining offline on-device voice AI, native CoreBluetooth bike telemetry, and two-wheeler turn-by-turn navigation.
 

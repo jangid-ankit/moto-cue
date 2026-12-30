@@ -235,7 +235,7 @@ final class AppContainer: ObservableObject {
 }
 
 @main
-struct NeuroTorqV1App: App {
+struct MotoCueApp: App {
   @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
   @StateObject private var app = AppContainer()
   @Environment(\.scenePhase) private var scenePhase

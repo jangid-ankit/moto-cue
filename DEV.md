@@ -1,4 +1,4 @@
-# NeuroTorq — Development & Operations
+# moto-cue — Development & Operations
 
 Setup, signing, commands, profiling, and troubleshooting. Agent rules/invariants: [`AGENTS.md`](AGENTS.md). Structure: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -13,16 +13,16 @@ Setup, signing, commands, profiling, and troubleshooting. Agent rules/invariants
 ## 2. First-Time Setup
 
 1. **Install `llama.xcframework`:** `./scripts/setup-llama.sh` (`--verify-only` to check, `--force` to replace; verifies `ios-arm64` slice + `GGML_METAL_NO_RESIDENCY`).
-2. **Signing (`NeuroTorqV1.xcodeproj`):** defaults `com.ankit.neurotorq` (tests `com.ankit.NeuroTorqV1Tests`), `Automatic` signing, `NeuroTorqV1/NeuroTorqV1.entitlements` (`increased-memory-limit`, `keychain-access-groups = $(AppIdentifierPrefix)com.ankit.neurotorq`). Forks must change `DEVELOPMENT_TEAM` + bundle ID + Keychain group; original owner must keep `com.ankit.neurotorq` for Honda pairing. Enable iPhone Developer Mode.
+2. **Signing (`MotoCue.xcodeproj`):** defaults `com.ankit.motocue` (tests `com.ankit.MotoCueTests`), `Automatic` signing, `MotoCue/MotoCue.entitlements` (`increased-memory-limit`, `keychain-access-groups = $(AppIdentifierPrefix)com.ankit.motocue`). Forks must change `DEVELOPMENT_TEAM` + bundle ID + Keychain group; original owner must keep `com.ankit.motocue` for Honda pairing. Enable iPhone Developer Mode.
 3. **Google API key (Routes API + Places API New, iOS Bundle ID restricted):**
-   - Recommended: **Nav → key icon** → Keychain `NeuroTorq.Navigation`.
+   - Recommended: **Nav → key icon** → Keychain `MotoCue.Navigation`.
    - Optional: `cp Config/Local.xcconfig.example Config/Local.xcconfig` and set `GOOGLE_ROUTES_API_KEY = <KEY>` (never commit).
    - Autocomplete defaults to `languageCode: "en-IN"` and `includedRegionCodes: ["IN"]`.
 4. **Permissions (`Info.plist`):** Bluetooth (`Always`/`Peripheral`), Location (`When In Use`/`Always`), Mic; background modes `bluetooth-central`, `audio`, `voip`, `location`; `UIFileSharingEnabled = YES`.
 
 ## 3. Build, Test & Profile Commands
 
-Use [`scripts/dev.sh`](scripts/dev.sh) (set `NEUROTORQ_UDID=<UDID>` if multiple phones):
+Use [`scripts/dev.sh`](scripts/dev.sh) (set `MOTOCUE_UDID=<UDID>` if multiple phones):
 
 ```sh
 ./scripts/dev.sh devices    # List connected devices

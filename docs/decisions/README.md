@@ -1,6 +1,8 @@
 # Architecture Decision Records (ADRs)
 
-Retrospective and ongoing records of significant engineering decisions in NeuroTorq. Accepted ADRs remain historically stable; supersede prior decisions with a new ADR rather than rewriting history.
+Retrospective and ongoing records of significant engineering decisions in moto-cue (formerly NeuroTorq). Accepted ADRs remain historically stable; supersede prior decisions with a new ADR rather than rewriting history.
+
+> **Rename note (2026-12-30):** The app and codebase were fully renamed from `NeuroTorq` / `NeuroTorqV1` (`com.ankit.neurotorq`) to `moto-cue` / `MotoCue` (`com.ankit.motocue`, `MotoCue.*` Keychain/CB IDs). Earlier ADRs keep their original names as historical records.
 
 Undocumented historical alternatives or rationale are explicitly marked as unknown rather than reconstructed.
 

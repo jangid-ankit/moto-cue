@@ -1,12 +1,13 @@
-# NeuroTorq — Current State
+# moto-cue — Current State
 
 Updated: 2026-12-30 · Branch: `main` after merge · Walkthrough source: `8282193`
 
 ## Baseline & Last Verified Build
 
-- Pure-Swift iOS `17.0+` (`com.ankit.neurotorq`) on physical iPhone 16 (`A18`, iOS `27.3.1`).
-- **Build/install:** `./scripts/dev.sh verify` passed (59 SF Symbols OK, `llama.xcframework` `ios-arm64` verified, **signed `Release` installed**).
-- **Tests:** **53/53 XCTests** passed in `0.218 s` (`HondaBTUTests` 9, `NavigationTests` 14, `OBD2ManagerTests` 9, `TelemetryAndVoicePolicyTests` 21).
+- Pure-Swift iOS `17.0+` (`com.ankit.motocue`, formerly `NeuroTorq` / `com.ankit.neurotorq`) on physical iPhone 16 (`A18`, iOS `27.3.1`).
+- **Build/install:** `./scripts/dev.sh verify` passed (59 SF Symbols OK, `llama.xcframework` `ios-arm64` verified, **signed `Release` `MotoCue.app` installed**).
+- **Tests:** **53/53 XCTests** passed in `0.226 s` (`HondaBTUTests` 9, `NavigationTests` 14, `OBD2ManagerTests` 9, `TelemetryAndVoicePolicyTests` 21).
+- **Full rename to `moto-cue` / `MotoCue` (2026-12-30):** Renamed display name (`moto-cue`), Xcode project/target/scheme/folders/entitlements/app struct (`MotoCue` / `MotoCueTests` / `MotoCueApp`), bundle IDs (`com.ankit.motocue` / `com.ankit.MotoCueTests`), Keychain & CB restoration IDs (`MotoCue.HondaBTU`, `MotoCue.Navigation`, `MotoCue.HondaBTU.central`, `MotoCue.OBD2.central`), queues/leases/error domain, storage/UserDefaults (`Documents/motocue`, `motocue.*`), scripts (`MOTOCUE_UDID`), and living docs. Accepted ADRs and ride reports remain historically immutable (note added in `docs/decisions/README.md`).
 - **P0 #1 fixed (`Wait Bike` trap off-bike):** `RideVoicePolicy.shouldTrackBikeConnection(hondaSnapshot:)` tracks `isConnected || isReady` (dropped `enabled`), and `nextPhaseOnHondaTransition` ignores scanning/reconnecting/idle Honda updates until the bike actually connects in-session. `LeanRideView` replaces the misleading no-op `"Cancel"` button in `.waitingBikeReconnect` with a disabled `"Wait Bike"` button and accurate armed/waiting empty-state copy. Covered in `TelemetryAndVoicePolicyTests`.
 - **2026-12-30 off-bike stress tests + `xctrace` (`Release`, unplugged, `Nominal` thermal & `rsets_init = 0 ms` throughout):**
   - **Test 1 (`ride_1798625390979`, locked `CallKit HFP` CPU):** **PASS** — 10 turns completely locked (`>128.7 s`, proving `renewMaxCallTimer()` past `90.0 s`), `history_turns` `0→1→2→3→4→4…`, 0 errors; `26.43%` avg CPU (`max 411.0%`), `19.17%/hr`, RAM `537→777.9→506.3 MiB`. *(Prior foreground run `ride_1798624400407` also passed 11 turns / `152.1 s`.)*
@@ -22,6 +23,7 @@ Updated: 2026-12-30 · Branch: `main` after merge · Walkthrough source: `828219
   - **P0 #3 — LLM hallucination guardrails & truncation:** Add explicit `"no active navigation"` block when `nav_snapshot.active == false` (stopped fabricated Canada coords `45.2° N, 73.7° W` and `"can't confirm"`); ground CB350RS air/oil-cooled facts (stopped `"15 L engine"`, `91°C` `"high"`, `"0.3 g/km coolant / 85 mph"` on cutoff query); curb `17–25 s` rambling replies & context leaks (`"no recording"` / `"no jam ahead"`); strip trailing-comma cutoff truncation.
   - **P1 #6 — Verbose Google landmark clauses:** Strip `"Pass by ..."` landmark suffixes on spoken cues (e.g., local restaurant/bank names) so `.turnWarning`/`.turnPreview` don't linger `9 s+`.
 - **Minor stress-test notes:** Scrubbing `Progress Scrub` logged `13×` `turnPreview` events in `190 ms` (`1000 m`/`1.0 km` rounding jitter); `.turnWarning` + `.flyover` overlap `0–400 ms` apart when step text mentions `"flyover"`.
+- **Post-rename first-time device setup:** Fresh `com.ankit.motocue` install requires re-granting iOS permissions (Bluetooth, Location, Mic), re-entering Google API key (**Nav → key icon**, plus updating the Google Cloud Console bundle-ID restriction to `com.ankit.motocue`), re-downloading on-device AI models (`LFM3` / `Moonshine` / `Phonon`), re-pairing Honda CB350RS BTU, and re-selecting OBD2 adapter. Old `NeuroTorq` app on phone can be uninstalled once verified.
 - **Pending live validation:** Real motorcycle/OBD2/Honda BTU **Release** ride (ELM327 jitter/CSV/`_2.csv`, physical `ENT` switch, in-helmet acoustics) + verifying `Wait Bike` fix on-device with Honda BTU toggle ON while off-bike.
 - **Profiling gaps:** `S3a`, `S4a`, `S4b` un-rerun post-P0/P1; `S6` unplugged soak not run ([`docs/benchmarks/2026-12-28-power-profiling.md`](docs/benchmarks/2026-12-28-power-profiling.md)).
 - **Known debt:** Swift 6 `lock()`/`unlock()` warnings in `MoonshineTTSBackend.swift` / `PhononTTSBackend.swift`; uncapped session history arrays; non-streaming CSV tail reads ([`ROADMAP.md`](ROADMAP.md)).
@@ -39,4 +41,4 @@ Updated: 2026-12-30 · Branch: `main` after merge · Walkthrough source: `828219
 
 ## Last Session Handoff
 
-Completed all 3 off-bike stress tests (locked 10-turn `CallKit HFP` >128 s proving `renewMaxCallTimer()`, Metal + rapid ENT/lock chaos with 0 error 7/`'!int'`, and Nav cue arbitration incl. `Test Alt` `1.75 s` accept) with full `xctrace` hardware captures (`Nominal` thermal & `rsets_init = 0 ms` across all 4 traces). Fixed **P0 #1** (`Wait Bike` trap when Honda BTU is `enabled` off-bike + disabled `"Wait Bike"` button / armed empty-state copy in `LeanRideView`) and verified via `./scripts/dev.sh verify` (53/53 XCTests, signed **Release** installed). Next session: fix **P0 #2**, **P0 #3**, and **P1 #6** queued above.
+Completed full rename from `NeuroTorq` / `NeuroTorqV1` (`com.ankit.neurotorq`) to `moto-cue` / `MotoCue` (`com.ankit.motocue`, `MotoCue.*` Keychain/CB IDs, `Documents/motocue`, `motocue.*`, scripts, and living docs; ADRs/ride report left historically intact) and verified via `./scripts/dev.sh verify` (59 SF Symbols OK, 53/53 XCTests in `0.226 s`, signed **Release** `MotoCue.app` installed on `A18`). Next: complete fresh bike/API-key/model setup under `com.ankit.motocue` (update GCP bundle-ID restriction to `com.ankit.motocue`), optionally rename the repo folder on disk, and tackle **P0 #2**, **P0 #3**, and **P1 #6** queued above.

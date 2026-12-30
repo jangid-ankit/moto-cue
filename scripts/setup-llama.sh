@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Pinned llama.cpp binary dependency setup & verification for neurotorq-ai-v1.
+# Pinned llama.cpp binary dependency setup & verification for moto-cue.
 # Official release asset digest verified against ggml-org/llama.cpp GitHub API.
 LLAMA_TAG="b13721"
 LLAMA_ZIP_NAME="llama-${LLAMA_TAG}-xcframework.zip"
@@ -76,7 +76,7 @@ if [[ "$MODE" == "install" && -d "${DEST}" ]]; then
 fi
 
 mkdir -p "${FRAMEWORKS_DIR}"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/neurotorq-llama.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/motocue-llama.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 ZIP_PATH="${TMP_DIR}/${LLAMA_ZIP_NAME}"

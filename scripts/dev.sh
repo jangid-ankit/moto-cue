@@ -2,10 +2,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROJECT="${REPO_ROOT}/NeuroTorqV1.xcodeproj"
-SCHEME="NeuroTorqV1"
+PROJECT="${REPO_ROOT}/MotoCue.xcodeproj"
+SCHEME="MotoCue"
 DERIVED_DATA="${REPO_ROOT}/.build/DerivedData"
-RELEASE_APP="${DERIVED_DATA}/Build/Products/Release-iphoneos/NeuroTorqV1.app"
+RELEASE_APP="${DERIVED_DATA}/Build/Products/Release-iphoneos/MotoCue.app"
 
 usage() {
   cat <<'EOF'
@@ -22,12 +22,12 @@ Commands:
   verify [UDID]                  Run symbols + test + signed Release reinstall in one shot.
 
 Environment:
-  NEUROTORQ_UDID                 Optional default physical iPhone UDID.
+  MOTOCUE_UDID                 Optional default physical iPhone UDID.
 EOF
 }
 
 resolve_udid() {
-  local explicit="${1:-${NEUROTORQ_UDID:-}}"
+  local explicit="${1:-${MOTOCUE_UDID:-}}"
   if [[ -n "${explicit}" ]]; then
     echo "${explicit}"
     return 0
@@ -50,10 +50,10 @@ for line in sys.stdin:
     echo "${matches}" | sed '/^$/d'
     return 0
   elif [[ "${count}" == "0" ]]; then
-    echo "ERROR: No connected physical iPhone found. Unlock/connect your device or pass UDID / NEUROTORQ_UDID." >&2
+    echo "ERROR: No connected physical iPhone found. Unlock/connect your device or pass UDID / MOTOCUE_UDID." >&2
     exit 1
   else
-    echo "ERROR: Multiple physical iPhones connected; pass explicit UDID or set NEUROTORQ_UDID:" >&2
+    echo "ERROR: Multiple physical iPhones connected; pass explicit UDID or set MOTOCUE_UDID:" >&2
     echo "${matches}" >&2
     exit 1
   fi
@@ -74,7 +74,7 @@ with plist_path.open("rb") as f:
 
 prefix_re = r'(?:arrow|figure|mic|waveform|exclamationmark|square|bolt|lock|gear|text|doc|trash|slider|ellipsis|record|stop|pause|play|xmark|key|mappin|speaker|bubble|gauge|location|antenna|chevron|wrench)'
 by_name = {}
-for path in sorted((repo / "NeuroTorqV1" / "UI").glob("*.swift")):
+for path in sorted((repo / "MotoCue" / "UI").glob("*.swift")):
     text = path.read_text()
     rel = str(path.relative_to(repo))
     for rx in (
