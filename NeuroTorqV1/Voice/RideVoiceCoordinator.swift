@@ -152,6 +152,10 @@ enum RideVoicePolicy {
   }
 
   /// Determines the next RideVoicePhase when Honda BTU transitions while Ride Voice is armed.
+  static func shouldTrackBikeConnection(hondaSnapshot: HondaBTUSnapshot) -> Bool {
+    hondaSnapshot.isConnected || hondaSnapshot.isReady
+  }
+
   static func nextPhaseOnHondaTransition(
     currentPhase: RideVoicePhase,
     engineMode: VoiceEngineMode,
@@ -160,8 +164,9 @@ enum RideVoicePolicy {
   ) -> RideVoicePhase {
     guard currentPhase.isArmed else { return .off }
 
-    // If Honda was never part of this desk/EarPods ride session, ignore idle Honda state.
-    if !bikeWasConnectedInSession && hondaSnapshot.state == "Off" {
+    // If Honda has not actually connected in this session (including enabled-but-absent
+    // desk/phone sessions), ignore idle/scanning/disconnected Honda updates.
+    if !bikeWasConnectedInSession && !hondaSnapshot.isConnected && !hondaSnapshot.isReady {
       return currentPhase
     }
 
@@ -408,7 +413,7 @@ final class RideVoiceCoordinator: ObservableObject {
     }
     guard ridePhase == .arming else { return }
 
-    bikeWasConnectedInSession = honda.snapshot.enabled || honda.snapshot.isConnected || honda.snapshot.isReady
+    bikeWasConnectedInSession = RideVoicePolicy.shouldTrackBikeConnection(hondaSnapshot: honda.snapshot)
     honda.setRideArmed(true)
     if honda.snapshot.canRequestMode && !honda.snapshot.isReady {
       honda.requestPhoneMode()

@@ -44,7 +44,8 @@ struct LeanRideView: View {
         LeanTurnListView(
           stt: stt,
           llm: llm,
-          tts: tts
+          tts: tts,
+          rideVoice: rideVoice
         )
 
         RideActionDock(
@@ -538,9 +539,26 @@ private struct LeanTurnListView: View {
   @ObservedObject var stt: STTSession
   @ObservedObject var llm: LLMSession
   @ObservedObject var tts: TTSSession
+  @ObservedObject var rideVoice: RideVoiceCoordinator
   @Environment(\.colorScheme) private var colorScheme
 
   @AppStorage("ui.showTimingDetails") private var showTimingDetails: Bool = false
+
+  private var emptyStateMessage: String {
+    if !rideVoice.isRideVoiceArmed {
+      return "Tap Start Ride Voice below, then ask about RPM, speed, oil temp, fuel range, or your last ride."
+    }
+    switch rideVoice.ridePhase {
+    case .entReady:
+      return "Tap Ask (ENT) below or press the handlebar switch to ask a question."
+    case .waitingBikeReconnect:
+      return "Waiting for Honda BTU to reconnect. Tap Stop Ride Voice to end this session."
+    case .listeningGated:
+      return "Listening for your voice. Ask about RPM, speed, oil temp, fuel range, or your last ride."
+    default:
+      return rideVoice.statusBanner
+    }
+  }
 
   var body: some View {
     let theme = AppTheme.make(for: colorScheme)
@@ -551,10 +569,11 @@ private struct LeanTurnListView: View {
             Image(systemName: "waveform")
               .font(.title2)
               .foregroundStyle(theme.textSecondary.opacity(0.75))
-            Text("Ready to ride")
+            Text(rideVoice.isRideVoiceArmed ? rideVoice.statusBanner : "Ready to ride")
               .font(.headline)
               .foregroundStyle(theme.textSecondary)
-            Text("Tap Start Ride Voice below, then ask about RPM, speed, oil temp, fuel range, or your last ride.")
+              .multilineTextAlignment(.center)
+            Text(emptyStateMessage)
               .font(.callout)
               .foregroundStyle(theme.textTertiary)
               .multilineTextAlignment(.center)
@@ -724,12 +743,16 @@ private struct RideActionDock: View {
   @ViewBuilder
   private func secondaryActionButton(theme: AppTheme) -> some View {
     if rideVoice.audioEngineMode == .entOnDemand && rideVoice.isRideVoiceArmed {
+      let isWaitingBike = rideVoice.ridePhase == .waitingBikeReconnect
+      let isEntReady = rideVoice.ridePhase == .entReady
       Button {
         rideVoice.triggerEntTap()
       } label: {
         Label(
-          rideVoice.ridePhase == .entReady ? "Ask (ENT)" : "Cancel",
-          systemImage: rideVoice.ridePhase == .entReady ? "mic.badge.plus" : "xmark.circle.fill"
+          isEntReady ? "Ask (ENT)" : (isWaitingBike ? "Wait Bike" : "Cancel"),
+          systemImage: isEntReady
+            ? "mic.badge.plus"
+            : (isWaitingBike ? "antenna.radiowaves.left.and.right" : "xmark.circle.fill")
         )
         .font(.subheadline.bold())
         .lineLimit(1)
@@ -738,10 +761,11 @@ private struct RideActionDock: View {
         .padding(.horizontal, 4)
       }
       .buttonStyle(CrispProminentButtonStyle(
-        tint: rideVoice.ridePhase == .entReady ? theme.accentBlue : theme.warning,
+        tint: isEntReady ? theme.accentBlue : theme.warning,
         compact: true,
         cornerRadius: 12
       ))
+      .disabled(isWaitingBike)
     } else if rideVoice.audioEngineMode == .alwaysOnGated && rideVoice.isRideVoiceArmed {
       Button {
         stt.setMuted(!stt.isMicMuted)

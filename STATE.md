@@ -6,23 +6,32 @@ Updated: 2026-12-30 · Branch: `main` after merge · Walkthrough source: `828219
 
 - Pure-Swift iOS `17.0+` (`com.ankit.neurotorq`) on physical iPhone 16 (`A18`, iOS `27.3.1`).
 - **Build/install:** `./scripts/dev.sh verify` passed (59 SF Symbols OK, `llama.xcframework` `ios-arm64` verified, **signed `Release` installed**).
-- **Tests:** **53/53 XCTests** passed in `0.180 s` (`HondaBTUTests` 9, `NavigationTests` 14, `OBD2ManagerTests` 9, `TelemetryAndVoicePolicyTests` 21).
-- **Follow-up & CallKit watchdog:** Decoupled `RideVoiceCoordinator.maxFollowUpTurns = 10` from sliding `ConversationHistoryBuffer(maxTurns: 4)`; added `CallKitSessionController.renewMaxCallTimer()` (with pure `canRenewMaxCallTimer(state:)`) invoked from `VoiceSessionCoordinator.prepareForFollowUp` for `.callKitHFP`; updated `docs/FLOWS.md` §B and `TelemetryAndVoicePolicyTests`.
-- **Committed (`bf08842`):** Unified `ride_*.jsonl` logging (`RideSessionLogger`), Mock Ride CSV recording, locked-CPU `offload_kqv`/`op_offload` fix, Ride 1/2 reliability fixes (off-MainActor nav audio & direct `telemetry_rollup`, CallKit error-7 cleanup + `2.0 s` end watchdog + `90.0 s` max call backstop + orphan cleanup, `'!int'` retry, background-fresh `latestEffectiveSpeedKmh`, `honda_event` dedup, `llm_n_gpu_runtime: 0` when unloaded, off-route tuning, `NAME_CHANGE`, singular `"1 minute"`, clean truncation, ETA-vs-`"Clinic"`, unit legend, prompt v2), and **ENT-scoped follow-up memory** (`maxTurns=4`, `history_turns` in `voice_turn`).
+- **Tests:** **53/53 XCTests** passed in `0.218 s` (`HondaBTUTests` 9, `NavigationTests` 14, `OBD2ManagerTests` 9, `TelemetryAndVoicePolicyTests` 21).
+- **P0 #1 fixed (`Wait Bike` trap off-bike):** `RideVoicePolicy.shouldTrackBikeConnection(hondaSnapshot:)` tracks `isConnected || isReady` (dropped `enabled`), and `nextPhaseOnHondaTransition` ignores scanning/reconnecting/idle Honda updates until the bike actually connects in-session. `LeanRideView` replaces the misleading no-op `"Cancel"` button in `.waitingBikeReconnect` with a disabled `"Wait Bike"` button and accurate armed/waiting empty-state copy. Covered in `TelemetryAndVoicePolicyTests`.
+- **2026-12-30 off-bike stress tests + `xctrace` (`Release`, unplugged, `Nominal` thermal & `rsets_init = 0 ms` throughout):**
+  - **Test 1 (`ride_1798625390979`, locked `CallKit HFP` CPU):** **PASS** — 10 turns completely locked (`>128.7 s`, proving `renewMaxCallTimer()` past `90.0 s`), `history_turns` `0→1→2→3→4→4…`, 0 errors; `26.43%` avg CPU (`max 411.0%`), `19.17%/hr`, RAM `537→777.9→506.3 MiB`. *(Prior foreground run `ride_1798624400407` also passed 11 turns / `152.1 s`.)*
+  - **Test 2 (`ride_1798626970468`, Metal + chaos):** **PASS** — `8×` rapid ENT `start_turn→cancel_turn` (`~1.0 s` apart), 0 error 7 / `'!int'` / Metal errors, `.inactive` zero churn, `161–349 ms` switches; `11.84%` avg CPU (`max 166.8%`), `18.02%/hr`, RAM `363→651.0→442.5 MiB`.
+  - **Test 3b (`ride_1798628103344`, cold start + Metal + Nav Sim):** **PASS** — `Test Alt` accepted in `1.75 s` w/o waking mic, deferred `rerouted` flushed `62 ms` post-cancel, rider listening protected (`drop`), `preemptActiveNavCue`, `Nav Mute`, `speed_kmh = 100`; `15.86%` avg CPU (`max 91.2%`), `15.42%/hr`, `ggml_metal 1,222 ms`, RAM `27.1→606.6→548.5 MiB`, CoreLocation released to `None`.
+  - **Idle baseline (Test 3a):** `0.19%` avg CPU, `0.0` power impact, `446.3 MiB` flat, `6.3` wakeups/s, `10.56%/hr`.
+- **Committed (`bf08842`):** Unified `ride_*.jsonl` logging (`RideSessionLogger`), Mock Ride CSV recording, locked-CPU `offload_kqv`/`op_offload` fix, Ride 1/2 reliability fixes, and ENT-scoped follow-up memory (`maxTurns=4`, `history_turns`).
 
 ## Unverified / Open
 
-- **2026-12-29 short docked ride (`ride_1798562326736`):** Clean stability (0 CallKit error 7, 0 `'!int'`, nominal thermal, `32.3–36.2 tok/s` Metal, `history_turns` `0→1→2→3→4` then reset on next ENT). Both auto follow-up sessions hit the prior `maxFollowUpTurns = 4` cap (`50.2 s` and `74.6 s`). Side issues logged for later: max-RPM LLM answer `1262` vs actual `2898` (`seq 60`), `"fuel did I burn/use"` hit `Fast-Path (fuel)` reporting remaining fuel (`seq 59`/`61`), and `"destination as home"` fell through to LLM hallucination (`seq 74`).
-- **Pending live validation:** Long **Release** motorcycle ride for `bf08842` locked-screen/CallKit fixes + new `maxFollowUpTurns = 10` and per-turn CallKit watchdog renewal.
+- **Next session fix queue (from 2026-12-30 stress tests):**
+  - **P0 #2 — Fast-Path over-matching:** `"how much fuel did i burn"` / `"will I use"` hit `Fast-Path (fuel)` reporting remaining fuel; `"what was my RPM"` hit `Fast-Path (rpm)` returning live RPM; `"what is my speed is it towards the higher end or is it okay"` hit `Fast-Path (speed)` (needs analytical guard like `oil_temp`). *(Also open from 2026-12-29: `"destination as home"` fell through to LLM.)*
+  - **P0 #3 — LLM hallucination guardrails & truncation:** Add explicit `"no active navigation"` block when `nav_snapshot.active == false` (stopped fabricated Canada coords `45.2° N, 73.7° W` and `"can't confirm"`); ground CB350RS air/oil-cooled facts (stopped `"15 L engine"`, `91°C` `"high"`, `"0.3 g/km coolant / 85 mph"` on cutoff query); curb `17–25 s` rambling replies & context leaks (`"no recording"` / `"no jam ahead"`); strip trailing-comma cutoff truncation.
+  - **P1 #6 — Verbose Google landmark clauses:** Strip `"Pass by ..."` landmark suffixes on spoken cues (e.g., local restaurant/bank names) so `.turnWarning`/`.turnPreview` don't linger `9 s+`.
+- **Minor stress-test notes:** Scrubbing `Progress Scrub` logged `13×` `turnPreview` events in `190 ms` (`1000 m`/`1.0 km` rounding jitter); `.turnWarning` + `.flyover` overlap `0–400 ms` apart when step text mentions `"flyover"`.
+- **Pending live validation:** Real motorcycle/OBD2/Honda BTU **Release** ride (ELM327 jitter/CSV/`_2.csv`, physical `ENT` switch, in-helmet acoustics) + verifying `Wait Bike` fix on-device with Honda BTU toggle ON while off-bike.
 - **Profiling gaps:** `S3a`, `S4a`, `S4b` un-rerun post-P0/P1; `S6` unplugged soak not run ([`docs/benchmarks/2026-12-28-power-profiling.md`](docs/benchmarks/2026-12-28-power-profiling.md)).
 - **Known debt:** Swift 6 `lock()`/`unlock()` warnings in `MoonshineTTSBackend.swift` / `PhononTTSBackend.swift`; uncapped session history arrays; non-streaming CSV tail reads ([`ROADMAP.md`](ROADMAP.md)).
 - **Privacy:** `ride_*.jsonl` omits raw `lat`/`lon`, but cue/dest/transcript text can reveal location—never commit.
 
 ## Next Actions
 
-1. Run a long **Release** ride (`ENT On-Demand` + `Auto-Record Ride CSV`): locked-screen nav, parallel service road/flyover, rapid ENT `cancel_turn → start_turn`, POI-word destination (`"Clinic"`), and 2–3 turn follow-up (`history_turns` climbing `0→1→2` then resetting to `0` on next ENT).
-2. Audit exported `.jsonl` (and `.csv` tail if truncated) for zero tail gap, zero CallKit error 7 / `'!int'`, accurate `nav_cue.speed_kmh`, deduped `honda_event`, no `"Name Change now."` / `m→km` / `"NeuroTorq"`, and clean CallKit teardown.
-3. Run `S6` unplugged soak (`Always-On` vs `ENT On-Demand`) and pending backlog items in [`ROADMAP.md`](ROADMAP.md).
+1. Fix **P0 #2** (Fast-Path guards), **P0 #3** (no-nav/domain hallucination guardrails + truncation), and **P1 #6** (strip verbose Google `"Pass by …"` landmark clauses), add XCTests, and run `./scripts/dev.sh verify`.
+2. Run a long **Release** motorcycle ride (`ENT On-Demand` + `Auto-Record Ride CSV`) with real OBD2 + Honda BTU.
+3. Run `S6` unplugged soak (`Always-On` vs `ENT On-Demand`) and remaining [`ROADMAP.md`](ROADMAP.md) items.
 
 ## Pending Decisions
 
@@ -30,4 +39,4 @@ Updated: 2026-12-30 · Branch: `main` after merge · Walkthrough source: `828219
 
 ## Last Session Handoff
 
-Diagnosed the 2026-12-29 short ride auto follow-up cutoff as the prior `maxFollowUpTurns = 4` cap (`seq 57–62`, `seq 65–72`). Raised `RideVoiceCoordinator.maxFollowUpTurns` to `10` while keeping the `4`-turn sliding `ConversationHistoryBuffer`, added per-turn CallKit `90.0 s` watchdog renewal (`renewMaxCallTimer()` in `prepareForFollowUp`), updated `docs/FLOWS.md` and `TelemetryAndVoicePolicyTests`. Verified via `./scripts/dev.sh verify` (53/53 XCTests, signed **Release** installed). Live multi-turn (>5) and long locked-screen rides remain pending.
+Completed all 3 off-bike stress tests (locked 10-turn `CallKit HFP` >128 s proving `renewMaxCallTimer()`, Metal + rapid ENT/lock chaos with 0 error 7/`'!int'`, and Nav cue arbitration incl. `Test Alt` `1.75 s` accept) with full `xctrace` hardware captures (`Nominal` thermal & `rsets_init = 0 ms` across all 4 traces). Fixed **P0 #1** (`Wait Bike` trap when Honda BTU is `enabled` off-bike + disabled `"Wait Bike"` button / armed empty-state copy in `LeanRideView`) and verified via `./scripts/dev.sh verify` (53/53 XCTests, signed **Release** installed). Next session: fix **P0 #2**, **P0 #3**, and **P1 #6** queued above.

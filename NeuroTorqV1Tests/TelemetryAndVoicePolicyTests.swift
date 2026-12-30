@@ -191,6 +191,28 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
         hondaSnapshot: offSnap,
         bikeWasConnectedInSession: true),
       .off)
+
+    // Enabled-but-absent bike (off-bike / desk testing) must never trap Ride Voice in Wait Bike.
+    let enabledScanningSnap = HondaBTUSnapshot(
+      canRequestMode: false, enabled: true, isConnected: false, isReady: false,
+      state: "Scanning…", packet: "—", gesture: "—",
+      allowTap: true, autoRequestPhoneMode: true, recent: [], count: 0, device: "HONDA BTU F7EB")
+    XCTAssertFalse(RideVoicePolicy.shouldTrackBikeConnection(hondaSnapshot: enabledScanningSnap))
+    XCTAssertTrue(RideVoicePolicy.shouldTrackBikeConnection(hondaSnapshot: readySnap))
+    XCTAssertEqual(
+      RideVoicePolicy.nextPhaseOnHondaTransition(
+        currentPhase: .entReady,
+        engineMode: .entOnDemand,
+        hondaSnapshot: enabledScanningSnap,
+        bikeWasConnectedInSession: false),
+      .entReady)
+    XCTAssertEqual(
+      RideVoicePolicy.nextPhaseOnHondaTransition(
+        currentPhase: .entReady,
+        engineMode: .entOnDemand,
+        hondaSnapshot: reconnectingSnap,
+        bikeWasConnectedInSession: false),
+      .entReady)
   }
 
   func testRideStorageRecoversOrphanRideFromCsvTail() async throws {
