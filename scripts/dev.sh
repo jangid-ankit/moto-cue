@@ -104,9 +104,26 @@ print(f"OK: Audited {len(by_name)} unique UI SF Symbols (all valid for iOS 17.0+
 PY
 }
 
+resolve_build_version_args() {
+  local build_number="0"
+  local git_sha="unknown"
+  if git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+    build_number="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || echo 0)"
+    git_sha="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    if [[ -n "$(git -C "${REPO_ROOT}" status --porcelain 2>/dev/null || true)" ]]; then
+      git_sha="${git_sha}-dirty"
+    fi
+  fi
+  BUILD_VERSION_ARGS=(
+    "CURRENT_PROJECT_VERSION=${build_number}"
+    "GIT_COMMIT_SHA=${git_sha}"
+  )
+}
+
 cmd_check() {
   "${REPO_ROOT}/scripts/setup-llama.sh" --verify-only
   cmd_symbols
+  resolve_build_version_args
   xcodebuild \
     -project "${PROJECT}" \
     -scheme "${SCHEME}" \
@@ -114,6 +131,7 @@ cmd_check() {
     -configuration Debug \
     -derivedDataPath "${DERIVED_DATA}" \
     CODE_SIGNING_ALLOWED=NO \
+    "${BUILD_VERSION_ARGS[@]}" \
     build-for-testing
 }
 
@@ -121,6 +139,7 @@ cmd_release() {
   local udid
   udid="$(resolve_udid "${1:-}")"
   "${REPO_ROOT}/scripts/setup-llama.sh" --verify-only
+  resolve_build_version_args
   xcodebuild \
     -project "${PROJECT}" \
     -scheme "${SCHEME}" \
@@ -128,13 +147,14 @@ cmd_release() {
     -configuration Release \
     -derivedDataPath "${DERIVED_DATA}" \
     -allowProvisioningUpdates \
+    "${BUILD_VERSION_ARGS[@]}" \
     build
   if ! xcrun devicectl device install app --device "${udid}" "${RELEASE_APP}"; then
     echo "Transient CoreDevice install error; retrying once in 3 s ..." >&2
     sleep 3
     xcrun devicectl device install app --device "${udid}" "${RELEASE_APP}"
   fi
-  echo "OK: Signed Release installed on ${udid}."
+  echo "OK: Signed Release installed on ${udid} (${BUILD_VERSION_ARGS[*]})."
 }
 
 cmd_test() {
@@ -157,12 +177,14 @@ cmd_test() {
   local udid
   udid="$(resolve_udid "${udid_arg}")"
   "${REPO_ROOT}/scripts/setup-llama.sh" --verify-only
+  resolve_build_version_args
   xcodebuild \
     -project "${PROJECT}" \
     -scheme "${SCHEME}" \
     -destination "id=${udid}" \
     -derivedDataPath "${DERIVED_DATA}" \
     -allowProvisioningUpdates \
+    "${BUILD_VERSION_ARGS[@]}" \
     test
 
   if [[ "${reinstall_release}" == "1" ]]; then

@@ -173,11 +173,44 @@ struct RideBatteryReading: Codable, Equatable, Sendable {
   }
 }
 
+struct RideAppBuildInfo: Equatable, Sendable {
+  let version: String
+  let build: String
+  let gitSHA: String?
+
+  var label: String {
+    if let gitSHA {
+      return "\(version) (\(build), \(gitSHA))"
+    }
+    return "\(version) (\(build))"
+  }
+
+  static func from(infoDictionary: [String: Any]?) -> RideAppBuildInfo {
+    let rawVersion = (infoDictionary?["CFBundleShortVersionString"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawBuild = (infoDictionary?["CFBundleVersion"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawSHA = (infoDictionary?["GitCommitSHA"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+
+    let version = (rawVersion?.isEmpty == false) ? rawVersion! : "0"
+    let build = (rawBuild?.isEmpty == false) ? rawBuild! : "0"
+    let gitSHA: String? = {
+      guard let sha = rawSHA, !sha.isEmpty, !sha.hasPrefix("$(") else { return nil }
+      return sha
+    }()
+    return RideAppBuildInfo(version: version, build: build, gitSHA: gitSHA)
+  }
+}
+
 struct RideSessionStartPayload: Codable, Equatable, Sendable {
   let csvFile: String?
   let trigger: String
   let deviceModel: String
   let osVersion: String
+  let appVersion: String?
+  let buildNumber: String?
+  let gitSHA: String?
   let appBuild: String
   let voiceMode: String
   let sttModel: String
@@ -195,6 +228,9 @@ struct RideSessionStartPayload: Codable, Equatable, Sendable {
     case trigger
     case deviceModel = "device_model"
     case osVersion = "os_version"
+    case appVersion = "app_version"
+    case buildNumber = "build_number"
+    case gitSHA = "git_sha"
     case appBuild = "app_build"
     case voiceMode = "voice_mode"
     case sttModel = "stt_model"
@@ -716,12 +752,16 @@ final class RideSessionLogger: @unchecked Sendable {
 
     let battery = batteryProvider()
     let ctx = sessionContextProvider?() ?? RideSessionStartContext()
+    let buildInfo = RideAppBuildInfo.from(infoDictionary: Bundle.main.infoDictionary)
     let startPayload = RideSessionStartPayload(
       csvFile: initialCsvFileName,
       trigger: trigger.rawValue,
       deviceModel: UIDevice.current.model,
       osVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
-      appBuild: Self.appBuildLabel(),
+      appVersion: buildInfo.version,
+      buildNumber: buildInfo.build,
+      gitSHA: buildInfo.gitSHA,
+      appBuild: buildInfo.label,
       voiceMode: ctx.voiceMode,
       sttModel: ctx.sttModel,
       llmBackend: ctx.llmBackend,
@@ -1267,11 +1307,5 @@ final class RideSessionLogger: @unchecked Sendable {
       state: UIDevice.current.batteryState,
       lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
     )
-  }
-
-  private static func appBuildLabel() -> String {
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
-    let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
-    return "\(version) (\(build))"
   }
 }

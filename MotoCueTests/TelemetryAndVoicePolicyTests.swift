@@ -814,6 +814,22 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertEqual(records.map(\.seq), Array(1...records.count))
     XCTAssertEqual(records.first?.type, .sessionStart)
     XCTAssertNil(records.first?.sessionStart?.csvFile)
+    XCTAssertEqual(records.first?.sessionStart?.appVersion, "0.9.0")
+    XCTAssertNotNil(records.first?.sessionStart?.buildNumber)
+    XCTAssertTrue(records.first?.sessionStart?.appBuild.hasPrefix("0.9.0 (") == true)
+    let fullBuild = RideAppBuildInfo.from(infoDictionary: [
+      "CFBundleShortVersionString": "0.9.0",
+      "CFBundleVersion": "30",
+      "GitCommitSHA": "f9f4cbd-dirty",
+    ])
+    XCTAssertEqual(fullBuild.label, "0.9.0 (30, f9f4cbd-dirty)")
+    let unresolvedSHA = RideAppBuildInfo.from(infoDictionary: [
+      "CFBundleShortVersionString": "0.9.0",
+      "CFBundleVersion": "1",
+      "GitCommitSHA": "$(GIT_COMMIT_SHA)",
+    ])
+    XCTAssertNil(unresolvedSHA.gitSHA)
+    XCTAssertEqual(unresolvedSHA.label, "0.9.0 (1)")
     XCTAssertEqual(records.last?.type, .sessionEnd)
     XCTAssertTrue(records.contains { $0.type == .csvBound && $0.csvBound?.csvFile == "\(stem).csv" && $0.csvBound?.segmentIndex == 1 })
     XCTAssertTrue(records.contains { $0.type == .csvBound && $0.csvBound?.csvFile == "\(stem)_2.csv" && $0.csvBound?.segmentIndex == 2 })

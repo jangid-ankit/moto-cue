@@ -37,6 +37,13 @@ Use [`scripts/dev.sh`](scripts/dev.sh) (set `MOTOCUE_UDID=<UDID>` if multiple ph
 - **Desk test (no bike):** **Bike & Rides → Mock Ride** (`~5 Hz`, ignored by `Auto-Record Ride CSV`), **Nav → Preset → Simulate**, **Bike & Rides → Diagnostics → Simulate ENT Tap** (bypasses `allowTap`), **Voice & Compute → Developer Lab**.
 - **Profiling:** Signed **Release** over wireless CoreDevice using `xcrun xctrace` (`Power Profiler`, `Time Profiler`, `SwiftUI`, `Audio System Trace`, `Leaks`). Export via track XPath (`/trace-toc/run[@number="1"]/tracks/track[@name="Leaks"]/details/detail[@name="Leaks"]` or `Allocations`/`Statistics`). Save write-ups in `docs/benchmarks/` (no `.trace` files in Git). Baseline: [`docs/benchmarks/2026-12-28-power-profiling.md`](docs/benchmarks/2026-12-28-power-profiling.md).
 
+### Versioning & Ride Log Traceability
+
+- `MARKETING_VERSION` (`CFBundleShortVersionString`) uses SemVer (`0.9.0` until real-bike `Release` soak passes, then `1.0.0`).
+- `scripts/dev.sh` injects `CURRENT_PROJECT_VERSION` (`git rev-list --count HEAD`) and `GIT_COMMIT_SHA` (`git rev-parse --short HEAD`, `-dirty` when uncommitted) into `Info.plist`.
+- `ride_*.jsonl` `session_start` records `app_version`, `build_number`, `git_sha`, and `app_build` (`"0.9.0 (30, f9f4cbd)"`).
+- Tag ride/release commits with annotated `vMAJOR.MINOR.PATCH` tags (e.g., `git tag -a v0.9.0 -m "..."`).
+
 ## 4. Google REST Request Constraints
 
 - Always send `X-Ios-Bundle-Identifier` (else HTTP 403) and `languageCode: "en-IN"` (else regional non-English turns).
