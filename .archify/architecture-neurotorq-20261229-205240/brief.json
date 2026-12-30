@@ -1,0 +1,191 @@
+{
+  "version": 2,
+  "title": "NeuroTorq · A ride through the code",
+  "intro": "Follow a handlebar tap, a spoken reply and a screen lock.",
+  "outro": "AppContainer shares the data. RideVoiceCoordinator decides when to listen, speak and change compute.",
+  "scenes": [
+    {
+      "title": "What starts with the app?",
+      "points": [
+        {
+          "anchor": "root",
+          "title": "One set of shared services",
+          "text": "AppContainer creates the speech sessions, bike stores, navigation and ride logger. A Bluetooth wake can restore connections while model loading waits for an active screen.",
+          "caption": "Start with the objects the app keeps for the ride."
+        },
+        {
+          "anchor": "ride",
+          "title": "One coordinator decides who speaks",
+          "text": "The coordinator receives the same stores the instruments use. It can check a pending route offer before opening the microphone.",
+          "caption": "Follow the shared services into RideVoiceCoordinator.",
+          "via": "wire"
+        }
+      ]
+    },
+    {
+      "title": "How does the bike reach the screen?",
+      "points": [
+        {
+          "anchor": "bike",
+          "title": "The adapter reads the engine",
+          "text": "The ELM327 link supplies batches of readings to TelemetryStore. The handlebar switch has its own Bluetooth connection.",
+          "caption": "Speed and RPM arrive independently of voice commands.",
+          "via": "sample"
+        },
+        {
+          "anchor": "ui",
+          "title": "Only the gauges need each tick",
+          "text": "The console observes a display clock in individual views. Navigation also limits screen updates to visible views while keeping its internal state fresh.",
+          "caption": "Watch the gauges update without refreshing the whole app.",
+          "via": "draw"
+        },
+        {
+          "anchor": "nav",
+          "title": "Speed helps bridge GPS gaps",
+          "text": "NavigationEngine uses the ECU speed and timestamp alongside GPS fixes. Between fixes it can estimate progress along the route.",
+          "caption": "The same speed reading helps place the bike on the route.",
+          "via": "speed"
+        },
+        {
+          "anchor": "google",
+          "title": "Route searches leave the phone",
+          "text": "NavigationStore asks Google Routes for directions and Places for destination matches or stops along the way.",
+          "caption": "A destination request crosses the network.",
+          "via": "request"
+        },
+        {
+          "anchor": "nav",
+          "title": "Guidance runs on the phone",
+          "text": "The returned route gives the local engine a path to follow. It checks progress and schedules spoken instructions.",
+          "caption": "The phone takes over as the bike moves.",
+          "via": "routes"
+        }
+      ]
+    },
+    {
+      "title": "What happens when you tap ENT?",
+      "points": [
+        {
+          "anchor": "ride",
+          "title": "The switch sends a short press",
+          "text": "When physical taps are enabled, HondaBTUStore forwards the press. The coordinator checks navigation before it checks the voice mode.",
+          "caption": "A single button can confirm a route or control voice.",
+          "via": "tap"
+        },
+        {
+          "anchor": "nav",
+          "title": "A faster route gets first priority",
+          "text": "During the ten-second offer, ENT switches to the alternate and returns immediately. No microphone session starts.",
+          "caption": "Take this branch when a faster route is waiting.",
+          "via": "accept"
+        },
+        {
+          "anchor": "audio",
+          "title": "Otherwise, check the voice state",
+          "text": "In on-demand mode a tap arms an idle system, starts a ready turn or cancels a busy one. VoiceSessionCoordinator owns audio for the turn. Direct capture cannot start in the background.",
+          "caption": "With voice ready, a tap opens the audio session.",
+          "via": "session"
+        },
+        {
+          "anchor": "stt",
+          "title": "Moonshine listens for one utterance",
+          "text": "Silence or filler closes the turn. A completed answer can open an eight-second follow-up window. Only spoken exchanges stay in this short history.",
+          "caption": "Ask “When will I arrive?”",
+          "via": "listen"
+        }
+      ]
+    },
+    {
+      "title": "Does every question need a model?",
+      "points": [
+        {
+          "anchor": "router",
+          "title": "LLMSession checks intent first",
+          "text": "The coordinator passes the transcript and shared stores together. Utility, navigation, place and bike queries get a chance at a direct answer.",
+          "caption": "The transcript reaches the intent router.",
+          "via": "transcript"
+        },
+        {
+          "anchor": "tts",
+          "title": "A known ETA can go straight to speech",
+          "text": "When navigation has an answer, the speech stream can read it aloud without generating a model response.",
+          "caption": "The shortcut ends at the speech player.",
+          "via": "fast"
+        },
+        {
+          "anchor": "router",
+          "title": "Try a different question",
+          "text": "For “How has my speed changed recently?” the formatter can include recent sample statistics. It rebuilds the needed context for this turn and leaves the system prompt unchanged.",
+          "caption": "A trend question brings recent ride data into the answer.",
+          "via": "facts"
+        },
+        {
+          "anchor": "model",
+          "title": "Reason locally",
+          "text": "The model sees the question, selected context and any spoken history for this ENT exchange. The normal llama.cpp path runs LFM3. Foundation Models is another option.",
+          "caption": "Only the fallback path needs model inference.",
+          "via": "generate"
+        },
+        {
+          "anchor": "tts",
+          "title": "Speak in phrases",
+          "text": "LLMSession groups generated text into phrases for the TTS stream. Phonon synthesizes audio as more text arrives.",
+          "caption": "Both paths reach the same speech player.",
+          "via": "stream"
+        }
+      ]
+    },
+    {
+      "title": "Who gets the headset?",
+      "points": [
+        {
+          "anchor": "ride",
+          "title": "The rider has priority",
+          "text": "Navigation checks whether the rider is talking or listening for input. During that time, urgent cues drop and eligible noncritical cues wait. A fresh urgent cue may interrupt an assistant response.",
+          "caption": "A turn instruction competes for the same audio channel.",
+          "via": "cue"
+        },
+        {
+          "anchor": "tts",
+          "title": "Only the current cue owns cleanup",
+          "text": "A token identifies the active instruction. If a new turn cancels it, the old task cannot tear down the new audio session.",
+          "caption": "A cancelled instruction gives up control of playback.",
+          "via": "speak"
+        }
+      ]
+    },
+    {
+      "title": "What survives a screen lock?",
+      "points": [
+        {
+          "anchor": "policy",
+          "title": "A lock changes compute policy",
+          "text": "Locking or entering the background starts a shared iOS task lease. Opening Control Center alone does not. The lease covers pending model work.",
+          "caption": "The coordinator checks whether Metal is still in use.",
+          "via": "lock"
+        },
+        {
+          "anchor": "model",
+          "title": "Keep an active ride available",
+          "text": "For an armed ride or recording mic, a GGUF model using Metal switches to zero GPU layers. A model already on CPU can stay there.",
+          "caption": "A locked ride can continue inference on CPU.",
+          "via": "cpu"
+        },
+        {
+          "anchor": "model",
+          "title": "Release idle Metal resources",
+          "text": "If the ride and microphone are idle, resident Metal weights unload instead. The backend synchronizes outstanding work before release.",
+          "caption": "The idle branch frees the model.",
+          "via": "idle"
+        },
+        {
+          "anchor": "log",
+          "title": "Ride records follow their own lifecycle",
+          "text": "CSV recording can start with navigation when enabled on a real adapter. Disconnect ends the recording. JSONL events bring together telemetry summaries, navigation cues and voice turns. Keep these files private.",
+          "caption": "Ending navigation alone does not stop the bike recording.",
+          "via": "summary"
+        }
+      ]
+    }
+  ]
+}

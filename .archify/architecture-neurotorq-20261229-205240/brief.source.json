@@ -1,0 +1,553 @@
+{
+  "title": "NeuroTorq · From handlebar to headset Diagram",
+  "viewBox": "0 0 1362 770",
+  "sequence": false,
+  "choreography": "relay",
+  "defaultAction": "trace",
+  "nodes": [
+    {
+      "id": "obd",
+      "label": "OBD2 adapter",
+      "kind": "external",
+      "sublabel": "ELM327 over BLE",
+      "context": "Architecture component",
+      "details": [
+        "OBD2 adapter",
+        "ELM327 over BLE"
+      ],
+      "incoming": [],
+      "outgoing": [
+        "sample"
+      ],
+      "sources": []
+    },
+    {
+      "id": "bike",
+      "label": "TelemetryStore",
+      "kind": "backend",
+      "sublabel": "Speed, RPM and ride history",
+      "context": "On the bike · live readings",
+      "details": [
+        "TelemetryStore",
+        "Speed, RPM andride history"
+      ],
+      "incoming": [
+        "sample"
+      ],
+      "outgoing": [
+        "speed",
+        "draw",
+        "facts",
+        "summary"
+      ],
+      "sources": []
+    },
+    {
+      "id": "ui",
+      "label": "LiveConsoleView",
+      "kind": "frontend",
+      "sublabel": "Landscape instruments",
+      "context": "On the bike · live readings",
+      "details": [
+        "LiveConsoleView",
+        "Landscape instruments"
+      ],
+      "incoming": [
+        "mount",
+        "draw",
+        "banner"
+      ],
+      "outgoing": [],
+      "sources": []
+    },
+    {
+      "id": "root",
+      "label": "AppContainer",
+      "kind": "backend",
+      "sublabel": "Shared sessions and stores",
+      "context": "Architecture component",
+      "details": [
+        "AppContainer",
+        "Shared sessionsand stores"
+      ],
+      "incoming": [],
+      "outgoing": [
+        "wire",
+        "mount"
+      ],
+      "sources": []
+    },
+    {
+      "id": "google",
+      "label": "Google Maps",
+      "kind": "cloud",
+      "sublabel": "Routes v2 and Places",
+      "context": "Architecture component",
+      "details": [
+        "Google Maps",
+        "Routes v2 and Places"
+      ],
+      "incoming": [
+        "request"
+      ],
+      "outgoing": [
+        "routes"
+      ],
+      "sources": []
+    },
+    {
+      "id": "nav",
+      "label": "NavigationStore",
+      "kind": "backend",
+      "sublabel": "GPS and NavigationEngine",
+      "context": "Architecture component",
+      "details": [
+        "NavigationStore",
+        "GPS andNavigationEngine"
+      ],
+      "incoming": [
+        "accept",
+        "speed",
+        "routes"
+      ],
+      "outgoing": [
+        "cue",
+        "banner",
+        "request",
+        "context",
+        "navlog"
+      ],
+      "sources": []
+    },
+    {
+      "id": "ride",
+      "label": "RideVoiceCoordinator",
+      "kind": "backend",
+      "sublabel": "ENT, voice and cue priority",
+      "context": "Architecture component",
+      "details": [
+        "RideVoiceCoordinator",
+        "ENT, voice andcue priority"
+      ],
+      "incoming": [
+        "wire",
+        "tap",
+        "cue"
+      ],
+      "outgoing": [
+        "accept",
+        "session",
+        "listen",
+        "speak",
+        "lock"
+      ],
+      "sources": []
+    },
+    {
+      "id": "honda",
+      "label": "Honda ENT",
+      "kind": "external",
+      "sublabel": "CB350RS handlebar switch",
+      "context": "Architecture component",
+      "details": [
+        "Honda ENT",
+        "CB350RShandlebar switch"
+      ],
+      "incoming": [],
+      "outgoing": [
+        "tap"
+      ],
+      "sources": []
+    },
+    {
+      "id": "log",
+      "label": "Ride files",
+      "kind": "database",
+      "sublabel": "CSV samples and JSONL events",
+      "context": "Architecture component",
+      "details": [
+        "Ride files",
+        "CSV samples andJSONL events"
+      ],
+      "incoming": [
+        "summary",
+        "events",
+        "navlog"
+      ],
+      "outgoing": [],
+      "sources": []
+    },
+    {
+      "id": "router",
+      "label": "LLMSession",
+      "kind": "backend",
+      "sublabel": "Intent routing and context",
+      "context": "On-device speech",
+      "details": [
+        "LLMSession",
+        "Intent routingand context"
+      ],
+      "incoming": [
+        "transcript",
+        "context",
+        "facts"
+      ],
+      "outgoing": [
+        "fast",
+        "generate",
+        "events"
+      ],
+      "sources": []
+    },
+    {
+      "id": "stt",
+      "label": "STTSession",
+      "kind": "backend",
+      "sublabel": "Moonshine speech recognition",
+      "context": "On-device speech",
+      "details": [
+        "STTSession",
+        "Moonshine speechrecognition"
+      ],
+      "incoming": [
+        "listen"
+      ],
+      "outgoing": [
+        "transcript"
+      ],
+      "sources": []
+    },
+    {
+      "id": "audio",
+      "label": "VoiceSessionCoordinator",
+      "kind": "backend",
+      "sublabel": "CallKit HFP or direct audio",
+      "context": "Architecture component",
+      "details": [
+        "VoiceSessionCoordinator",
+        "CallKit HFP ordirect audio"
+      ],
+      "incoming": [
+        "session"
+      ],
+      "outgoing": [],
+      "sources": []
+    },
+    {
+      "id": "policy",
+      "label": "RideVoicePolicy",
+      "kind": "security",
+      "sublabel": "Lock and background rules",
+      "context": "Architecture component",
+      "details": [
+        "RideVoicePolicy",
+        "Lock andbackground rules"
+      ],
+      "incoming": [
+        "lock"
+      ],
+      "outgoing": [
+        "cpu",
+        "idle"
+      ],
+      "sources": []
+    },
+    {
+      "id": "model",
+      "label": "Local inference",
+      "kind": "backend",
+      "sublabel": "LFM3 or Foundation Models",
+      "context": "On-device speech",
+      "details": [
+        "Local inference",
+        "LFM3 orFoundation Models"
+      ],
+      "incoming": [
+        "generate",
+        "cpu",
+        "idle"
+      ],
+      "outgoing": [
+        "stream"
+      ],
+      "sources": []
+    },
+    {
+      "id": "tts",
+      "label": "TTSSession",
+      "kind": "backend",
+      "sublabel": "Phonon and audio playback",
+      "context": "On-device speech",
+      "details": [
+        "TTSSession",
+        "Phonon andaudio playback"
+      ],
+      "incoming": [
+        "fast",
+        "stream",
+        "speak"
+      ],
+      "outgoing": [],
+      "sources": []
+    }
+  ],
+  "edges": [
+    {
+      "id": "wire",
+      "key": "0",
+      "from": "root",
+      "to": "ride",
+      "label": "Wire sessions",
+      "animated": true
+    },
+    {
+      "id": "mount",
+      "key": "1",
+      "from": "root",
+      "to": "ui",
+      "label": "Supply stores",
+      "animated": true
+    },
+    {
+      "id": "tap",
+      "key": "2",
+      "from": "honda",
+      "to": "ride",
+      "label": "Allowed tap",
+      "animated": true
+    },
+    {
+      "id": "accept",
+      "key": "3",
+      "from": "ride",
+      "to": "nav",
+      "label": "Accept within 10 s",
+      "animated": true
+    },
+    {
+      "id": "cue",
+      "key": "4",
+      "from": "nav",
+      "to": "ride",
+      "label": "Cue request",
+      "animated": true
+    },
+    {
+      "id": "sample",
+      "key": "5",
+      "from": "obd",
+      "to": "bike",
+      "label": "Sample batch",
+      "animated": true
+    },
+    {
+      "id": "speed",
+      "key": "6",
+      "from": "bike",
+      "to": "nav",
+      "label": "ECU speed",
+      "animated": true
+    },
+    {
+      "id": "draw",
+      "key": "7",
+      "from": "bike",
+      "to": "ui",
+      "label": "Gauge ticks",
+      "animated": true
+    },
+    {
+      "id": "banner",
+      "key": "8",
+      "from": "nav",
+      "to": "ui",
+      "label": "Visible route",
+      "animated": true
+    },
+    {
+      "id": "request",
+      "key": "9",
+      "from": "nav",
+      "to": "google",
+      "label": "Route or POI query",
+      "animated": true
+    },
+    {
+      "id": "routes",
+      "key": "10",
+      "from": "google",
+      "to": "nav",
+      "label": "Routes and places",
+      "animated": true
+    },
+    {
+      "id": "session",
+      "key": "11",
+      "from": "ride",
+      "to": "audio",
+      "label": "On-demand audio",
+      "animated": true
+    },
+    {
+      "id": "listen",
+      "key": "12",
+      "from": "ride",
+      "to": "stt",
+      "label": "Ready turn",
+      "animated": true
+    },
+    {
+      "id": "transcript",
+      "key": "13",
+      "from": "stt",
+      "to": "router",
+      "label": "Valid transcript",
+      "animated": true
+    },
+    {
+      "id": "context",
+      "key": "14",
+      "from": "nav",
+      "to": "router",
+      "label": "Route context",
+      "animated": true
+    },
+    {
+      "id": "facts",
+      "key": "15",
+      "from": "bike",
+      "to": "router",
+      "label": "Live snapshot",
+      "animated": true
+    },
+    {
+      "id": "fast",
+      "key": "16",
+      "from": "router",
+      "to": "tts",
+      "label": "Direct answer",
+      "animated": true
+    },
+    {
+      "id": "generate",
+      "key": "17",
+      "from": "router",
+      "to": "model",
+      "label": "Needs reasoning",
+      "animated": true
+    },
+    {
+      "id": "stream",
+      "key": "18",
+      "from": "model",
+      "to": "tts",
+      "label": "Via phrase queue",
+      "animated": true
+    },
+    {
+      "id": "speak",
+      "key": "19",
+      "from": "ride",
+      "to": "tts",
+      "label": "Fresh cue only",
+      "animated": true
+    },
+    {
+      "id": "lock",
+      "key": "20",
+      "from": "ride",
+      "to": "policy",
+      "label": "Lock or background",
+      "animated": true
+    },
+    {
+      "id": "cpu",
+      "key": "21",
+      "from": "policy",
+      "to": "model",
+      "label": "Armed → CPU",
+      "animated": true
+    },
+    {
+      "id": "idle",
+      "key": "22",
+      "from": "policy",
+      "to": "model",
+      "label": "Idle → unload Metal",
+      "animated": true
+    },
+    {
+      "id": "summary",
+      "key": "23",
+      "from": "bike",
+      "to": "log",
+      "label": "CSV and rollups",
+      "animated": true
+    },
+    {
+      "id": "events",
+      "key": "24",
+      "from": "router",
+      "to": "log",
+      "label": "Voice events",
+      "animated": true
+    },
+    {
+      "id": "navlog",
+      "key": "25",
+      "from": "nav",
+      "to": "log",
+      "label": "Cue events",
+      "animated": true
+    }
+  ],
+  "lanes": [],
+  "frames": [
+    {
+      "id": "0",
+      "kind": "region",
+      "label": "On the bike · live readings",
+      "x": 390,
+      "y": 38,
+      "width": 614,
+      "height": 124
+    },
+    {
+      "id": "1",
+      "kind": "region",
+      "label": "On-device speech",
+      "x": 390,
+      "y": 394,
+      "width": 614,
+      "height": 274
+    }
+  ],
+  "phases": [],
+  "legend": [
+    {
+      "kind": "frontend",
+      "label": "Frontend"
+    },
+    {
+      "kind": "backend",
+      "label": "Backend"
+    },
+    {
+      "kind": "database",
+      "label": "Database"
+    },
+    {
+      "kind": "cloud",
+      "label": "Cloud"
+    },
+    {
+      "kind": "security",
+      "label": "Security"
+    },
+    {
+      "kind": "external",
+      "label": "External"
+    }
+  ],
+  "repository": null
+}

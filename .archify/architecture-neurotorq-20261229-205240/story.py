@@ -1,0 +1,38 @@
+from pathlib import Path
+import json
+D=Path(__file__).parent
+scenes=[]
+def chapter(title):scenes.append(dict(title=title,points=[]))
+def point(anchor,via,title,text,caption):
+ p=dict(anchor=anchor,title=title,text=text,caption=caption)
+ if via:p['via']=via
+ scenes[-1]['points'].append(p)
+chapter('What starts with the app?')
+point('root','','One set of shared services','AppContainer creates the speech sessions, bike stores, navigation and ride logger. A Bluetooth wake can restore connections while model loading waits for an active screen.','Start with the objects the app keeps for the ride.')
+point('ride','wire','One coordinator decides who speaks','The coordinator receives the same stores the instruments use. It can check a pending route offer before opening the microphone.','Follow the shared services into RideVoiceCoordinator.')
+chapter('How does the bike reach the screen?')
+point('bike','sample','The adapter reads the engine','The ELM327 link supplies batches of readings to TelemetryStore. The handlebar switch has its own Bluetooth connection.','Speed and RPM arrive independently of voice commands.')
+point('ui','draw','Only the gauges need each tick','The console observes a display clock in individual views. Navigation also limits screen updates to visible views while keeping its internal state fresh.','Watch the gauges update without refreshing the whole app.')
+point('nav','speed','Speed helps bridge GPS gaps','NavigationEngine uses the ECU speed and timestamp alongside GPS fixes. Between fixes it can estimate progress along the route.','The same speed reading helps place the bike on the route.')
+point('google','request','Route searches leave the phone','NavigationStore asks Google Routes for directions and Places for destination matches or stops along the way.','A destination request crosses the network.')
+point('nav','routes','Guidance runs on the phone','The returned route gives the local engine a path to follow. It checks progress and schedules spoken instructions.','The phone takes over as the bike moves.')
+chapter('What happens when you tap ENT?')
+point('ride','tap','The switch sends a short press','When physical taps are enabled, HondaBTUStore forwards the press. The coordinator checks navigation before it checks the voice mode.','A single button can confirm a route or control voice.')
+point('nav','accept','A faster route gets first priority','During the ten-second offer, ENT switches to the alternate and returns immediately. No microphone session starts.','Take this branch when a faster route is waiting.')
+point('audio','session','Otherwise, check the voice state','In on-demand mode a tap arms an idle system, starts a ready turn or cancels a busy one. VoiceSessionCoordinator owns audio for the turn. Direct capture cannot start in the background.','With voice ready, a tap opens the audio session.')
+point('stt','listen','Moonshine listens for one utterance','Silence or filler closes the turn. A completed answer can open an eight-second follow-up window. Only spoken exchanges stay in this short history.','Ask “When will I arrive?”')
+chapter('Does every question need a model?')
+point('router','transcript','LLMSession checks intent first','The coordinator passes the transcript and shared stores together. Utility, navigation, place and bike queries get a chance at a direct answer.','The transcript reaches the intent router.')
+point('tts','fast','A known ETA can go straight to speech','When navigation has an answer, the speech stream can read it aloud without generating a model response.','The shortcut ends at the speech player.')
+point('router','facts','Try a different question','For “How has my speed changed recently?” the formatter can include recent sample statistics. It rebuilds the needed context for this turn and leaves the system prompt unchanged.','A trend question brings recent ride data into the answer.')
+point('model','generate','Reason locally','The model sees the question, selected context and any spoken history for this ENT exchange. The normal llama.cpp path runs LFM3. Foundation Models is another option.','Only the fallback path needs model inference.')
+point('tts','stream','Speak in phrases','LLMSession groups generated text into phrases for the TTS stream. Phonon synthesizes audio as more text arrives.','Both paths reach the same speech player.')
+chapter('Who gets the headset?')
+point('ride','cue','The rider has priority','Navigation checks whether the rider is talking or listening for input. During that time, urgent cues drop and eligible noncritical cues wait. A fresh urgent cue may interrupt an assistant response.','A turn instruction competes for the same audio channel.')
+point('tts','speak','Only the current cue owns cleanup','A token identifies the active instruction. If a new turn cancels it, the old task cannot tear down the new audio session.','A cancelled instruction gives up control of playback.')
+chapter('What survives a screen lock?')
+point('policy','lock','A lock changes compute policy','Locking or entering the background starts a shared iOS task lease. Opening Control Center alone does not. The lease covers pending model work.','The coordinator checks whether Metal is still in use.')
+point('model','cpu','Keep an active ride available','For an armed ride or recording mic, a GGUF model using Metal switches to zero GPU layers. A model already on CPU can stay there.','A locked ride can continue inference on CPU.')
+point('model','idle','Release idle Metal resources','If the ride and microphone are idle, resident Metal weights unload instead. The backend synchronizes outstanding work before release.','The idle branch frees the model.')
+point('log','summary','Ride records follow their own lifecycle','CSV recording can start with navigation when enabled on a real adapter. Disconnect ends the recording. JSONL events bring together telemetry summaries, navigation cues and voice turns. Keep these files private.','Ending navigation alone does not stop the bike recording.')
+(D/'brief.json').write_text(json.dumps(dict(version=2,title='NeuroTorq · A ride through the code',intro='Follow a handlebar tap, a spoken reply and a screen lock.',outro='AppContainer shares the data. RideVoiceCoordinator decides when to listen, speak and change compute.',scenes=scenes),indent=2,ensure_ascii=False))

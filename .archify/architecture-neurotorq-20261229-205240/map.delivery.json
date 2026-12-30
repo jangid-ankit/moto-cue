@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "47d8ffaf-44db-4265-9816-d2b7b2e4e3b4",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/Users/Ankit/Desktop/repos/neurotorq-ai-v1/.archify/architecture-neurotorq-20261229-205240/candidate.json",
+  "output": "/Users/Ankit/Desktop/repos/neurotorq-ai-v1/.archify/architecture-neurotorq-20261229-205240/map.html",
+  "specification": {
+    "sha256": "6573088ab1ab695028e410b18f7ff0729eb5015a30958669ae5b551a5b3d9c03",
+    "bytes": 14298
+  },
+  "artifact": {
+    "sha256": "d4aeebdb8982d7ce3078853e9db7ef4830607d9f44ea24b93b7031101029c9c4",
+    "bytes": 925947
+  }
+}

@@ -1,6 +1,6 @@
 # NeuroTorq — Current State
 
-Updated: 2026-12-29 · Branch: `docs/restructure` · HEAD: `bf08842`
+Updated: 2026-12-30 · Branch: `main` after merge · Walkthrough source: `8282193`
 
 ## Baseline & Last Verified Build
 
@@ -28,4 +28,4 @@ Updated: 2026-12-29 · Branch: `docs/restructure` · HEAD: `bf08842`
 
 ## Last Session Handoff
 
-Committed `bf08842` on `docs/restructure` (unified `.jsonl` persistence, Ride 1/2 fixes, 4-min stuck CallKit fixes, ENT-scoped follow-up memory with `maxTurns=4` & `history_turns`), verified **53/53 XCTests in `0.199 s`** with signed **Release** installed on `A18`. Next: run post-`bf08842` live motorcycle ride and audit `.jsonl`. Docs trimmed for lower per-session context.
+Generated the local [Archify walkthrough](.archify/architecture-neurotorq-20261229-205240/neurotorq.html) for `8282193`. Checked the diagram, Story playback and seeking in Chrome. Source references are local because the checkout has no remote. No app changes or rebuild. Last verified install remains **Release** at `bf08842` (53/53 tests). Live ride and log audit remain pending.

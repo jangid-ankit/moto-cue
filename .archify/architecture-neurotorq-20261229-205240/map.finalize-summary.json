@@ -1,0 +1,340 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "finalize",
+  "status": "pass",
+  "type": "architecture",
+  "quality": "showcase",
+  "specification": {
+    "path": "/Users/Ankit/Desktop/repos/neurotorq-ai-v1/.archify/architecture-neurotorq-20261229-205240/candidate.json",
+    "sha256": "6573088ab1ab695028e410b18f7ff0729eb5015a30958669ae5b551a5b3d9c03",
+    "bytes": 14298
+  },
+  "artifact": {
+    "path": "/Users/Ankit/Desktop/repos/neurotorq-ai-v1/.archify/architecture-neurotorq-20261229-205240/map.html",
+    "sha256": "d4aeebdb8982d7ce3078853e9db7ef4830607d9f44ea24b93b7031101029c9c4",
+    "bytes": 925947
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "pass"
+  },
+  "diagnostics": [],
+  "diagnosticSummary": {
+    "total": 0,
+    "shown": 0,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "/Users/Ankit/Desktop/repos/neurotorq-ai-v1/.archify/architecture-neurotorq-20261229-205240/map.finalize.json",
+    "summaryReceipt": "/Users/Ankit/Desktop/repos/neurotorq-ai-v1/.archify/architecture-neurotorq-20261229-205240/map.finalize-summary.json",
+    "browserCheckReceipt": "/Users/Ankit/Desktop/repos/neurotorq-ai-v1/.archify/architecture-neurotorq-20261229-205240/map.browser-check.json"
+  },
+  "update": {
+    "status": "current",
+    "installedVersion": "3.5.0",
+    "availableVersion": "3.5.0",
+    "releaseNotes": null,
+    "checkedAt": "2026-12-29T15:23:57.116Z",
+    "source": "cache",
+    "noticeRequired": false,
+    "noticeText": null
+  },
+  "visualReview": "not-requested",
+  "durationMs": 2031,
+  "browserCheck": {
+    "requested": true,
+    "ran": true
+  },
+  "visualReviewRecommendation": {
+    "action": "inspect-route-readability",
+    "signals": {
+      "resolvedCrossovers": 11,
+      "routesOverSuggestedBends": 5,
+      "routesOverSuggestedStretch": 3
+    },
+    "reason": "Automated gates passed, but crossings or detours still need perceptual review before claiming visual quality.",
+    "affectedRoutes": {
+      "crossings": [
+        {
+          "left": {
+            "id": "accept",
+            "from": "ride",
+            "to": "nav",
+            "label": "Accept within 10 s",
+            "collectionIndex": 3,
+            "artifactIndex": 4
+          },
+          "right": {
+            "id": "banner",
+            "from": "nav",
+            "to": "ui",
+            "label": "Visible route",
+            "collectionIndex": 8,
+            "artifactIndex": 9
+          },
+          "point": [
+            690,
+            212
+          ],
+          "sharedNode": "nav"
+        },
+        {
+          "left": {
+            "id": "request",
+            "from": "nav",
+            "to": "google",
+            "label": "Route or POI query",
+            "collectionIndex": 9,
+            "artifactIndex": 10
+          },
+          "right": {
+            "id": "routes",
+            "from": "google",
+            "to": "nav",
+            "label": "Routes and places",
+            "collectionIndex": 10,
+            "artifactIndex": 11
+          },
+          "point": [
+            368,
+            212
+          ],
+          "sharedNode": "nav"
+        },
+        {
+          "left": {
+            "id": "request",
+            "from": "nav",
+            "to": "google",
+            "label": "Route or POI query",
+            "collectionIndex": 9,
+            "artifactIndex": 10
+          },
+          "right": {
+            "id": "facts",
+            "from": "bike",
+            "to": "router",
+            "label": "Live snapshot",
+            "collectionIndex": 15,
+            "artifactIndex": 16
+          },
+          "point": [
+            382,
+            250
+          ]
+        },
+        {
+          "left": {
+            "id": "request",
+            "from": "nav",
+            "to": "google",
+            "label": "Route or POI query",
+            "collectionIndex": 9,
+            "artifactIndex": 10
+          },
+          "right": {
+            "id": "summary",
+            "from": "bike",
+            "to": "log",
+            "label": "CSV and rollups",
+            "collectionIndex": 23,
+            "artifactIndex": 24
+          },
+          "point": [
+            354,
+            174
+          ]
+        },
+        {
+          "left": {
+            "id": "routes",
+            "from": "google",
+            "to": "nav",
+            "label": "Routes and places",
+            "collectionIndex": 10,
+            "artifactIndex": 11
+          },
+          "right": {
+            "id": "facts",
+            "from": "bike",
+            "to": "router",
+            "label": "Live snapshot",
+            "collectionIndex": 15,
+            "artifactIndex": 16
+          },
+          "point": [
+            382,
+            212
+          ]
+        },
+        {
+          "left": {
+            "id": "routes",
+            "from": "google",
+            "to": "nav",
+            "label": "Routes and places",
+            "collectionIndex": 10,
+            "artifactIndex": 11
+          },
+          "right": {
+            "id": "summary",
+            "from": "bike",
+            "to": "log",
+            "label": "CSV and rollups",
+            "collectionIndex": 23,
+            "artifactIndex": 24
+          },
+          "point": [
+            354,
+            212
+          ]
+        },
+        {
+          "left": {
+            "id": "context",
+            "from": "nav",
+            "to": "router",
+            "label": "Route context",
+            "collectionIndex": 14,
+            "artifactIndex": 15
+          },
+          "right": {
+            "id": "lock",
+            "from": "ride",
+            "to": "policy",
+            "label": "Lock or background",
+            "collectionIndex": 20,
+            "artifactIndex": 21
+          },
+          "point": [
+            579,
+            348
+          ]
+        },
+        {
+          "left": {
+            "id": "facts",
+            "from": "bike",
+            "to": "router",
+            "label": "Live snapshot",
+            "collectionIndex": 15,
+            "artifactIndex": 16
+          },
+          "right": {
+            "id": "lock",
+            "from": "ride",
+            "to": "policy",
+            "label": "Lock or background",
+            "collectionIndex": 20,
+            "artifactIndex": 21
+          },
+          "point": [
+            382,
+            348
+          ]
+        }
+      ],
+      "detours": [
+        {
+          "relationship": {
+            "id": "request",
+            "from": "nav",
+            "to": "google",
+            "label": "Route or POI query",
+            "collectionIndex": 9,
+            "artifactIndex": 10
+          },
+          "bends": 3,
+          "stretch": 1.519
+        },
+        {
+          "relationship": {
+            "id": "facts",
+            "from": "bike",
+            "to": "router",
+            "label": "Live snapshot",
+            "collectionIndex": 15,
+            "artifactIndex": 16
+          },
+          "bends": 4,
+          "stretch": 2.014,
+          "directCorridorBlockers": [
+            {
+              "id": "nav",
+              "label": "NavigationStore",
+              "box": [
+                408,
+                242,
+                228,
+                80
+              ]
+            }
+          ]
+        },
+        {
+          "relationship": {
+            "id": "stream",
+            "from": "model",
+            "to": "tts",
+            "label": "Via phrase queue",
+            "collectionIndex": 18,
+            "artifactIndex": 19
+          },
+          "bends": 2,
+          "stretch": 1.573
+        },
+        {
+          "relationship": {
+            "id": "lock",
+            "from": "ride",
+            "to": "policy",
+            "label": "Lock or background",
+            "collectionIndex": 20,
+            "artifactIndex": 21
+          },
+          "bends": 4,
+          "stretch": 1.29
+        },
+        {
+          "relationship": {
+            "id": "summary",
+            "from": "bike",
+            "to": "log",
+            "label": "CSV and rollups",
+            "collectionIndex": 23,
+            "artifactIndex": 24
+          },
+          "bends": 3,
+          "stretch": 1
+        },
+        {
+          "relationship": {
+            "id": "navlog",
+            "from": "nav",
+            "to": "log",
+            "label": "Cue events",
+            "collectionIndex": 25,
+            "artifactIndex": 26
+          },
+          "bends": 3,
+          "stretch": 1
+        }
+      ],
+      "truncated": true
+    },
+    "hints": [
+      "ride → nav and nav → ui cross next to nav. If the approaches are hard to distinguish, move node ride or ui so the two reach nav from different sides.",
+      "nav → google and google → nav cross next to nav: trace both routes near nav and check whether each has room for a separate approach.",
+      "nav → google crosses bike → router. If the arrows are hard to follow, try moving a branch or return to an open lane across the main path.",
+      "nav → google crosses bike → log. If the arrows are hard to follow, try moving a branch or return to an open lane across the main path.",
+      "google → nav crosses bike → router. If the arrows are hard to follow, try moving a branch or return to an open lane across the main path.",
+      "google → nav crosses bike → log. If the arrows are hard to follow, try moving a branch or return to an open lane across the main path.",
+      "nav → router crosses ride → policy. If the arrows are hard to follow, try moving a branch or return to an open lane across the main path.",
+      "bike → router crosses ride → policy. If the arrows are hard to follow, try moving a branch or return to an open lane across the main path."
+    ],
+    "repair": "Trace each path to its arrowhead at desktop size. Keep clear paths and user-fixed geometry. Only if a path is hard to follow in an editable draft, try one placement repair from references/architecture-layout-repair.md and rerun finalize."
+  }
+}
