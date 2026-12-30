@@ -15,3 +15,11 @@ DerivedData/
 
 # Untracked local secrets (API keys)
 Config/Local.xcconfig
+
+# Ride data, profiling traces & local AI model weights
+*.csv
+*.jsonl
+*.trace/
+*.gguf
+*.onnx
+*.mlmodelc/
