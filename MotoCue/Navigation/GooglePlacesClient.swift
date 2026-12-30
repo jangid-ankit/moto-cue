@@ -399,7 +399,9 @@ final class GooglePlacesClient: Sendable {
     sessionToken: String,
     apiKey: String
   ) throws -> URLRequest {
-    let encodedId = placeId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? placeId
+    var pathSegmentAllowed = CharacterSet.urlPathAllowed
+    pathSegmentAllowed.remove(charactersIn: "/?#%")
+    let encodedId = placeId.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? placeId
     var comps = URLComponents(string: Self.placeDetailsBaseURL + encodedId)
     comps?.queryItems = [
       URLQueryItem(name: "sessionToken", value: sessionToken),

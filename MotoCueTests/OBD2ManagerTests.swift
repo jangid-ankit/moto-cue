@@ -212,4 +212,15 @@ final class OBD2ManagerTests: XCTestCase {
     wait(for: [okExp, timeoutExp, disconnectExp], timeout: 2.0)
     XCTAssertEqual(sent.prefix(2), ["010C", "SILENT"])
   }
+
+  func testReassembleIsoTpFiltersAllNoiseLines() {
+    let raw = """
+    SEARCHING...
+    BUS INIT: OK
+    0: 41 00 BE 3E
+    OK
+    1: A8 13
+    """
+    XCTAssertEqual(ELMPidParser.reassembleIsoTpHex(raw), "4100BE3EA813")
+  }
 }

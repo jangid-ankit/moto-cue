@@ -4,8 +4,8 @@ Prioritized open backlog only (completed work lives in Git history).
 
 ## P0 — Reliability & Correctness
 
-1. **Post-`bf08842` live motorcycle ride audit:** Validate Ride 1/2 fixes (no `@MainActor`/ENT hang, CallKit teardown + error-7/`'!int'` recovery, `nav_cue.speed_kmh`, off-route spacing, `NAME_CHANGE`, `m→km`) and ENT follow-up memory (`history_turns`) on a real **Release** ride with real OBD2. File findings under `docs/ride-reports/`.
-2. **Bounded histories & streaming CSV tail:** Cap `STTSession.lines`, `LLMSession.results`, `pipelineTurns`, and `TTSSession.results`; replace full-file read in `RideStorage.inspectRideCsvTail` with streaming tail reads.
+1. **Post-`v0.9.0` live motorcycle ride audit:** Validate Ride 1/2 fixes (`bf08842`), follow-up cap `10` (`55b8bfc`), off-bike `Wait Bike` fix (`22e02b8`), and rename/versioning (`no @MainActor/ENT hang`, CallKit teardown + error-7/`'!int'` recovery, `nav_cue.speed_kmh`, off-route spacing, `NAME_CHANGE`, `m→km`, `history_turns`) on a real **Release** ride with real OBD2. File findings under `docs/ride-reports/`.
+2. **Bounded histories & streaming CSV tail:** Cap `STTSession.lines`, `LLMSession.results`, `pipelineTurns`, `TTSSession.results`, `NavigationStore.poiCache` (entry count alongside 10-min TTL), and `rides_index.json` growth; replace full-file read in `RideStorage.inspectRideCsvTail` with streaming tail reads.
 3. **MAP smoothing for fuel estimates:** Evaluate smoothing before `OBDFuelEstimator` rate/economy calculations to reduce jitter in `fuel`/`efficiency` Fast-Path and `LiveConsoleView` range badge (tune against real `.csv` data).
 
 ## P1 — High-Impact Improvements

@@ -927,7 +927,6 @@ final class RideSessionLogger: @unchecked Sendable {
 
     let ts = nowMs()
     let mono = uptimeMs()
-    guard let meta = nextEventMetadata(tsMs: ts, monoMs: mono) else { return }
 
     ioQueue.async { [weak self] in
       guard let self else { return }
@@ -946,7 +945,7 @@ final class RideSessionLogger: @unchecked Sendable {
           self.writeRecordUnlocked(rec, syncAfterWrite: false)
         }
       }
-      guard check.emit else { return }
+      guard check.emit, let meta = self.nextEventMetadata(tsMs: ts, monoMs: mono) else { return }
       var rec = Self.makeRecord(meta: meta, type: .error)
       rec.error = RideErrorPayload(
         subsystem: subsystem,

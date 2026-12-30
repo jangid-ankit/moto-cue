@@ -850,7 +850,7 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertEqual(loaded[0].eventLogFileName, "\(stem).jsonl")
 
     let remaining = await storage.deleteRide(loaded[0])
-    XCTAssertTrue(remaining.isEmpty)
+    XCTAssertEqual(remaining?.isEmpty, true)
     XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path))
     XCTAssertFalse(FileManager.default.fileExists(atPath: ridesDir.appendingPathComponent("\(stem).csv").path))
     XCTAssertFalse(FileManager.default.fileExists(atPath: ridesDir.appendingPathComponent("\(stem)_2.csv").path))
@@ -1081,5 +1081,62 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     )
     let json = String(data: try JSONEncoder().encode(payload), encoding: .utf8)!
     XCTAssertTrue(json.contains("\"history_turns\":2"))
+  }
+
+  func testStressTestFastPathGuardsHallucinationBlocksAndTrailingCommaCleanup() {
+    let sample = TelemetrySample(
+      timestampMs: 1_700_000_000_000,
+      rpm: 4200, speedKmh: 68, mapKpa: 62, throttlePct: 24,
+      stftB1Pct: 1.2, iatC: 31, oilTempC: 91,
+      fuelRateLh: 2.1, kmpl: 32.4, ridingState: .constant
+    )
+    let snap = LiveContextSnapshot(
+      connected: true, riding: true, fuelModel: .ols, latest: sample,
+      remainingFuelL: 11.2, tankCapacityL: 15.0, estRangeKm: 240,
+      rideDistanceKm: 12.4, rideFuelUsedL: 0.4, rideDurationSec: 900,
+      rideAvgKmpl: 31.0, rideAvgRpm: 3900, milOn: false, dtcCount: 0, milDistanceKm: 0, sweepHz: 5.0
+    )
+
+    // Past/future/analytical queries must defer to LLM instead of returning mismatched live readings.
+    XCTAssertNil(DeterministicIntentRouter.tryDeterministicAnswer(query: "how much fuel did i burn", snap: snap))
+    XCTAssertNil(DeterministicIntentRouter.tryDeterministicAnswer(query: "how much fuel will I use", snap: snap))
+    XCTAssertNil(DeterministicIntentRouter.tryDeterministicAnswer(query: "what was my RPM", snap: snap))
+    XCTAssertNil(DeterministicIntentRouter.tryDeterministicAnswer(query: "what is my speed is it towards the higher end or is it okay", snap: snap))
+    XCTAssertNil(DeterministicIntentRouter.tryDeterministicAnswer(query: "is my oil temp normal", snap: snap))
+
+    // Valid direct live queries still hit Fast-Path.
+    XCTAssertEqual(DeterministicIntentRouter.tryDeterministicAnswer(query: "how much fuel is left", snap: snap)?.intent, "fuel")
+    XCTAssertEqual(DeterministicIntentRouter.tryDeterministicAnswer(query: "what is my speed", snap: snap)?.intent, "speed")
+    XCTAssertEqual(DeterministicIntentRouter.tryDeterministicAnswer(query: "what is my RPM", snap: snap)?.intent, "rpm")
+
+    // Explicit no-navigation block prevents hallucinated destinations/coords.
+    let noNavCtx = BikePromptFormatter.buildEphemeralTurnContext(
+      query: "What is my ETA and traffic ahead?",
+      snap: snap,
+      ringBuffer: TelemetryRingBuffer(),
+      recentRides: [],
+      navSnapshot: .inactive
+    )
+    XCTAssertNotNil(noNavCtx)
+    XCTAssertTrue(noNavCtx!.contains("No active navigation route"))
+
+    // Bike queries include compact CB350RS air-cooled spec grounding.
+    let bikeCtx = BikePromptFormatter.buildEphemeralTurnContext(
+      query: "Is 91 C oil temp too high?",
+      snap: snap,
+      ringBuffer: TelemetryRingBuffer(),
+      recentRides: [],
+      navSnapshot: .inactive
+    )
+    XCTAssertNotNil(bikeCtx)
+    XCTAssertTrue(bikeCtx!.contains("Honda CB350RS"))
+    XCTAssertTrue(bikeCtx!.contains("air-cooled"))
+    XCTAssertTrue(bikeCtx!.contains("60-115 C"))
+
+    // ThinkStreamFilter strips trailing dangling comma/semicolon/colon cutoffs at finish().
+    var filter = ThinkStreamFilter()
+    _ = filter.push("Fuel economy is 32 km/L, oil 91 C, ")
+    _ = filter.finish()
+    XCTAssertEqual(filter.visibleText, "Fuel economy is 32 km/L, oil 91 C")
   }
 }

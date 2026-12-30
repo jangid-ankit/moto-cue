@@ -33,7 +33,7 @@ Entrypoint: `LLMSession.handlePipelineTranscript(...)` → `DeterministicIntentR
 
 ## C. TTS Cue Arbitration
 
-Coordinated across `NavigationStore` (`DeferredNavigationCueSlot`, `NavigationCueFreshness`, `NavigationSpeechPolicy`) and `RideVoiceCoordinator` (`activeNavCueToken`, `alwaysOnTurnID`, `onDemandTurnID`; extends [ADR-007](decisions/007-navigation-arbitration.md)).
+Coordinated across `NavigationStore` (`DeferredNavigationCueSlot`, `NavigationCueFreshness`, `NavigationSpeechPolicy`) and `RideVoiceCoordinator` (`activeNavCueToken`, `alwaysOnTurnID`, `onDemandTurnID`; [ADR-008](decisions/008-navigation-cue-interruption.md)).
 
 | Cue Kind(s) | Priority | Interrupts Assistant? | `maxFreshAgeSec` | `passToleranceM` |
 |---|---:|---|---:|---:|

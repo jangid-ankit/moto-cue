@@ -304,7 +304,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
   private var lastLocation: CLLocation?
   private var pendingOriginFixContinuation: CheckedContinuation<CLLocation?, Never>?
   private var originFixTimeoutTask: Task<Void, Never>?
-  private var pendingDestinationRequest: (destination: RouteWaypoint, label: String?)?
+  private var pendingDestinationRequest: (destination: RouteWaypoint, label: String?, optionsOverride: NavigationOptions?)?
   private var lastUiUpdateAt: Date = .distantPast
   private var lastTrafficRefreshAt: Date?
   private var deferredCueSlot = DeferredNavigationCueSlot()
@@ -574,7 +574,7 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
         return
       }
       if status == .notDetermined {
-        pendingDestinationRequest = (destination: destination, label: label)
+        pendingDestinationRequest = (destination: destination, label: label, optionsOverride: optionsOverride)
         locationManager.requestWhenInUseAuthorization()
         lastError = "Allow Location access when prompted — routing will start automatically."
         return
@@ -991,7 +991,12 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       guard !self.isSimulating else { return }
       if let pending = self.pendingDestinationRequest, !self.isNavigating {
         self.pendingDestinationRequest = nil
-        await self.startNavigation(origin: nil, destination: pending.destination, label: pending.label)
+        await self.startNavigation(
+          origin: nil,
+          destination: pending.destination,
+          label: pending.label,
+          optionsOverride: pending.optionsOverride
+        )
       } else if self.isNavigating {
         self.enableBackgroundLocationIfSupported()
         self.locationManager.startUpdatingLocation()

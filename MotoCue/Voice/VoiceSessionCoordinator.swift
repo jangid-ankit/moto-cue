@@ -143,7 +143,8 @@ final class VoiceSessionCoordinator: @unchecked Sendable {
       pendingActivation = completion
       callKit.start(handleName: "moto-cue")
     case .directDocked:
-      activateDirectForASR(completion: completion)
+      pendingActivation = completion
+      activateDirectForASR()
     }
   }
 
@@ -232,10 +233,13 @@ final class VoiceSessionCoordinator: @unchecked Sendable {
 
     if pipeline == .directDocked && useA2DPForDockedTTS {
       configurePlayAndRecordWithRetry(
-        expectedState: { [weak self] in self != nil && self!.state != .idle && self!.activePipeline == .directDocked },
+        expectedState: { [weak self] in
+          guard let self else { return false }
+          return self.state != .idle && self.state != .ending && self.activePipeline == .directDocked
+        },
         retriesRemaining: 2,
         onSuccess: { [weak self] in
-          guard let self, self.state != .idle else {
+          guard let self, self.state != .idle, self.state != .ending else {
             completion(.failure(Self.makeError(code: "SESSION_IDLE", message: "Turn cancelled during follow-up.")))
             return
           }
@@ -283,22 +287,24 @@ final class VoiceSessionCoordinator: @unchecked Sendable {
 
   // MARK: - Private
 
-  private func activateDirectForASR(completion: @escaping (Result<ResolvedAudioPipeline, Error>) -> Void) {
+  private func activateDirectForASR() {
     configurePlayAndRecordWithRetry(
       expectedState: { [weak self] in self?.state == .activating && self?.activePipeline == .directDocked },
       retriesRemaining: 2,
       onSuccess: { [weak self] in
-        guard let self, self.state == .activating else {
-          completion(.failure(Self.makeError(code: "TURN_CANCELLED", message: "Turn cancelled during activation.")))
-          return
-        }
+        guard let self, self.state == .activating else { return }
+        let completion = self.pendingActivation
+        self.pendingActivation = nil
         self.state = .listening
         self.emitState(reason: "direct_activated")
-        completion(.success(.directDocked))
+        completion?(.success(.directDocked))
       },
       onFailure: { [weak self] error in
-        self?.handleActivationFailure(reason: "direct_activate_failed:\(error.localizedDescription)")
-        completion(.failure(Self.makeError(code: "DIRECT_ACTIVATE_FAILED", message: error.localizedDescription)))
+        guard let self else { return }
+        let completion = self.pendingActivation
+        self.pendingActivation = nil
+        self.handleActivationFailure(reason: "direct_activate_failed:\(error.localizedDescription)")
+        completion?(.failure(Self.makeError(code: "DIRECT_ACTIVATE_FAILED", message: error.localizedDescription)))
       }
     )
   }

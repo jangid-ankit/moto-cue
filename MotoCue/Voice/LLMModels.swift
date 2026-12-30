@@ -348,6 +348,11 @@ struct ThinkStreamFilter {
     if visibleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && inThinkBlock {
       visibleText = Self.unclosedThinkFallback
       finalDelta = Self.unclosedThinkFallback
+    } else {
+      // Strip dangling comma/semicolon/colon cutoffs when generation terminates early at maxTokens.
+      while let last = visibleText.last, ",;: \t\n".contains(last) {
+        visibleText.removeLast()
+      }
     }
     return finalDelta
   }

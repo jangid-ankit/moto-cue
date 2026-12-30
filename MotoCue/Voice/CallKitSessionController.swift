@@ -284,6 +284,9 @@ final class CallKitSessionController: NSObject, CXProviderDelegate {
       // redundant CXEndCallAction that could race with a subsequent call.
       self.provider.reportCall(with: uuid, endedAt: Date(), reason: .failed)
       self.state = .idle
+      if self.lastCallUUID == uuid {
+        self.lastCallUUID = nil
+      }
       self.onFailed?("callkit_activation_timeout")
     }
     activationTimer = work

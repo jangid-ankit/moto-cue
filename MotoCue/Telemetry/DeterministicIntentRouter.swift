@@ -23,6 +23,18 @@ enum DeterministicIntentRouter {
     pattern: "\\b(why|explain|compare|trend|analyze|analyse|advice|should|shall|problem|cause|wrong|weird|history|last ride|previous|recent|past|average|avg|over the last|last (?:\\d+|one|two|three|four|five))\\b"
   )
 
+  private static let trendOrEvaluationRegex = try! NSRegularExpression(
+    pattern: "\\b(growing|rising|falling|dropping|warming|heating|cooling|increasing|decreasing|spiking|climbing|getting hotter|getting colder|going up|going down|rate|change|changing|higher end|lower end|high side|low side|is it okay|is that okay|is it ok|is that ok|is it good|is that good|is it bad|is that bad|is it safe|is that safe|is it normal|is that normal|too high|too low|too fast|too slow|within range|healthy|normal)\\b"
+  )
+
+  private static let pastOrFutureMetricRegex = try! NSRegularExpression(
+    pattern: "\\b(was|were|did|used to|earlier|before|will|would|gonna|going to)\\b"
+  )
+
+  private static let fuelConsumptionOrPlanningRegex = try! NSRegularExpression(
+    pattern: "\\b(burn|burned|burnt|used|use|consume|consumed|spend|spent|need|needed|require|required|was|were|did|will|would|gonna|going to|enough|make it|reach|finish|refuel|fill|trip|route)\\b"
+  )
+
   private static let bikeQueryRegex = try! NSRegularExpression(
     pattern: "\\b(rpm|revs?|speed|fast|slow|throttle|tps|gear|shift|oil|engine|temp|temperature|hot|cold|coolant|iat|intake|map|manifold|pressure|stft|trim|fuel|tank|range|mileage|kmpl|km/l|economy|efficiency|fault|codes?|dtc|dtcs|mil|check engine|diagnostic|diagnostics|obd|ble|ride|riding|trip|distance|covered|ridden|traveled|travelled|cruise|cb350|bike|motorcycle|refuel|refueling)\\b"
   )
@@ -471,8 +483,13 @@ enum DeterministicIntentRouter {
       return nil
     }
 
+    if matches(trendOrEvaluationRegex, in: q) {
+      return nil
+    }
+
     if matches("\\b(rpm|revs?)\\b", in: q),
        words <= 14,
+       !matches(pastOrFutureMetricRegex, in: q),
        !matches("\\b(max|maximum|peak|highest|limit|redline|idle)\\b", in: q)
     {
       let text: String
@@ -486,6 +503,7 @@ enum DeterministicIntentRouter {
 
     if matches("\\b(speed|how fast)\\b", in: q),
        words <= 14,
+       !matches(pastOrFutureMetricRegex, in: q),
        !matches("\\b(max|maximum|top|peak|highest|limit|avg|average)\\b", in: q)
     {
       let text: String
@@ -497,7 +515,10 @@ enum DeterministicIntentRouter {
       return DeterministicAnswer(intent: "speed", text: text)
     }
 
-    if matches("\\b(throttle|tps)\\b", in: q) && words <= 10 {
+    if matches("\\b(throttle|tps)\\b", in: q),
+       words <= 10,
+       !matches(pastOrFutureMetricRegex, in: q)
+    {
       let text: String
       if snap.connected, let tps = l?.throttlePct {
         text = String(format: "Throttle position is %.1f%%.", tps)
@@ -509,7 +530,8 @@ enum DeterministicIntentRouter {
 
     if matches("\\b(oil temp|oil temperature|engine temp|engine temperature|how hot)\\b", in: q),
        words <= 10,
-       !matches("\\b(growing|rising|falling|dropping|warming|heating|cooling|increasing|decreasing|spiking|climbing|getting hotter|getting colder|going up|going down|fast|slow|rate|change|changing)\\b", in: q)
+       !matches(pastOrFutureMetricRegex, in: q),
+       !matches("\\b(fast|slow)\\b", in: q)
     {
       let text: String
       if snap.connected, let oil = l?.oilTempC {
@@ -520,7 +542,10 @@ enum DeterministicIntentRouter {
       return DeterministicAnswer(intent: "oil_temp", text: text)
     }
 
-    if matches("\\b(iat|intake air|intake temp|intake temperature)\\b", in: q) && words <= 10 {
+    if matches("\\b(iat|intake air|intake temp|intake temperature)\\b", in: q),
+       words <= 10,
+       !matches(pastOrFutureMetricRegex, in: q)
+    {
       let text: String
       if snap.connected, let iat = l?.iatC {
         text = String(format: "Intake air temperature is %.0f°C.", iat)
@@ -530,7 +555,10 @@ enum DeterministicIntentRouter {
       return DeterministicAnswer(intent: "iat", text: text)
     }
 
-    if matches("\\b(manifold pressure|intake pressure|map (?:pressure|reading|kpa|sensor))\\b", in: q) && words <= 10 {
+    if matches("\\b(manifold pressure|intake pressure|map (?:pressure|reading|kpa|sensor))\\b", in: q),
+       words <= 10,
+       !matches(pastOrFutureMetricRegex, in: q)
+    {
       let text: String
       if snap.connected, let map = l?.mapKpa {
         text = "Intake manifold pressure is \(Int(map.rounded())) kPa."
@@ -540,7 +568,10 @@ enum DeterministicIntentRouter {
       return DeterministicAnswer(intent: "map", text: text)
     }
 
-    if matches("\\b(range|fuel left|fuel remaining|tank|how much fuel)\\b", in: q) && words <= 10 {
+    if matches("\\b(range|fuel left|fuel remaining|tank|how much fuel)\\b", in: q),
+       words <= 10,
+       !matches(fuelConsumptionOrPlanningRegex, in: q)
+    {
       let rangePart = snap.estRangeKm.map { " Conservative range ~\($0) km (reserve excluded)." } ?? ""
       return DeterministicAnswer(
         intent: "fuel",
@@ -549,7 +580,10 @@ enum DeterministicIntentRouter {
           snap.remainingFuelL, snap.tankCapacityL, rangePart))
     }
 
-    if matches("\\b(mileage|kmpl|km/l|fuel economy|efficiency)\\b", in: q) && words <= 8 {
+    if matches("\\b(mileage|kmpl|km/l|fuel economy|efficiency)\\b", in: q),
+       words <= 8,
+       !matches(pastOrFutureMetricRegex, in: q)
+    {
       var parts: [String] = []
       if let kmpl = l?.kmpl {
         parts.append(String(format: "instant %.1f km/L", kmpl))
@@ -567,7 +601,10 @@ enum DeterministicIntentRouter {
         text: "Not enough live data yet to calculate fuel economy.")
     }
 
-    if matches("\\b(faults?|codes?|dtcs?|errors?|mil|check engine|diagnostic|diagnostics)\\b", in: q) && words <= 12 {
+    if matches("\\b(faults?|codes?|dtcs?|errors?|mil|check engine|diagnostic|diagnostics)\\b", in: q),
+       words <= 12,
+       !matches(pastOrFutureMetricRegex, in: q)
+    {
       guard let milOn = snap.milOn else {
         return DeterministicAnswer(
           intent: "diagnostics",

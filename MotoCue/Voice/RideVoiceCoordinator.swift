@@ -871,6 +871,9 @@ final class RideVoiceCoordinator: ObservableObject {
       sessionCoordinator.endTurn(reason: reason)
     } else {
       stt.setMuted(false)
+      if sessionCoordinator.state != .idle {
+        sessionCoordinator.endTurn(reason: reason)
+      }
     }
   }
 

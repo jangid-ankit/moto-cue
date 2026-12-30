@@ -196,7 +196,7 @@ actor RideStorage {
     }
   }
 
-  func deleteRide(_ summary: RideSummary) -> [RideSummary] {
+  func deleteRide(_ summary: RideSummary) -> [RideSummary]? {
     for csvName in summary.allCsvFileNames {
       let stored = csvName == summary.fileName ? summary.filePath : ""
       if let path = resolveRideFilePath(fileName: csvName, storedPath: stored) {
@@ -216,7 +216,10 @@ actor RideStorage {
         NSLog("[RideStorage] removeItem failed for %@: %@", path, error.localizedDescription)
       }
     }
-    var list = loadRidesIndexUnlocked() ?? []
+    guard var list = loadRidesIndexUnlocked() else {
+      NSLog("[RideStorage] deleteRide refused to overwrite unreadable rides_index.json")
+      return nil
+    }
     list.removeAll { $0.id == summary.id }
     saveRidesIndexUnlocked(list)
     return list

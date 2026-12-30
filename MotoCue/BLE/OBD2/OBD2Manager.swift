@@ -273,7 +273,7 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
   private var reconnecting = false
   private var reconnectAttempt = 0
   private var isPassiveReconnectAttempt = false
-  private var lastDisconnectAt: TimeInterval = 0
+  private var lastDisconnectAt: TimeInterval?
   private var observersRegistered = false
   private var appStateString = "active"
   private var screenAwake = false
@@ -738,7 +738,7 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
     reconnectWork?.cancel()
     let now = ProcessInfo.processInfo.systemUptime
-    let rapidDrop = (now - lastDisconnectAt) < Self.rapidDropWindowSeconds
+    let rapidDrop = lastDisconnectAt.map { (now - $0) < Self.rapidDropWindowSeconds } ?? false
     lastDisconnectAt = now
     let delay = Self.reconnectDelay(rapidDrop: rapidDrop)
     reconnecting = true

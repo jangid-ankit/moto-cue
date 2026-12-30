@@ -144,7 +144,7 @@ struct BluetoothTelemetryView: View {
       Toggle(isOn: $autoRecordRideCSV) {
         VStack(alignment: .leading, spacing: 2) {
           Text("Auto-Record Ride CSV")
-          Text("Starts on OBD2 connect or navigation start.")
+          Text("Starts automatically when real (non-Mock) OBD2 is polling.")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }

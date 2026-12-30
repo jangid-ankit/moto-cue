@@ -662,7 +662,8 @@ struct NavigationEngine: Sendable {
     } else {
       spokenDist = "\(roundMetersForSpeech(Int(distM.rounded()))) meters"
     }
-    let clean = step.instruction.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+    let clean = NavigationInstruction.stripLandmarkClauses(step.instruction)
+      .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
     return "In \(spokenDist), \(clean)\(flyoverHint)."
   }
 

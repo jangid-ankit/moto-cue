@@ -18,7 +18,7 @@ Integrate fuel used and distance trapezoidally while ignoring gaps `> 10 s` (`ma
 ## Alternatives Considered
 
 - Direct MAF / fuel-rate OBD2 PIDs (unavailable / not used on the target CB350RS setup; exact PID scan logs are not stored in this repo).
-- MAP smoothing before estimating `est_fuel_lh` / `est_kmpl` (deferred pending in-helmet post-profiling ride data — see [`ROADMAP.md`](../../ROADMAP.md) P0 #4).
+- MAP smoothing before estimating `est_fuel_lh` / `est_kmpl` (deferred pending in-helmet post-profiling ride data — see [`ROADMAP.md`](../../ROADMAP.md) P0 #3).
 
 ## Consequences
 

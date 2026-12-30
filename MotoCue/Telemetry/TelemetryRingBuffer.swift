@@ -297,6 +297,7 @@ enum BikePromptFormatter {
 
     guard (hasLiveOrRides && (isBikeQuery || windowSec != nil || pastLimit != nil))
       || (hasNav && (isNavQuery || isBikeQuery))
+      || (!hasNav && isNavQuery)
       || (poiContext?.isEmpty == false && isNavQuery)
     else {
       return nil
@@ -306,9 +307,16 @@ enum BikePromptFormatter {
     let wantsBikeBlock = isBikeQuery || windowSec != nil || (!hasNav && snap.connected)
     if hasLiveOrRides && wantsBikeBlock {
       blocks.append(formatLiveSnapshotForPrompt(snap))
+      if isBikeQuery {
+        blocks.append("BIKE SPEC: Honda CB350RS, air-cooled single (no liquid coolant sensor), 15 L tank (2 L reserve). Normal oil temp 60-115 C.")
+      }
+    } else if isBikeQuery {
+      blocks.append("BIKE SPEC: Honda CB350RS, air-cooled single (no liquid coolant sensor), 15 L tank (2 L reserve). Normal oil temp 60-115 C.")
     }
     if let navSnapshot, navSnapshot.active {
       blocks.append(formatNavigationSnapshotForPrompt(navSnapshot))
+    } else if isNavQuery {
+      blocks.append("NAVIGATION: No active navigation route. Do not invent destinations, coordinates, distances, ETAs, or traffic.")
     }
     if let poiContext, !poiContext.isEmpty, (isNavQuery || isBikeQuery) {
       blocks.append(poiContext)

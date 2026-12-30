@@ -26,7 +26,7 @@ final class PhononTTSBackend: TTSGenerating, @unchecked Sendable {
     private var _manager: Any?
     private var _activeSession: Any?
 
-    init(mimiMode: PhononMimiMode = .fp32) {
+    init(mimiMode: PhononMimiMode = .fp16Fused) {
         self.mimiMode = mimiMode
     }
 

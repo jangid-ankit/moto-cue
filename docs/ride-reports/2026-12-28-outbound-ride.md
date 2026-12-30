@@ -56,7 +56,7 @@
 - **Post-fix validation:** **Pending** — no in-helmet ride has run on `3661b30` + `0c1de99` + `9a82785`.
 - **Intentionally deferred:**
   - RMS gate / `engineNoiseCompensation` tuning (blocked on in-helmet mic audio).
-  - MAP smoothing for `est_fuel_lh` / `est_kmpl` (tracked in [`ROADMAP.md`](../../ROADMAP.md) P0 #4).
+  - MAP smoothing for `est_fuel_lh` / `est_kmpl` (tracked in [`ROADMAP.md`](../../ROADMAP.md) P0 #3).
   - Live polling jitter audit on post-P0/P1 `Release` build.
 
 ## 5. Regression Test References

@@ -540,7 +540,7 @@ enum ELMPidParser {
       .filter { line in
         guard !line.isEmpty else { return false }
         let range = NSRange(line.startIndex..<line.endIndex, in: line)
-        return noisePatterns[0].firstMatch(in: line, range: range) == nil
+        return !noisePatterns.contains { $0.firstMatch(in: line, range: range) != nil }
       }
 
     var frames: [(index: Int, hex: String)] = []

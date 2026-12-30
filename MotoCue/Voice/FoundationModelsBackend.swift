@@ -48,6 +48,7 @@ final class FoundationModelsBackend: LLMGenerating, @unchecked Sendable {
   func load(modelPath: String?, config: LLMConfig) async throws -> (loadMs: Double, memDeltaMB: Double, totalMemMB: Double) {
     #if canImport(FoundationModels)
     if #available(iOS 26.0, *) {
+      isCancelled = false
       let memBefore = MemorySampler.currentFootprintMB()
       let t0 = Date()
       let model = SystemLanguageModel.default

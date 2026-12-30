@@ -27,15 +27,15 @@ Intent routing order, ephemeral `turnContext`, and follow-up memory live in [`do
 
 - **Honda CB350RS BTU:** `HondaBTUManager` (`MotoCue.HondaBTU.central`, `HondaCrypto` RSA-1024 + AES-ECB, Keychain `MotoCue.HondaBTU`, `HondaENT` gated by `honda.allowTap`, default `true`). `HondaBTUStore` (`@MainActor`) bridges snapshots/`onShortEntTap`/`onStateTransition`; `simulateEntShortTap()` bypasses `allowTap`.
 - **ELM327 OBD2:** `OBD2Manager` (`MotoCue.OBD2.central`, serial queue `MotoCue.OBD2.serial`) drives `ELM327Session`. Disconnect auto-stops `OBD2RideLogger` CSV.
-- **CSV logging:** `OBD2RideLogger` (`MotoCue.OBD2.csvIO`) computes fuel (`OBDFuelEstimator`), integrates distance/fuel (`maxIntegrationDtMs = 10 s`), buffers up to 500 rows until write succeeds, emits 60 s rollups (logged directly to `RideSessionLogger`, bypassing `@MainActor`), and suffixes reconnects `_2.csv`.
+- **CSV logging:** `OBD2RideLogger` (`MotoCue.OBD2.csvIO`) computes fuel (`OBDFuelEstimator`), integrates distance/fuel (`maxIntegrationDtMs = 10 s`), buffers up to 500 rows until write succeeds, emits 60 s rollups (logged directly to `RideSessionLogger`, bypassing `@MainActor`), and suffixes collisions `_1`, `_2`, … (reconnect segments with `fileStemOverride` start at `_2.csv`).
 - **Live store & fuel:** `TelemetryStore` (`@MainActor`) handles Mock Ride (`~5 Hz`, ignored by `Auto-Record Ride CSV`), `TelemetryRingBuffer` (1,500 samples), `TripStatsAccumulator`, and `TelemetryDisplayClock`. `OBDFuelEstimator` supports `ols` (default) and `speed-density`; conservative range excludes reserve (`2.0 L` of `15.0 L`) × `0.85` ([ADR-006](docs/decisions/006-fuel-estimation.md)).
 
 ## 4. Navigation & POIs
 
-- **`NavigationStore` (`@MainActor`):** `CLLocationManager`, `routeGeneration` guard, `10-min` POI cache, `12-min` moving traffic refresh (uses non-`@Published` `latestEffectiveSpeedKmh`), `DeferredNavigationCueSlot` (`20 s` TTL), `SimulatedGPSDriver`.
+- **`NavigationStore` (`@MainActor`):** `CLLocationManager`, `routeGeneration` guard, `10-min` POI cache, optional `12-min` moving traffic refresh (default `false`; uses non-`@Published` `latestEffectiveSpeedKmh`), `DeferredNavigationCueSlot` (`20 s` TTL), `SimulatedGPSDriver`.
 - **`NavigationEngine` (non-`@MainActor`):** dead reckoning (ECU speed), off-route debounce (`65 m` / `8 s`, `30 s` cooldown, `15 s` on-route reset), `10 s` alternate window, cue scheduling over `RouteGeometry` / `IndexedRoute` / `PolylineDecoder`.
 - **REST clients (direct `URLSession`, injectable `dataLoader` for tests):** `GoogleRoutesClient` (Routes v2 `TWO_WHEELER`) + `GooglePlacesClient` (Places New, `en-IN`, `includedRegionCodes: ["IN"]`, `travelMode: "DRIVE"`). Shared key in Keychain `MotoCue.Navigation` (fallback `Config/Local.xcconfig`).
-- **`RoutePOIClassifier`:** classifies `aheadOpen`/`aheadClosed`/`passed`, detours, spoken answers, and prompt blocks. Cue arbitration: [`docs/FLOWS.md`](docs/FLOWS.md) §C & [ADR-007](docs/decisions/007-navigation-arbitration.md).
+- **`RoutePOIClassifier`:** classifies `aheadOpen`/`aheadClosed`/`passed`, detours, spoken answers, and prompt blocks. Cue arbitration: [`docs/FLOWS.md`](docs/FLOWS.md) §C & [ADR-008](docs/decisions/008-navigation-cue-interruption.md).
 
 ## 5. SwiftUI Isolation & Concurrency
 
@@ -51,6 +51,6 @@ Intent routing order, ephemeral `turnContext`, and follow-up memory live in [`do
 | `Documents/motocue/{rides_index,app_state}.json` | Summaries, tank state, last adapter | `RideStorage` actor |
 | `Documents/Models/*.gguf` | Downloaded LFM3 weights | `LiquidAI/LFM3-1.7B-GGUF` |
 | Keychain `MotoCue.HondaBTU` / `MotoCue.Navigation` | Honda pairing / Google API key | Separate services; never rename `HondaBTU` |
-| `UserDefaults` | Voice/compute prefs, prompt + migration version, `autoRecordRideCSV`, `honda.allowTap`, appearance | Non-sensitive |
+| `UserDefaults` | `motocue.*` (auto-record, fuel model), `lab.*` (STT/LLM/TTS/auto-load), `ntq.voice.*` (ride-voice prefs), `honda.*`/`obd2.*`, `ui.*` | Non-sensitive; `ntq.voice.*`/`lab.*` retained for upgrade continuity |
 
 **Dependencies:** SwiftPM `MoonshineVoice` (`0.1.6`), `FluidAudio` (`0.18.8`); gitignored `Frameworks/llama.xcframework` (`b13721` via `./scripts/setup-llama.sh`); runtime models `small-streaming-en`, `LFM3-1.7B-GGUF`, `Phonon 31m`; Google Routes v2 + Places (New) REST.

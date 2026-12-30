@@ -13,7 +13,7 @@ Read only `AGENTS.md` and [`STATE.md`](STATE.md) at session start (`git status -
 |---|---|
 | General / architecture | [`ARCHITECTURE.md`](ARCHITECTURE.md) (+ relevant ADR in `docs/decisions/`) |
 | Voice pipeline | [`ARCHITECTURE.md`](ARCHITECTURE.md) + [`docs/FLOWS.md`](docs/FLOWS.md) + ADRs [`002`](docs/decisions/002-ephemeral-context.md)/[`003`](docs/decisions/003-background-compute.md)/[`004`](docs/decisions/004-audio-ownership.md) |
-| ENT / nav / background | [`docs/FLOWS.md`](docs/FLOWS.md) §A / §B–§C + [ADR-007](docs/decisions/007-navigation-arbitration.md) / §D + [ADR-003](docs/decisions/003-background-compute.md) |
+| ENT / nav / background | [`docs/FLOWS.md`](docs/FLOWS.md) §A / §B–§C + [ADR-008](docs/decisions/008-navigation-cue-interruption.md) / §D + [ADR-003](docs/decisions/003-background-compute.md) |
 | Telemetry / fuel | [`ARCHITECTURE.md`](ARCHITECTURE.md) + [ADR-005](docs/decisions/005-telemetry-isolation.md) / [ADR-006](docs/decisions/006-fuel-estimation.md) |
 | UI-only | Target files under `MotoCue/UI/` |
 | Build / signing / profiling | [`DEV.md`](DEV.md) / [`docs/benchmarks/2026-12-28-power-profiling.md`](docs/benchmarks/2026-12-28-power-profiling.md) |
@@ -28,7 +28,7 @@ Read only `AGENTS.md` and [`STATE.md`](STATE.md) at session start (`git status -
 3. **Shared `BackgroundTaskLease`:** Acquire synchronously on real background/lock (not `.inactive`); hold until `!isLoading && !isSwitchingCompute && pendingRuntimeAction == nil`; check `pendingRuntimeAction` before `prewarm()`.
 4. **`GGML_METAL_NO_RESIDENCY=1`:** Keep set before `llama_backend_init()` in `LlamaLFM3Backend.swift` ([ADR-003](docs/decisions/003-background-compute.md)).
 5. **Audio ownership & locks:** In `ENT On-Demand`, `VoiceSessionCoordinator` owns `AVAudioSession` (`configureAudioSession: false` to `STTSession`/`TTSSession`). Keep `StreamingAudioPlayer` auto-recovery scoped to `configureAudioSession == true`, and never call `engine.inputNode.removeTap(onBus: 0)` while holding `self.lock` ([ADR-004](docs/decisions/004-audio-ownership.md)).
-6. **Nav TTS ownership:** Guard `speakProactiveNavigationCue` with `activeNavCueToken` ([`docs/FLOWS.md`](docs/FLOWS.md) §C, [ADR-007](docs/decisions/007-navigation-arbitration.md)).
+6. **Nav TTS ownership:** Guard `speakProactiveNavigationCue` with `activeNavCueToken` ([`docs/FLOWS.md`](docs/FLOWS.md) §C, [ADR-008](docs/decisions/008-navigation-cue-interruption.md)).
 7. **SwiftUI isolation:** Keep 5 Hz telemetry (`TelemetryDisplayClock`), `MicMeterState`, and visibility-gated nav updates off root `@Published` graphs ([ADR-005](docs/decisions/005-telemetry-isolation.md)).
 8. **Moonshine ORT:** Keep `MOONSHINE_ORT_SINGLE_THREAD=1` in `STTSession.swift`.
 9. **Keychain & CB restoration IDs:** Never rename `MotoCue.HondaBTU`, `MotoCue.HondaBTU.central`, or `MotoCue.OBD2.central`. Cold launch stays `Off` unless CB state restoration wakes the app.

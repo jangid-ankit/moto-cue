@@ -368,21 +368,29 @@ struct NavigationInstruction: Codable, Equatable, Sendable {
     minutes == 1 ? "1 minute" : "\(minutes) minutes"
   }
 
-  /// Strips verbose trailing "Pass by ..." landmark clauses when over budget and cuts on a word boundary.
-  static func truncateCleanly(_ raw: String, maxChars: Int) -> String {
-    let trimmed = raw
+  /// Strips verbose trailing "Pass by ..." landmark clauses unconditionally so spoken cues stay crisp.
+  static func stripLandmarkClauses(_ raw: String) -> String {
+    let normalized = raw
       .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    guard maxChars > 0, trimmed.count > maxChars else { return trimmed }
-
-    var candidate = trimmed
-    if let passRange = candidate.range(of: " Pass by ", options: [.caseInsensitive]) {
-      let stripped = String(candidate[..<passRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !normalized.isEmpty else { return normalized }
+    if let passRange = normalized.range(
+      of: "(?:[,.\\-–]\\s+)?Pass by\\b",
+      options: [.regularExpression, .caseInsensitive]
+    ) {
+      let stripped = String(normalized[..<passRange.lowerBound])
+        .trimmingCharacters(in: CharacterSet(charactersIn: " ,.;:-–/"))
       if !stripped.isEmpty {
-        candidate = stripped
+        return stripped
       }
     }
-    guard candidate.count > maxChars else { return candidate }
+    return normalized
+  }
+
+  /// Strips verbose trailing "Pass by ..." landmark clauses and cuts on a word boundary when over budget.
+  static func truncateCleanly(_ raw: String, maxChars: Int) -> String {
+    let candidate = stripLandmarkClauses(raw)
+    guard maxChars > 0, candidate.count > maxChars else { return candidate }
 
     let prefixSlice = candidate.prefix(maxChars)
     if let lastSpace = prefixSlice.lastIndex(where: { $0 == " " || $0 == "/" }) {

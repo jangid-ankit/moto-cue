@@ -359,8 +359,9 @@ final class TelemetryStore: ObservableObject {
 
   func deleteRide(_ ride: RideSummary) {
     Task {
-      let updated = await storage.deleteRide(ride)
-      rides = updated
+      if let updated = await storage.deleteRide(ride) {
+        rides = updated
+      }
     }
   }
 

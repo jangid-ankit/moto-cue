@@ -1051,6 +1051,33 @@ final class NavigationTests: XCTestCase {
     XCTAssertTrue(formatted.contains("nextDistM is meters"))
     XCTAssertTrue(formatted.contains("remKm and jamAheadKm are kilometers"))
   }
+
+  func testStripLandmarkClausesAndPlaceDetailsPathEncoding() throws {
+    // Strips short "Pass by ..." suffixes unconditionally, including comma/period variants.
+    XCTAssertEqual(
+      NavigationInstruction.stripLandmarkClauses("Turn left onto MG Rd Pass by Empire Restaurant"),
+      "Turn left onto MG Rd"
+    )
+    XCTAssertEqual(
+      NavigationInstruction.stripLandmarkClauses("Continue straight, pass by HDFC Bank ATM (on the right)."),
+      "Continue straight"
+    )
+    XCTAssertEqual(
+      NavigationInstruction.stripLandmarkClauses("Take the ramp onto Western Express Hwy"),
+      "Take the ramp onto Western Express Hwy"
+    )
+
+    // Strict path-segment percent encoding escapes '/', '?', '#', and '%'.
+    let client = GooglePlacesClient(apiKeyLoader: { "TEST_KEY" }, bundleIdentifier: "com.ankit.motocue")
+    let req = try client.buildPlaceDetailsURLRequest(
+      placeId: "ChIJ/test?a=1#frag%20",
+      sessionToken: "tok",
+      apiKey: "TEST_KEY"
+    )
+    let rawURL = try XCTUnwrap(req.url?.absoluteString)
+    XCTAssertTrue(rawURL.contains("ChIJ%2Ftest%3Fa=1%23frag%2520"))
+    XCTAssertFalse(rawURL.contains("ChIJ/test"))
+  }
 }
 
 private final class LockBox<Value>: @unchecked Sendable {

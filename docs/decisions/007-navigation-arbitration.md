@@ -1,6 +1,6 @@
 # ADR-007 — Navigation Speech Arbitration
 
-Status: Accepted
+Status: Superseded by [ADR-008](008-navigation-cue-interruption.md)
 Date: 2026-12-27
 
 ## Context

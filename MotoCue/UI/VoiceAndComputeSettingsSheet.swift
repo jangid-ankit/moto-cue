@@ -154,7 +154,7 @@ struct VoiceAndComputeSettingsSheet: View {
       Toggle(isOn: $autoRecordRideCSV) {
         VStack(alignment: .leading, spacing: 2) {
           Text("Auto-Record Ride CSV")
-          Text("Starts logging automatically when OBD2 begins polling or navigation starts.")
+          Text("Starts automatically when real (non-Mock) OBD2 is polling, including when navigation starts.")
             .font(.caption2)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

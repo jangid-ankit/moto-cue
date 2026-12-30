@@ -816,16 +816,20 @@ final class LLMSession: ObservableObject {
     }
 
     // Standard LFM3 / FM path with ephemeral bike telemetry + compact nav JSON + optional POI context
-    let turnContext = telemetry.flatMap { store in
-      BikePromptFormatter.buildEphemeralTurnContext(
-        query: trimmed,
-        snap: store.liveSnapshot,
-        ringBuffer: store.ringBuffer,
-        recentRides: store.rides,
-        navSnapshot: navigation?.currentSnapshot,
-        poiContext: dynamicPOIContext ?? navigation?.currentPOIPromptBlock(),
-        priorQueries: conversationHistory.map(\.user))
-    }
+    let fallbackSnap = LiveContextSnapshot(
+      connected: false, riding: false, fuelModel: .ols, latest: nil,
+      remainingFuelL: 0, tankCapacityL: 15.0, estRangeKm: nil,
+      rideDistanceKm: 0, rideFuelUsedL: 0, rideDurationSec: 0,
+      rideAvgKmpl: nil, rideAvgRpm: nil, milOn: nil, dtcCount: nil, milDistanceKm: nil, sweepHz: 0
+    )
+    let turnContext = BikePromptFormatter.buildEphemeralTurnContext(
+      query: trimmed,
+      snap: telemetry?.liveSnapshot ?? fallbackSnap,
+      ringBuffer: telemetry?.ringBuffer ?? TelemetryRingBuffer(),
+      recentRides: telemetry?.rides ?? [],
+      navSnapshot: navigation?.currentSnapshot,
+      poiContext: dynamicPOIContext ?? navigation?.currentPOIPromptBlock(),
+      priorQueries: conversationHistory.map(\.user))
 
     let chunkerBox = PhraseChunkerBox()
     let activeTTS = liveTTS
