@@ -6,12 +6,14 @@ Updated: 2026-12-30 · Branch: `main` after merge · Walkthrough source: `828219
 
 - Pure-Swift iOS `17.0+` (`com.ankit.neurotorq`) on physical iPhone 16 (`A18`, iOS `27.3.1`).
 - **Build/install:** `./scripts/dev.sh verify` passed (59 SF Symbols OK, `llama.xcframework` `ios-arm64` verified, **signed `Release` installed**).
-- **Tests:** **53/53 XCTests** passed in `0.199 s` (`HondaBTUTests` 9, `NavigationTests` 14, `OBD2ManagerTests` 9, `TelemetryAndVoicePolicyTests` 21).
+- **Tests:** **53/53 XCTests** passed in `0.180 s` (`HondaBTUTests` 9, `NavigationTests` 14, `OBD2ManagerTests` 9, `TelemetryAndVoicePolicyTests` 21).
+- **Follow-up & CallKit watchdog:** Decoupled `RideVoiceCoordinator.maxFollowUpTurns = 10` from sliding `ConversationHistoryBuffer(maxTurns: 4)`; added `CallKitSessionController.renewMaxCallTimer()` (with pure `canRenewMaxCallTimer(state:)`) invoked from `VoiceSessionCoordinator.prepareForFollowUp` for `.callKitHFP`; updated `docs/FLOWS.md` §B and `TelemetryAndVoicePolicyTests`.
 - **Committed (`bf08842`):** Unified `ride_*.jsonl` logging (`RideSessionLogger`), Mock Ride CSV recording, locked-CPU `offload_kqv`/`op_offload` fix, Ride 1/2 reliability fixes (off-MainActor nav audio & direct `telemetry_rollup`, CallKit error-7 cleanup + `2.0 s` end watchdog + `90.0 s` max call backstop + orphan cleanup, `'!int'` retry, background-fresh `latestEffectiveSpeedKmh`, `honda_event` dedup, `llm_n_gpu_runtime: 0` when unloaded, off-route tuning, `NAME_CHANGE`, singular `"1 minute"`, clean truncation, ETA-vs-`"Clinic"`, unit legend, prompt v2), and **ENT-scoped follow-up memory** (`maxTurns=4`, `history_turns` in `voice_turn`).
 
 ## Unverified / Open
 
-- **Post-`bf08842` live motorcycle ride pending:** Prior Ride 1/2 validated locked CPU LLM (`n_gpu_runtime: 0`, 0 `llama_process (-3)`, avg `29.1–29.5 tok/s`, nominal thermal), but exposed `@MainActor`/ENT freeze (Ride 2 Seg 1, no `.ips`) and 4-min stuck CallKit + error 7 + `'!int'` (Ride 1). None of the `bf08842` fixes or follow-up memory are yet verified on a real ride.
+- **2026-12-29 short docked ride (`ride_1798562326736`):** Clean stability (0 CallKit error 7, 0 `'!int'`, nominal thermal, `32.3–36.2 tok/s` Metal, `history_turns` `0→1→2→3→4` then reset on next ENT). Both auto follow-up sessions hit the prior `maxFollowUpTurns = 4` cap (`50.2 s` and `74.6 s`). Side issues logged for later: max-RPM LLM answer `1262` vs actual `2898` (`seq 60`), `"fuel did I burn/use"` hit `Fast-Path (fuel)` reporting remaining fuel (`seq 59`/`61`), and `"destination as home"` fell through to LLM hallucination (`seq 74`).
+- **Pending live validation:** Long **Release** motorcycle ride for `bf08842` locked-screen/CallKit fixes + new `maxFollowUpTurns = 10` and per-turn CallKit watchdog renewal.
 - **Profiling gaps:** `S3a`, `S4a`, `S4b` un-rerun post-P0/P1; `S6` unplugged soak not run ([`docs/benchmarks/2026-12-28-power-profiling.md`](docs/benchmarks/2026-12-28-power-profiling.md)).
 - **Known debt:** Swift 6 `lock()`/`unlock()` warnings in `MoonshineTTSBackend.swift` / `PhononTTSBackend.swift`; uncapped session history arrays; non-streaming CSV tail reads ([`ROADMAP.md`](ROADMAP.md)).
 - **Privacy:** `ride_*.jsonl` omits raw `lat`/`lon`, but cue/dest/transcript text can reveal location—never commit.
@@ -28,4 +30,4 @@ Updated: 2026-12-30 · Branch: `main` after merge · Walkthrough source: `828219
 
 ## Last Session Handoff
 
-Generated the local [Archify walkthrough](.archify/architecture-neurotorq-20261229-205240/neurotorq.html) for `8282193`. Checked the diagram, Story playback and seeking in Chrome. Source references are local because the checkout has no remote. No app changes or rebuild. Last verified install remains **Release** at `bf08842` (53/53 tests). Live ride and log audit remain pending.
+Diagnosed the 2026-12-29 short ride auto follow-up cutoff as the prior `maxFollowUpTurns = 4` cap (`seq 57–62`, `seq 65–72`). Raised `RideVoiceCoordinator.maxFollowUpTurns` to `10` while keeping the `4`-turn sliding `ConversationHistoryBuffer`, added per-turn CallKit `90.0 s` watchdog renewal (`renewMaxCallTimer()` in `prepareForFollowUp`), updated `docs/FLOWS.md` and `TelemetryAndVoicePolicyTests`. Verified via `./scripts/dev.sh verify` (53/53 XCTests, signed **Release** installed). Live multi-turn (>5) and long locked-screen rides remain pending.

@@ -251,6 +251,9 @@ final class VoiceSessionCoordinator: @unchecked Sendable {
       return
     }
 
+    if pipeline == .callKitHFP {
+      callKit.renewMaxCallTimer()
+    }
     state = .listening
     emitState(reason: "followup_listening")
     completion(.success(()))

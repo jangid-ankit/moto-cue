@@ -45,6 +45,11 @@ final class CallKitSessionController: NSObject, CXProviderDelegate {
     !alreadyRetried && isMaximumCallGroupsError(error)
   }
 
+  static func canRenewMaxCallTimer(state: State) -> Bool {
+    if case .active = state { return true }
+    return false
+  }
+
   static func shouldTerminateOrphanedCalls(
     localStateIsIdle: Bool,
     observedCallCount: Int,
@@ -307,6 +312,13 @@ final class CallKitSessionController: NSObject, CXProviderDelegate {
   private func cancelEndWatchdog() {
     endWatchdogTimer?.cancel()
     endWatchdogTimer = nil
+  }
+
+  /// Renews the stuck-call watchdog for another `maxCallDuration` when a new follow-up turn starts.
+  func renewMaxCallTimer() {
+    dispatchPrecondition(condition: .onQueue(.main))
+    guard case .active(let uuid) = state else { return }
+    startMaxCallTimer(for: uuid)
   }
 
   private func startMaxCallTimer(for uuid: UUID) {

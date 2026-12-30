@@ -282,7 +282,7 @@ final class RideVoiceCoordinator: ObservableObject {
   private static let noSpeechTimeoutSeconds: Double = 8.0
   private static let followUpAcousticTailNs: UInt64 = 250_000_000
   private static let maxSpeechTimeoutSeconds: Double = 25.0
-  private static let maxFollowUpTurns: Int = ConversationHistoryBuffer.defaultMaxTurns
+  static let maxFollowUpTurns: Int = 10
   static let metalSwitchPromptDurationSec: TimeInterval = 5.0
 
   init(
@@ -681,7 +681,7 @@ final class RideVoiceCoordinator: ObservableObject {
     var endReason = "done"
     // Session-scoped follow-up memory: lives only for this ENT turn + its 8 s follow-ups,
     // and is destroyed automatically on timeout, cancel, filler exit, nav preemption, or disconnect.
-    var sessionHistory = ConversationHistoryBuffer(maxTurns: Self.maxFollowUpTurns)
+    var sessionHistory = ConversationHistoryBuffer(maxTurns: ConversationHistoryBuffer.defaultMaxTurns)
 
     while onDemandTurnID == turnID && !Task.isCancelled && isRideVoiceArmed && ridePhase != .waitingBikeReconnect {
       if isFollowUp {

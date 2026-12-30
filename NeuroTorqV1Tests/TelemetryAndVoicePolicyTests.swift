@@ -939,6 +939,13 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
 
     XCTAssertEqual(CallKitSessionController.endTimeout, 2.0)
     XCTAssertEqual(CallKitSessionController.maxCallDuration, 90.0)
+    let callID = UUID()
+    XCTAssertFalse(CallKitSessionController.canRenewMaxCallTimer(state: .idle))
+    XCTAssertFalse(CallKitSessionController.canRenewMaxCallTimer(state: .activating(callID)))
+    XCTAssertTrue(CallKitSessionController.canRenewMaxCallTimer(state: .active(callID)))
+    XCTAssertFalse(CallKitSessionController.canRenewMaxCallTimer(state: .ending(callID)))
+    XCTAssertEqual(RideVoiceCoordinator.maxFollowUpTurns, 10)
+    XCTAssertEqual(ConversationHistoryBuffer.defaultMaxTurns, 4)
     XCTAssertTrue(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 1, hasLastCallUUID: false))
     XCTAssertTrue(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 0, hasLastCallUUID: true))
     XCTAssertFalse(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 0, hasLastCallUUID: false))
