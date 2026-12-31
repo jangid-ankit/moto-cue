@@ -25,10 +25,10 @@ Intent routing order, ephemeral `turnContext`, and follow-up memory live in [`do
 
 ## 3. BLE, Telemetry & Fuel
 
-- **Honda CB350RS BTU:** `HondaBTUManager` (`MotoCue.HondaBTU.central`, `HondaCrypto` RSA-1024 + AES-ECB, Keychain `MotoCue.HondaBTU`, `HondaENT` gated by `honda.allowTap`, default `true`). `HondaBTUStore` (`@MainActor`) bridges snapshots/`onShortEntTap`/`onStateTransition`; `simulateEntShortTap()` bypasses `allowTap`.
+- **Honda CB350RS BTU:** `HondaBTUManager` (`MotoCue.HondaBTU.central`, `HondaCrypto` RSA-1024 + AES-ECB, Keychain `MotoCue.HondaBTU`, `HondaButton`/`HondaButtonTracker` auto-registering `ENT=4`, `Up=1`, `Down=2`, `Back=3`; `1/2/3` optional w/ `1.5 s` timeout, debounced once per tap, `honda.allowTap` default `true`). `HondaBTUStore` (`@MainActor`) bridges snapshots/`onShortEntTap`/`onButtonTap`/`onStateTransition` plus parked diagnostics probe/trace helpers (`BikeDiagnosticsSheet`). `simulateEntShortTap()` bypasses `allowTap`.
 - **ELM327 OBD2:** `OBD2Manager` (`MotoCue.OBD2.central`, serial queue `MotoCue.OBD2.serial`) drives `ELM327Session`. Disconnect auto-stops `OBD2RideLogger` CSV.
-- **CSV logging:** `OBD2RideLogger` (`MotoCue.OBD2.csvIO`) computes fuel (`OBDFuelEstimator`), integrates distance/fuel (`maxIntegrationDtMs = 10 s`), buffers up to 500 rows until write succeeds, emits 60 s rollups (logged directly to `RideSessionLogger`, bypassing `@MainActor`), and suffixes collisions `_1`, `_2`, … (reconnect segments with `fileStemOverride` start at `_2.csv`).
-- **Live store & fuel:** `TelemetryStore` (`@MainActor`) handles Mock Ride (`~5 Hz`, ignored by `Auto-Record Ride CSV`), `TelemetryRingBuffer` (1,500 samples), `TripStatsAccumulator`, and `TelemetryDisplayClock`. `OBDFuelEstimator` supports `ols` (default) and `speed-density`; conservative range excludes reserve (`2.0 L` of `15.0 L`) × `0.85` ([ADR-006](docs/decisions/006-fuel-estimation.md)).
+- **CSV logging:** `OBD2RideLogger` (`MotoCue.OBD2.csvIO`) computes fuel (`OBDFuelEstimator`), integrates distance/fuel (`maxIntegrationDtMs = 10 s`), buffers up to 500 rows until write succeeds, emits 60 s rollups (incl. avg/max throttle, logged directly to `RideSessionLogger`, bypassing `@MainActor`), and suffixes collisions `_1`, `_2`, … (reconnect segments with `fileStemOverride` start at `_2.csv`).
+- **Live store, profiles & fuel:** `TelemetryStore` (`@MainActor`) handles Mock Ride (`~5 Hz`, ignored by `Auto-Record Ride CSV`), `TelemetryRingBuffer` (1,500 samples), `TripStatsAccumulator`, `RideTelemetryAccumulator` (decoupled from CSV; survives brief BLE auto-reconnects), `TelemetryDisplayClock`, and `BikeProfile`/`BikeProfileCatalog`/`BikeRangeEvaluator` (default `.cb350rs`, backing `OBDFuelEstimator`, `ConsoleClusterMath`, and `BikeProfileEditorSheet`). `OBDFuelEstimator` supports `ols` (default) and `speed-density`; conservative range excludes reserve (`2.0 L` of `15.0 L`) × `0.85` ([ADR-006](docs/decisions/006-fuel-estimation.md)).
 
 ## 4. Navigation & POIs
 
@@ -48,7 +48,7 @@ Intent routing order, ephemeral `turnContext`, and follow-up memory live in [`do
 |---|---|---|
 | `Documents/motocue/rides/*.csv` | OBD2 telemetry (`_2.csv` on reconnect) | File sharing ON; never commit |
 | `Documents/motocue/rides/*.jsonl` | Unified event logs (`session_start`/`end`, `csv_bound`, `device_health`, `telemetry_rollup`, `voice_turn` w/ `history_turns`, `nav_event`, `nav_cue`, `compute_switch`, `honda_event`, redacted `error`) | Write-through; omits raw `lat`/`lon` but text reveals location—never commit |
-| `Documents/motocue/{rides_index,app_state}.json` | Summaries, tank state, last adapter | `RideStorage` actor |
+| `Documents/motocue/{rides_index,app_state}.json` | Summaries, tank state, last adapter, active/custom bike profiles | `RideStorage` actor |
 | `Documents/Models/*.gguf` | Downloaded LFM3 weights | `LiquidAI/LFM3-1.7B-GGUF` |
 | Keychain `MotoCue.HondaBTU` / `MotoCue.Navigation` / `MotoCue.Spotify` | Honda pairing / Google API key / Spotify Client ID + OAuth tokens | Separate services; never rename `HondaBTU` |
 | `UserDefaults` | `motocue.*` (auto-record, fuel model), `lab.*` (STT/LLM/TTS/auto-load), `ntq.voice.*` (ride-voice prefs), `honda.*`/`obd2.*`, `ui.*` | Non-sensitive; `ntq.voice.*`/`lab.*` retained for upgrade continuity |

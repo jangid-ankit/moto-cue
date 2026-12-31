@@ -21,6 +21,7 @@ Setup, signing, commands, profiling, and troubleshooting. Agent rules/invariants
 4. **Spotify Web API (optional, Premium required for playback control):**
    - Create an app in the Spotify Developer Dashboard (Web API only, Personal tier allows your account + up to 5 test users), add Redirect URI `motocue://spotify-callback`, and paste the **Client ID** under **Voice & Compute → Spotify Voice Control** (stored in Keychain `MotoCue.Spotify`; OAuth PKCE needs no Client Secret).
    - Scopes: `user-read-playback-state`, `user-modify-playback-state`, `user-read-currently-playing`, `playlist-read-private`, `playlist-read-collaborative`. Users upgrading from Phase 1 must **Disconnect → Connect Spotify** once to grant playlist scopes (otherwise `GET /v1/me/playlists` returns `HTTP 403 insufficient client scope`).
+   - Playlists are paginated up to `200` from `/v1/me/playlists` (only saved/followed library playlists appear; save/follow public Spotify editorial playlists to switch to them by voice).
    - iPhone does not support remote Spotify volume (`supports_volume: false`). Start playback in Spotify once before invoking commands so an active device exists.
 5. **Permissions (`Info.plist`):** Bluetooth (`Always`/`Peripheral`), Location (`When In Use`/`Always`), Mic; background modes `bluetooth-central`, `audio`, `voip`, `location`; `UIFileSharingEnabled = YES`.
 
@@ -46,10 +47,10 @@ Use [`scripts/dev.sh`](scripts/dev.sh) (set `MOTOCUE_UDID=<UDID>` if multiple ph
 
 ### Versioning & Ride Log Traceability
 
-- `MARKETING_VERSION` (`CFBundleShortVersionString`) uses SemVer (`0.9.0` until real-bike `Release` soak passes, then `1.0.0`).
+- `MARKETING_VERSION` (`CFBundleShortVersionString`) uses SemVer (`0.10.0`, staying `< 1.0.0` until real-bike `Release` soak passes).
 - `scripts/dev.sh` writes `CURRENT_PROJECT_VERSION` (`git rev-list --count HEAD`) and `GIT_COMMIT_SHA` (`git rev-parse --short HEAD`, `-dirty` when uncommitted) into gitignored `Config/BuildVersion.xcconfig` (included only by the `MotoCue` target via `Config/Secrets.xcconfig`, which defaults `CURRENT_PROJECT_VERSION = 1` for clean checkouts). This avoids global `xcodebuild` CLI overrides that invalidate `FluidAudio`/`MoonshineVoice` Release caches.
-- `ride_*.jsonl` `session_start` records `app_version`, `build_number`, `git_sha`, and `app_build` (`"0.9.0 (30, f9f4cbd)"`).
-- Tag ride/release commits with annotated `vMAJOR.MINOR.PATCH` tags (e.g., `git tag -a v0.9.0 -m "..."`).
+- `ride_*.jsonl` `session_start` records `app_version`, `build_number`, `git_sha`, and `app_build` (`"0.10.0 (39, 461130b)"`).
+- Tag ride/release commits with annotated `vMAJOR.MINOR.PATCH` tags (e.g., `git tag -a v0.10.0 -m "..."`).
 
 ## 4. Google REST Request Constraints
 

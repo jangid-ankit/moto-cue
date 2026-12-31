@@ -4,8 +4,9 @@ Pure-Swift iOS motorcycle riding voice assistant combining offline on-device voi
 
 ## Core Capabilities
 
-- **On-device voice assistant:** Streaming speech-to-text, deterministic `<1 ms` telemetry/navigation fast-path routing, local LLM inference with ephemeral context, and Neural Engine speech synthesis.
-- **Native bike integration:** Honda CB350RS handlebar `ENT` switch control and ELM327 BLE OBD2 polling with background-safe CSV ride logging and fuel/range estimation.
+- **On-device voice assistant:** Streaming speech-to-text, deterministic `<1 ms` telemetry/navigation/Spotify fast-path routing, local LLM inference with ephemeral context, and Neural Engine speech synthesis.
+- **Native bike integration:** Honda CB350RS 4-button handlebar controls (`ENT`, `Up`, `Down`, `Back`), ELM327 BLE OBD2 polling with background-safe CSV ride logging, ride-aggregated telemetry, configurable per-bike operating ranges, and fuel/range estimation.
+- **Spotify voice & handlebar control:** OAuth PKCE Web API playback control, transport/shuffle/repeat/volume, saved-playlist switching (`Fast-Path · Silent` with preserved chat trail), and dynamic STT keyterms.
 - **Two-wheeler navigation:** Google Routes v2 (`TWO_WHEELER`) routing, Places API (New) autocomplete and along-route search, proactive spoken cue arbitration, and a landscape instrument cluster.
 
 ## Technology Stack
