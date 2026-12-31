@@ -425,11 +425,11 @@ private struct ConsoleTopControlsView: View {
       .buttonStyle(.plain)
 
       let theme = AppTheme.make(for: colorScheme)
-      let logDisabled = (!connected || isMock) && !isRecording
+      let logDisabled = !connected && !isRecording
       Button {
         if isRecording {
           telemetry.stopRideRecording()
-        } else if connected && !isMock {
+        } else if connected {
           telemetry.startRideRecording()
         }
       } label: {

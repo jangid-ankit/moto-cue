@@ -81,11 +81,6 @@ final class BackgroundTaskLease: @unchecked Sendable {
   }
 }
 
-private enum PendingRuntimeAction: Equatable, Sendable {
-  case switchGpuLayers(Int32, reason: String)
-  case unloadIdle(reason: String)
-}
-
 @MainActor
 final class LLMSession: ObservableObject {
   @Published var selectedBackend: LLMBackendKind = .llamaLFM3Q4_0 {
@@ -168,7 +163,7 @@ final class LLMSession: ObservableObject {
 
   let downloader = GGUFDownloader()
   private var backend: (any LLMGenerating)?
-  private var pendingRuntimeAction: PendingRuntimeAction?
+  private var runtimeCoalescer = LLMRuntimeCoalescer()
   private var backgroundLease: BackgroundTaskLease?
   private var currentTurnAccumulatedText: String = ""
   private var activeTurnID: UUID?
@@ -201,7 +196,10 @@ final class LLMSession: ObservableObject {
   }
 
   func releaseBackgroundLeaseIfIdle() {
-    guard !isLoading && !isSwitchingCompute && pendingRuntimeAction == nil else { return }
+    guard runtimeCoalescer.shouldReleaseBackgroundLease(
+      isLoading: isLoading,
+      isSwitchingCompute: isSwitchingCompute
+    ) else { return }
     backgroundLease?.end()
     backgroundLease = nil
   }
@@ -272,10 +270,10 @@ final class LLMSession: ObservableObject {
 
       // If the device entered background/lock mid-load, skip Metal prewarm entirely
       // to avoid GPU background command errors (Error 6) and wasted prefill work.
-      if let pending = pendingRuntimeAction {
+      if let pending = runtimeCoalescer.pending {
         switch pending {
         case .unloadIdle(let reason):
-          pendingRuntimeAction = nil
+          runtimeCoalescer.clear()
           instance.requestCancel()
           await instance.unload()
           backend = nil
@@ -290,7 +288,7 @@ final class LLMSession: ObservableObject {
           return
         case .switchGpuLayers(let pendingLayers, _):
           if kind.requiresDownload && pendingLayers != targetLayers {
-            pendingRuntimeAction = nil
+            runtimeCoalescer.clear()
             followUpAction = pending
             backend = instance
             loadedBackend = kind
@@ -337,13 +335,12 @@ final class LLMSession: ObservableObject {
       loadedBackend = nil
       loadedCpuThreads = nil
       backend = nil
-      pendingRuntimeAction = nil
+      runtimeCoalescer.clear()
       status = "Load failed: \(error.localizedDescription)"
     }
 
     isLoading = false
-    let nextAction = followUpAction ?? pendingRuntimeAction
-    pendingRuntimeAction = nil
+    let nextAction = followUpAction ?? runtimeCoalescer.takePending()
     if let nextAction {
       await performRuntimeAction(nextAction)
     } else {
@@ -357,7 +354,7 @@ final class LLMSession: ObservableObject {
   func switchRuntimeGpuLayers(_ targetLayers: Int32, reason: String) async {
     let action = PendingRuntimeAction.switchGpuLayers(targetLayers, reason: reason)
     if isLoading || isSwitchingCompute {
-      pendingRuntimeAction = action
+      runtimeCoalescer.enqueue(action)
       return
     }
     await performRuntimeAction(action)
@@ -368,7 +365,7 @@ final class LLMSession: ObservableObject {
   func requestIdleUnload(reason: String) async {
     let action = PendingRuntimeAction.unloadIdle(reason: reason)
     if isLoading || isSwitchingCompute {
-      pendingRuntimeAction = action
+      runtimeCoalescer.enqueue(action)
       if isGenerating {
         backend?.requestCancel()
       }
@@ -379,7 +376,7 @@ final class LLMSession: ObservableObject {
 
   private func performRuntimeAction(_ initialAction: PendingRuntimeAction) async {
     guard !isSwitchingCompute else {
-      pendingRuntimeAction = initialAction
+      runtimeCoalescer.enqueue(initialAction)
       return
     }
 
@@ -394,7 +391,7 @@ final class LLMSession: ObservableObject {
       nextAction = nil
       switch action {
       case .unloadIdle(let reason):
-        pendingRuntimeAction = nil
+        runtimeCoalescer.clear()
         guard loadedBackend?.requiresDownload == true else {
           break
         }
@@ -404,18 +401,17 @@ final class LLMSession: ObservableObject {
 
       case .switchGpuLayers(let targetLayers, let reason):
         guard let activeBackendKind = self.loadedBackend, activeBackendKind.requiresDownload else {
-          pendingRuntimeAction = nil
+          runtimeCoalescer.clear()
           break
         }
         if activeRuntimeGpuLayers == targetLayers {
-          if let pending = pendingRuntimeAction {
-            pendingRuntimeAction = nil
+          if let pending = runtimeCoalescer.takePending() {
             nextAction = pending
           }
           continue
         }
         guard let modelPath = downloader.fileURL(for: activeBackendKind)?.path else {
-          pendingRuntimeAction = nil
+          runtimeCoalescer.clear()
           break
         }
 
@@ -433,55 +429,52 @@ final class LLMSession: ObservableObject {
         do {
           let loaded = try await instance.load(modelPath: modelPath, config: makeConfig(nGpuLayers: targetLayers))
 
-          if let pending = pendingRuntimeAction {
-            switch pending {
-            case .unloadIdle(let unloadReason):
-              pendingRuntimeAction = nil
-              instance.requestCancel()
-              await instance.unload()
-              self.loadedBackend = nil
-              self.loadedCpuThreads = nil
-              self.lastPrewarmMs = nil
-              self.currentMemoryMB = MemorySampler.currentFootprintMB()
-              recordComputeSwitch("Unloaded · \(unloadReason)")
-              status = "LLM unloaded (\(unloadReason))"
-              continue
-            case .switchGpuLayers(let pendingLayers, _):
-              if pendingLayers != targetLayers {
-                instance.requestCancel()
-                await instance.unload()
-                pendingRuntimeAction = nil
-                nextAction = pending
-                continue
-              }
+          switch runtimeCoalescer.resolveAfterLoad(
+            loadedLayers: targetLayers,
+            usePrefixCache: usePrefixCache,
+            isAppActive: isAppActive
+          ) {
+          case .unloadForIdle(let unloadReason):
+            instance.requestCancel()
+            await instance.unload()
+            self.loadedBackend = nil
+            self.loadedCpuThreads = nil
+            self.lastPrewarmMs = nil
+            self.currentMemoryMB = MemorySampler.currentFootprintMB()
+            recordComputeSwitch("Unloaded · \(unloadReason)")
+            status = "LLM unloaded (\(unloadReason))"
+            continue
+          case .reloadForSwitch(let pendingSwitch):
+            instance.requestCancel()
+            await instance.unload()
+            nextAction = pendingSwitch
+            continue
+          case .keepLoaded(let shouldPrewarm):
+            backend = instance
+            loadedCpuThreads = requestedThreads
+            activeRuntimeGpuLayers = targetLayers
+            lastLoadMs = loaded.loadMs
+            modelMemoryDeltaMB = loaded.memDeltaMB
+            currentMemoryMB = loaded.totalMemMB
+
+            if shouldPrewarm {
+              let warm = try await instance.prewarm(systemPrompt: systemPrompt)
+              lastPrewarmMs = warm.prefillMs
             }
+            recordComputeSwitch("\(label) · \(reason)")
+            status = "\(label) ready (\(reason))"
           }
-
-          backend = instance
-          loadedCpuThreads = requestedThreads
-          activeRuntimeGpuLayers = targetLayers
-          lastLoadMs = loaded.loadMs
-          modelMemoryDeltaMB = loaded.memDeltaMB
-          currentMemoryMB = loaded.totalMemMB
-
-          if usePrefixCache && (targetLayers == 0 || isAppActive) && pendingRuntimeAction == nil {
-            let warm = try await instance.prewarm(systemPrompt: systemPrompt)
-            lastPrewarmMs = warm.prefillMs
-          }
-          recordComputeSwitch("\(label) · \(reason)")
-          status = "\(label) ready (\(reason))"
         } catch {
           self.loadedBackend = nil
           self.loadedCpuThreads = nil
           self.backend = nil
-          pendingRuntimeAction = nil
+          runtimeCoalescer.clear()
           recordComputeSwitch("Failed -> \(label) (\(reason))")
           status = "Compute switch failed: \(error.localizedDescription)"
           break
         }
 
-        if let pending = pendingRuntimeAction {
-          pendingRuntimeAction = nil
+        if let pending = runtimeCoalescer.takePending() {
           nextAction = pending
         }
       }
@@ -530,8 +523,7 @@ final class LLMSession: ObservableObject {
       status = "Prewarm failed: \(error.localizedDescription)"
     }
     isLoading = false
-    if let nextAction = pendingRuntimeAction {
-      pendingRuntimeAction = nil
+    if let nextAction = runtimeCoalescer.takePending() {
       await performRuntimeAction(nextAction)
     } else {
       releaseBackgroundLeaseIfIdle()

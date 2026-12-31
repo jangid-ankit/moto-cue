@@ -1796,4 +1796,158 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     customList = BikeProfileCatalog.deleteOrReset(id: customBike.id, from: reloaded.customBikeProfiles ?? [])
     XCTAssertEqual(BikeProfileCatalog.resolveActive(id: customBike.id, custom: customList).id, BikeProfile.cb350rs.id)
   }
+
+  func testStreamingAudioPlayerOwnershipAndLockingInvariants() throws {
+    // ADR-004: When ENT On-Demand owns the session (ownsSession == false),
+    // StreamingAudioPlayer must NEVER perform local recovery.
+    for isCapturing in [false, true] {
+      for formatDrifted in [false, true] {
+        for isStopped in [false, true] {
+          XCTAssertEqual(
+            AudioSessionRecoveryPolicy.configurationChangeAction(
+              ownsSession: false,
+              isCapturing: isCapturing,
+              formatDrifted: formatDrifted,
+              isStopped: isStopped
+            ),
+            .ignore
+          )
+        }
+      }
+      XCTAssertFalse(AudioSessionRecoveryPolicy.shouldHandleSessionEvent(ownsSession: false, isCapturing: isCapturing))
+    }
+
+    // Always-On (ownsSession == true): format drift prioritizes mic restart; stopped restarts engine.
+    XCTAssertEqual(
+      AudioSessionRecoveryPolicy.configurationChangeAction(
+        ownsSession: true,
+        isCapturing: true,
+        formatDrifted: true,
+        isStopped: true
+      ),
+      .requestRestart(reason: "cfg_format_changed", configureSession: true)
+    )
+    XCTAssertEqual(
+      AudioSessionRecoveryPolicy.configurationChangeAction(
+        ownsSession: true,
+        isCapturing: true,
+        formatDrifted: false,
+        isStopped: true
+      ),
+      .restartEngine(configureSession: true)
+    )
+    XCTAssertEqual(
+      AudioSessionRecoveryPolicy.configurationChangeAction(
+        ownsSession: true,
+        isCapturing: false,
+        formatDrifted: false,
+        isStopped: true
+      ),
+      .restartEngine(configureSession: true)
+    )
+    XCTAssertEqual(
+      AudioSessionRecoveryPolicy.configurationChangeAction(
+        ownsSession: true,
+        isCapturing: true,
+        formatDrifted: false,
+        isStopped: false
+      ),
+      .ignore
+    )
+    XCTAssertTrue(AudioSessionRecoveryPolicy.shouldHandleSessionEvent(ownsSession: true, isCapturing: true))
+    XCTAssertFalse(AudioSessionRecoveryPolicy.shouldHandleSessionEvent(ownsSession: true, isCapturing: false))
+
+    // Guard StreamingAudioPlayer.swift source against lock-order regressions (ADR-004).
+    let repoRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let sourceURL = repoRoot.appendingPathComponent("MotoCue/Voice/StreamingAudioPlayer.swift")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+    XCTAssertTrue(
+      source.contains("AudioSessionRecoveryPolicy.configurationChangeAction("),
+      "handleConfigurationChange must route decisions through AudioSessionRecoveryPolicy."
+    )
+
+    // Verify `removeTap(onBus: 0)` and `stillEngine.start()` never run while `lock` is held.
+    var lockHeld = false
+    for (idx, rawLine) in source.components(separatedBy: .newlines).enumerated() {
+      let line = rawLine.trimmingCharacters(in: .whitespaces)
+      if line.hasPrefix("func ") || line.hasPrefix("private func ") || line.hasPrefix("private static func ") {
+        lockHeld = false
+      }
+      if line == "lock.lock()" { lockHeld = true }
+      if line == "lock.unlock()" || line == "defer { lock.unlock() }" { lockHeld = false }
+      if line.contains("removeTap(onBus: 0)") {
+        XCTAssertFalse(lockHeld, "ADR-004 breach: removeTap(onBus: 0) called while lock held at line \(idx + 1)")
+      }
+      if line.contains("stillEngine.start()") {
+        XCTAssertFalse(lockHeld, "ADR-004 breach: stillEngine.start() called while lock held at line \(idx + 1)")
+      }
+    }
+  }
+
+  func testLLMSessionRuntimeCoalescerInvariants() {
+    var coalescer = LLMRuntimeCoalescer()
+
+    // Lease may only release when not loading, not switching, and no pending action.
+    XCTAssertTrue(coalescer.shouldReleaseBackgroundLease(isLoading: false, isSwitchingCompute: false))
+    XCTAssertFalse(coalescer.shouldReleaseBackgroundLease(isLoading: true, isSwitchingCompute: false))
+    XCTAssertFalse(coalescer.shouldReleaseBackgroundLease(isLoading: false, isSwitchingCompute: true))
+
+    // Coalescing overlapping transitions: latest request wins without dropping.
+    coalescer.enqueue(.switchGpuLayers(0, reason: "lock"))
+    XCTAssertFalse(coalescer.shouldReleaseBackgroundLease(isLoading: false, isSwitchingCompute: false))
+    coalescer.enqueue(.switchGpuLayers(99, reason: "unlock"))
+    XCTAssertEqual(coalescer.pending, .switchGpuLayers(99, reason: "unlock"))
+    coalescer.enqueue(.unloadIdle(reason: "idle_bg"))
+    XCTAssertEqual(coalescer.pending, .unloadIdle(reason: "idle_bg"))
+
+    // Pending action suppresses prewarm even in foreground.
+    XCTAssertFalse(coalescer.shouldPrewarmAfterSwitch(usePrefixCache: true, targetLayers: 99, isAppActive: true))
+    XCTAssertFalse(coalescer.shouldPrewarmAfterSwitch(usePrefixCache: true, targetLayers: 0, isAppActive: false))
+
+    // Post-load: pending unloadIdle wins and clears pending.
+    XCTAssertEqual(
+      coalescer.resolveAfterLoad(loadedLayers: 99, usePrefixCache: true, isAppActive: true),
+      .unloadForIdle(reason: "idle_bg")
+    )
+    XCTAssertNil(coalescer.pending)
+
+    // Post-load: pending switch to different layers triggers reloadForSwitch and clears pending.
+    coalescer.enqueue(.switchGpuLayers(0, reason: "entered_bg"))
+    XCTAssertEqual(
+      coalescer.resolveAfterLoad(loadedLayers: 99, usePrefixCache: true, isAppActive: false),
+      .reloadForSwitch(.switchGpuLayers(0, reason: "entered_bg"))
+    )
+    XCTAssertNil(coalescer.pending)
+
+    // Post-load: pending switch to same layers keeps instance loaded without prewarming yet.
+    coalescer.enqueue(.switchGpuLayers(0, reason: "duplicate_bg"))
+    XCTAssertEqual(
+      coalescer.resolveAfterLoad(loadedLayers: 0, usePrefixCache: true, isAppActive: false),
+      .keepLoaded(prewarm: false)
+    )
+    XCTAssertNotNil(coalescer.takePending())
+    XCTAssertNil(coalescer.pending)
+
+    // No pending action: Metal prewarm only in foreground; CPU prewarm allowed in background.
+    XCTAssertEqual(
+      coalescer.resolveAfterLoad(loadedLayers: 99, usePrefixCache: true, isAppActive: false),
+      .keepLoaded(prewarm: false)
+    )
+    XCTAssertEqual(
+      coalescer.resolveAfterLoad(loadedLayers: 99, usePrefixCache: true, isAppActive: true),
+      .keepLoaded(prewarm: true)
+    )
+    XCTAssertEqual(
+      coalescer.resolveAfterLoad(loadedLayers: 0, usePrefixCache: true, isAppActive: false),
+      .keepLoaded(prewarm: true)
+    )
+    XCTAssertEqual(
+      coalescer.resolveAfterLoad(loadedLayers: 0, usePrefixCache: false, isAppActive: true),
+      .keepLoaded(prewarm: false)
+    )
+    XCTAssertTrue(coalescer.shouldReleaseBackgroundLease(isLoading: false, isSwitchingCompute: false))
+  }
 }

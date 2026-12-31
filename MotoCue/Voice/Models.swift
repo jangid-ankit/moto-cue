@@ -272,3 +272,37 @@ enum RideVoicePhase: String, Equatable, Sendable {
     }
   }
 }
+
+enum AudioConfigChangeAction: Equatable, Sendable {
+  case ignore
+  case requestRestart(reason: String, configureSession: Bool)
+  case restartEngine(configureSession: Bool)
+}
+
+/// Pure ADR-004 ownership policy for `StreamingAudioPlayer`.
+/// When `ownsSession == false` (`ENT On-Demand`), local recovery is disabled so
+/// `VoiceSessionCoordinator` retains sole ownership of `AVAudioSession` and engine lifecycle.
+enum AudioSessionRecoveryPolicy {
+  static func configurationChangeAction(
+    ownsSession: Bool,
+    isCapturing: Bool,
+    formatDrifted: Bool,
+    isStopped: Bool
+  ) -> AudioConfigChangeAction {
+    guard ownsSession else { return .ignore }
+    if formatDrifted && isCapturing {
+      return .requestRestart(reason: "cfg_format_changed", configureSession: true)
+    }
+    if isStopped {
+      return .restartEngine(configureSession: true)
+    }
+    return .ignore
+  }
+
+  static func shouldHandleSessionEvent(
+    ownsSession: Bool,
+    isCapturing: Bool
+  ) -> Bool {
+    ownsSession && isCapturing
+  }
+}

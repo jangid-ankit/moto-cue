@@ -679,7 +679,10 @@ final class StreamingAudioPlayer: @unchecked Sendable {
     else { return }
 
     lock.lock()
-    guard isMicCapturing, lastConfigureAudioSession else {
+    guard AudioSessionRecoveryPolicy.shouldHandleSessionEvent(
+      ownsSession: lastConfigureAudioSession,
+      isCapturing: isMicCapturing
+    ) else {
       lock.unlock()
       return
     }
@@ -695,7 +698,10 @@ final class StreamingAudioPlayer: @unchecked Sendable {
 
   private func handleRouteChange() {
     lock.lock()
-    guard isMicCapturing, lastConfigureAudioSession else {
+    guard AudioSessionRecoveryPolicy.shouldHandleSessionEvent(
+      ownsSession: lastConfigureAudioSession,
+      isCapturing: isMicCapturing
+    ) else {
       lock.unlock()
       return
     }
@@ -743,40 +749,56 @@ final class StreamingAudioPlayer: @unchecked Sendable {
         || abs(fmt.sampleRate - tapInputSampleRate) > 1.0
         || fmt.channelCount != tapInputChannels
     )
-    if formatDrifted {
-      lock.unlock()
-      if ownsSession {
-        Self.configurePlayAndRecordSession()
-        requestMicRestartIfAllowed(reason: "cfg_format_changed")
-      }
-      return
-    }
     let stopped = !engine.isRunning
     lock.unlock()
 
-    if stopped {
-      if ownsSession {
+    let action = AudioSessionRecoveryPolicy.configurationChangeAction(
+      ownsSession: ownsSession,
+      isCapturing: capturing,
+      formatDrifted: formatDrifted,
+      isStopped: stopped
+    )
+
+    switch action {
+    case .ignore:
+      return
+    case .requestRestart(let reason, let configureSession):
+      if configureSession {
+        Self.configurePlayAndRecordSession()
+      }
+      requestMicRestartIfAllowed(reason: reason)
+    case .restartEngine(let configureSession):
+      if configureSession {
         Self.configurePlayAndRecordSession()
       }
       lock.lock()
       let stillEngine = self.engine
       let stillNode = self.playerNode
-      if let stillEngine, !stillEngine.isRunning {
+      let shouldStart = (stillEngine != nil && !(stillEngine?.isRunning ?? true))
+      lock.unlock()
+
+      if let stillEngine, shouldStart {
         do {
           stillEngine.prepare()
           try stillEngine.start()
           stillNode?.play()
-          lastMicEventNote = "cfg_restarted"
-          print("AUDIO_HUB: restarted engine after configuration change (mic=\(capturing))")
+          lock.lock()
+          if self.engine === stillEngine {
+            lastMicEventNote = "cfg_restarted"
+          }
           lock.unlock()
+          print("AUDIO_HUB: restarted engine after configuration change (mic=\(capturing))")
           return
         } catch {
-          lastMicEventNote = "cfg_err"
+          lock.lock()
+          if self.engine === stillEngine {
+            lastMicEventNote = "cfg_err"
+          }
+          lock.unlock()
           print("AUDIO_HUB: failed to restart after configuration change: \(error.localizedDescription)")
         }
       }
-      lock.unlock()
-      if capturing && ownsSession {
+      if capturing {
         requestMicRestartIfAllowed(reason: "cfg_restart_failed")
       }
     }

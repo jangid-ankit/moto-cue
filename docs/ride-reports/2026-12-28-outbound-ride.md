@@ -42,7 +42,7 @@
 | Defect / Gap | Fix Landed in `3661b30` | Status |
 |---|---|---|
 | Raw `lat,lng` destination input | Added Google Places Autocomplete (New) + Place Details (`languageCode: "en-IN"`, `includedRegionCodes: ["IN"]`, GPS bias, session tokens) with `lat,lng` fallback | **Fixed (untested on live ride)** |
-| Manual-only ride CSV recording | Added **Auto-Record Ride CSV** toggle (`neurotorq.autoRecordRideCSV`, default `false`) starting on real non-Mock OBD2 polling or nav start while OBD2 polls | **Fixed (untested on live ride)** |
+| Manual-only ride CSV recording | Added **Auto-Record Ride CSV** toggle (`motocue.autoRecordRideCSV`, formerly `neurotorq.autoRecordRideCSV`; default `false`) starting on real non-Mock OBD2 polling or nav start while OBD2 polls | **Fixed (untested on live ride)** |
 | Distance queries missed Fast-Path | Added `distance\|covered\|ridden\|traveled\|travelled` to `bikeQueryRegex` and expanded `ride_distance` matching | **Fixed + unit-tested** |
 | Oil-temp trend questions answered statically | Guarded trend/rate/change verbs (`growing`, `rising`, `falling`, `warming`, `cooling`, `fast`, `slow`, `rate`, etc.) out of `oil_temp` Fast-Path | **Fixed + unit-tested** |
 | Verbose `ride_summary` / unclear `fuel` | Shortened `ride_summary` (`< 8 s`, e.g., `"5.2 km, 14 min, 19.9 km/L, oil 62°C, safe range ~212 km."`); noted `"reserve excluded"` on `fuel` | **Fixed + unit-tested** |

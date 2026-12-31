@@ -643,3 +643,66 @@ enum RideVoicePolicy {
     return .waitingBikeReconnect
   }
 }
+
+enum PendingRuntimeAction: Equatable, Sendable {
+  case switchGpuLayers(Int32, reason: String)
+  case unloadIdle(reason: String)
+}
+
+enum LLMPostLoadDecision: Equatable, Sendable {
+  case keepLoaded(prewarm: Bool)
+  case unloadForIdle(reason: String)
+  case reloadForSwitch(PendingRuntimeAction)
+}
+
+/// Pure ADR-003 coalescing state machine for overlapping compute-switch and idle-unload requests.
+struct LLMRuntimeCoalescer: Equatable, Sendable {
+  private(set) var pending: PendingRuntimeAction?
+
+  mutating func enqueue(_ action: PendingRuntimeAction) {
+    pending = action
+  }
+
+  mutating func takePending() -> PendingRuntimeAction? {
+    let next = pending
+    pending = nil
+    return next
+  }
+
+  mutating func clear() {
+    pending = nil
+  }
+
+  func shouldReleaseBackgroundLease(isLoading: Bool, isSwitchingCompute: Bool) -> Bool {
+    !isLoading && !isSwitchingCompute && pending == nil
+  }
+
+  func shouldPrewarmAfterSwitch(usePrefixCache: Bool, targetLayers: Int32, isAppActive: Bool) -> Bool {
+    usePrefixCache && (targetLayers == 0 || isAppActive) && pending == nil
+  }
+
+  mutating func resolveAfterLoad(
+    loadedLayers: Int32,
+    usePrefixCache: Bool,
+    isAppActive: Bool
+  ) -> LLMPostLoadDecision {
+    if let pendingAction = pending {
+      switch pendingAction {
+      case .unloadIdle(let reason):
+        pending = nil
+        return .unloadForIdle(reason: reason)
+      case .switchGpuLayers(let pendingLayers, _):
+        if pendingLayers != loadedLayers {
+          pending = nil
+          return .reloadForSwitch(pendingAction)
+        }
+        return .keepLoaded(prewarm: false)
+      }
+    }
+    return .keepLoaded(prewarm: shouldPrewarmAfterSwitch(
+      usePrefixCache: usePrefixCache,
+      targetLayers: loadedLayers,
+      isAppActive: isAppActive
+    ))
+  }
+}
