@@ -59,7 +59,9 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
     case idle, discovering, status
     case exchange(SecKey)
     case validate(Data)
-    case subscribing, assigning, assigned, requestingMode, ready
+    case subscribing
+    case assigning(index: Int)
+    case assigned, requestingMode, ready
   }
 
   private let defaults = UserDefaults.standard
@@ -97,8 +99,10 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
   private var release: DispatchWorkItem?
   private var reconnectWork: DispatchWorkItem?
   private var lastDisconnectAt: TimeInterval = 0
-  private var ent = HondaENT()
-  private var trace = HondaButtonTrace()
+  private var tracker = HondaButtonTracker()
+  private var trace = HondaButtonTrace(maxEntries: 25)
+  private var assignTimeout: DispatchWorkItem?
+  private var nextProbeRequestID: UInt16 = 5
   private var allowTap: Bool { defaults.object(forKey: "honda.allowTap") as? Bool ?? true }
   private var autoRequestPhoneMode: Bool {
     defaults.object(forKey: "honda.autoRequestPhoneMode") as? Bool ?? false
@@ -109,6 +113,7 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
 
   var onStateChange: ((HondaBTUSnapshot) -> Void)?
   var onShortEntTap: (() -> Void)?
+  var onButtonTap: ((HondaButton) -> Void)?
 
   var typedSnapshot: HondaBTUSnapshot {
     HondaBTUSnapshot(
@@ -191,7 +196,7 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
     // Do not reinterpret a pending press when the rider changes the setting.
     release?.cancel()
     release = nil
-    _ = ent.release()
+    _ = tracker.release()
     defaults.set(value, forKey: "honda.allowTap")
     update()
   }
@@ -309,7 +314,8 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
   func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
     guard enabled, p === bike, case .idle = phase else { return }
     reset()
-    trace = HondaButtonTrace()
+    trace = HondaButtonTrace(maxEntries: 25)
+    nextProbeRequestID = 5
     packet = "—"
     gesture = "—"
     phase = .discovering
@@ -365,11 +371,13 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
   private func reset() {
     timeout?.cancel()
     timeout = nil
+    assignTimeout?.cancel()
+    assignTimeout = nil
     release?.cancel()
     release = nil
     reconnectWork?.cancel()
     reconnectWork = nil
-    _ = ent.release()
+    _ = tracker.release()
     phase = .idle
     channels.removeAll()
     remaining.removeAll()
@@ -487,12 +495,97 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
     assignSelect(p)
   }
 
+  static func assignmentCommand(
+    requestID: UInt16,
+    buttonID: UInt8,
+    assignType: UInt8 = 2
+  ) -> Data {
+    let lo = UInt8(requestID & 0xFF)
+    let hi = UInt8((requestID >> 8) & 0xFF)
+    return Data([1, lo, hi, buttonID, assignType])
+  }
+
   private func assignSelect(_ p: CBPeripheral) {
-    phase = .assigning
-    update("Registering ENT")
-    // Function registration, little-endian request 1, Select, simple assignment.
-    writes = [(.assign, Data([1, 1, 0, 4, 2]))]
+    sendAssignmentStep(index: 0, on: p)
+  }
+
+  private func sendAssignmentStep(index: Int, on p: CBPeripheral) {
+    assignTimeout?.cancel()
+    assignTimeout = nil
+    guard index < HondaButton.registrationOrder.count else {
+      writes.append((.assign, Data([3])))
+      peripheralIsReady(toSendWriteWithoutResponse: p)
+      waitForMode("Connected · buttons registered")
+      if Self.shouldAutoRequestPhoneModeOnReconnect(
+        isReconnectingSession: isReconnectingSession,
+        rideVoiceArmed: rideVoiceArmed
+      ) {
+        requestPhoneMode(autoReconnect: true)
+      } else if autoRequestPhoneMode {
+        #if canImport(UIKit)
+        let appActive = UIApplication.shared.applicationState == .active
+        #else
+        let appActive = true
+        #endif
+        if appActive {
+          requestPhoneMode(autoReconnect: false)
+        }
+      }
+      isReconnectingSession = false
+      return
+    }
+
+    let step = HondaButton.registrationOrder[index]
+    phase = .assigning(index: index)
+    update(index == 0 ? "Registering ENT" : "Registering \(step.button.label)")
+    let cmd = Self.assignmentCommand(requestID: step.requestID, buttonID: step.button.rawValue, assignType: 2)
+    let hex = cmd.map { String(format: "%02X", $0) }.joined(separator: " ")
+    trace.record("TX-ASN \(hex)", at: ProcessInfo.processInfo.systemUptime)
+    writes.append((.assign, cmd))
     peripheralIsReady(toSendWriteWithoutResponse: p)
+
+    // Optional Up/Down/Back buttons never block setup if a firmware variant stays silent.
+    if index > 0 {
+      let work = DispatchWorkItem { [weak self, weak p] in
+        guard let self, let p, p === self.bike,
+              case .assigning(let current) = self.phase, current == index
+        else { return }
+        self.sendAssignmentStep(index: index + 1, on: p)
+      }
+      assignTimeout = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+  }
+
+  /// Manual diagnostics probe (parked only): sends a single function-registration write
+  /// on `Channel.assign` using a monotonic requestID >= 5 so auto-registration IDs 1..4 never collide.
+  func probeButtonRegistration(buttonID: UInt8, assignType: UInt8 = 2) {
+    guard let bike, bike.state == .connected, isConnectedPhase else { return }
+    let reqID = nextProbeRequestID
+    nextProbeRequestID = nextProbeRequestID == UInt16.max ? 5 : nextProbeRequestID &+ 1
+    let cmd = Self.assignmentCommand(requestID: reqID, buttonID: buttonID, assignType: assignType)
+    let hex = cmd.map { String(format: "%02X", $0) }.joined(separator: " ")
+    trace.record("TX-ASN \(hex)", at: ProcessInfo.processInfo.systemUptime)
+    writes.append((.assign, cmd))
+    peripheralIsReady(toSendWriteWithoutResponse: bike)
+    update()
+  }
+
+  /// Manual diagnostics commit (parked only): sends `03` on `Channel.assign`.
+  func commitButtonRegistration() {
+    guard let bike, bike.state == .connected, isConnectedPhase else { return }
+    let cmd = Data([3])
+    trace.record("TX-ASN 03", at: ProcessInfo.processInfo.systemUptime)
+    writes.append((.assign, cmd))
+    peripheralIsReady(toSendWriteWithoutResponse: bike)
+    update()
+  }
+
+  func clearButtonTrace() {
+    trace.clear()
+    packet = "—"
+    gesture = "—"
+    update()
   }
 
   // Requesting SAB mode changes the dash. Allow it while backgrounded only
@@ -549,29 +642,25 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
     guard let bytes = c.value else { return fail("Empty BTU response") }
     if c === channels[.status] || c === channels[.source] {
       do { try authenticate(p, c, bytes) } catch { fail(String(describing: error)) }
-    } else if c === channels[.assign], case .assigning = phase, bytes.starts(with: [1, 1, 0]) {
-      guard bytes.count >= 4, [1, 13].contains(bytes[3]) else {
-        return fail("ENT assignment rejected")
-      }
-      writes = [(.assign, Data([3]))]
-      peripheralIsReady(toSendWriteWithoutResponse: p)
-      waitForMode("Connected · ENT registered")
-      if Self.shouldAutoRequestPhoneModeOnReconnect(
-        isReconnectingSession: isReconnectingSession,
-        rideVoiceArmed: rideVoiceArmed
-      ) {
-        requestPhoneMode(autoReconnect: true)
-      } else if autoRequestPhoneMode {
-        #if canImport(UIKit)
-        let appActive = UIApplication.shared.applicationState == .active
-        #else
-        let appActive = true
-        #endif
-        if appActive {
-          requestPhoneMode(autoReconnect: false)
+    } else if c === channels[.assign] {
+      let hex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+      trace.record("RX-ASN \(hex)", at: ProcessInfo.processInfo.systemUptime)
+      if case .assigning(let index) = phase, index < HondaButton.registrationOrder.count {
+        let step = HondaButton.registrationOrder[index]
+        let reqLo = UInt8(step.requestID & 0xFF)
+        let reqHi = UInt8((step.requestID >> 8) & 0xFF)
+        if bytes.starts(with: [1, reqLo, reqHi]) {
+          assignTimeout?.cancel()
+          assignTimeout = nil
+          let accepted = bytes.count >= 4 && [1, 13].contains(bytes[3])
+          if index == 0 && !accepted {
+            return fail("ENT assignment rejected")
+          }
+          sendAssignmentStep(index: index + 1, on: p)
+          return
         }
       }
-      isReconnectingSession = false
+      update()
     } else if c === channels[.mode], case .requestingMode = phase, bytes.starts(with: [10, 2]) {
       guard bytes.count >= 3, bytes[2] == 1 else {
         return waitForMode("Phone mode rejected. Check the bike and retry.")
@@ -587,13 +676,14 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
       }
       if bytes == Data([10]) {
         // Clear any in-flight tap press so a ghost ENT short cannot fire 0.5s later.
+        trace.record("0A (bike mode)", at: ProcessInfo.processInfo.systemUptime)
         release?.cancel()
         release = nil
-        _ = ent.release()
+        _ = tracker.release()
         waitForMode("Connected · bike mode")
         return
-      } else if bytes == Data([9]) || bytes == Data([4]) {
-        // A real Select notification proves the BTU already forwards ENT.
+      } else if bytes == Data([9]) || (bytes.count == 1 && HondaButton(rawValue: bytes[0]) != nil) {
+        // Any registered button notification proves the BTU is already in Phone Mode.
         timeout?.cancel()
         writes.removeAll { $0.0 == .mode }
         isReconnectingSession = false
@@ -609,24 +699,38 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
     release?.cancel()
     let now = ProcessInfo.processInfo.systemUptime
     trace.record(packet, at: now)
-    report(ent.receive(bytes, at: now))
+    for event in tracker.receive(bytes, at: now) {
+      report(event)
+    }
     if bytes == Data([4]) {
       let work = DispatchWorkItem { [weak self] in
-        guard let self else { return }
-        self.report(self.ent.release())
+        guard let self, let event = self.tracker.release() else { return }
+        self.report(event)
       }
       release = work
       DispatchQueue.main.asyncAfter(deadline: .now() + HondaENT.releaseGap, execute: work)
     }
   }
 
-  private func report(_ result: HondaENT.Gesture?) {
-    if let result { gesture = "ENT " + result.rawValue }
+  private func report(_ event: HondaButtonEvent) {
+    gesture = "\(event.button.label) \(event.gesture.rawValue)"
     update()
-    if result?.requestsVoice(allowTap: allowTap) == true { triggerVoice() }
+    if event.button == .ent {
+      if event.gesture.requestsVoice(allowTap: allowTap) { triggerVoice() }
+    } else if event.gesture == .short && allowTap {
+      onButtonTap?(event.button)
+    }
   }
 
   func triggerVoice() {
     onShortEntTap?()
+  }
+
+  func triggerButton(_ button: HondaButton) {
+    if button == .ent {
+      triggerVoice()
+    } else {
+      onButtonTap?(button)
+    }
   }
 }

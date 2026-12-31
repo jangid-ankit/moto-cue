@@ -15,13 +15,14 @@ Prioritized open backlog only (completed work lives in Git history).
 6. **Curve vs intersection double-announcement guard:** Suppress redundant curve cues near `TURN_LEFT`/`TURN_RIGHT` if live transcripts show overlap.
 7. **Swift 6 locking warnings:** Migrate `lock()`/`unlock()` to `withLock` in `MoonshineTTSBackend.swift` and `PhononTTSBackend.swift`.
 8. **Shared Google REST helper:** Deduplicate request building, `X-Ios-Bundle-Identifier`, error mapping, and key redaction across `GoogleRoutesClient` and `GooglePlacesClient`.
+9. **Honda BTU Up/Down/Back long-press test (parked):** Verify whether holding `Up (01)`, `Down (02)`, or `Back (03)` sends repeat packets without triggering dash mode changes (unlike `ENT (04)`), before mapping secondary hold actions (e.g., volume up/down or mute nav). Use the parked Button Probe trace in `BikeDiagnosticsSheet`.
 
 ## P2 / Optional Cleanup
 
-9. **Fixed-size ring buffer** for `MicAudioPump` 400 ms pre-roll.
-10. **Audio tap buffer reuse** (`AVAudioConverter` buffers; low priority after `104→3 ms` drop).
-11. **Light integration harness** for `StreamingAudioPlayer`, lock/background transitions, and `LLMSession` coalescing.
-12. **Optional `.md` transcript export:** Export formatted ride summary alongside existing `ride_*.jsonl` / `.csv` if needed beyond `.jsonl`.
+10. **Fixed-size ring buffer** for `MicAudioPump` 400 ms pre-roll.
+11. **Audio tap buffer reuse** (`AVAudioConverter` buffers; low priority after `104→3 ms` drop).
+12. **Light integration harness** for `StreamingAudioPlayer`, lock/background transitions, and `LLMSession` coalescing.
+13. **Optional `.md` transcript export:** Export formatted ride summary alongside existing `ride_*.jsonl` / `.csv` if needed beyond `.jsonl`.
 
 ## Deferred / Research
 

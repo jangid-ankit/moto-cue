@@ -193,6 +193,40 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
     }
   }
 
+  /// Queries live Spotify playback state so toggling stays accurate even after
+  /// external play/pause changes from the phone or helmet. Returns `true` if now playing.
+  func togglePlayPause() async -> Result<Bool, SpotifyError> {
+    guard isConnected else { return .failure(.missingClientID) }
+    do {
+      let nowPlaying = try await withValidToken { token -> Bool in
+        let state = try await self.client.fetchPlaybackState(accessToken: token)
+        if state?.isPlaying == true {
+          try await self.client.pause(accessToken: token)
+          if let state {
+            self.lastPlaybackState = state.with(isPlaying: false)
+          }
+          return false
+        } else {
+          try await self.client.resume(accessToken: token)
+          if let state {
+            self.lastPlaybackState = state.with(isPlaying: true)
+          }
+          return true
+        }
+      }
+      return .success(nowPlaying)
+    } catch let err as SpotifyError {
+      statusMessage = err.localizedDescription
+      if err == .needsReconnect || err == .unauthorized {
+        clearExpiredAuth()
+      }
+      return .failure(err)
+    } catch {
+      statusMessage = error.localizedDescription
+      return .failure(.httpError(statusCode: 0, message: error.localizedDescription))
+    }
+  }
+
   // MARK: - Private
 
   private func perform(
@@ -202,9 +236,15 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
     switch command {
     case .pause:
       try await client.pause(accessToken: accessToken)
+      if let prev = lastPlaybackState {
+        lastPlaybackState = prev.with(isPlaying: false)
+      }
       return SpotifyCommandResult()
     case .resume:
       try await client.resume(accessToken: accessToken)
+      if let prev = lastPlaybackState {
+        lastPlaybackState = prev.with(isPlaying: true)
+      }
       return SpotifyCommandResult()
     case .next:
       try await client.next(accessToken: accessToken)
@@ -254,8 +294,26 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
       try await client.playPlaylist(uri: playlist.uri, accessToken: accessToken)
       return SpotifyCommandResult(
         playbackState: nil,
-        spokenMessage: "Playing \(playlist.name)."
+        spokenMessage: "Playing playlist \(playlist.name)."
       )
+    case .listPlaylists:
+      var list = playlists
+      if list.isEmpty {
+        list = try await client.fetchPlaylists(accessToken: accessToken)
+        playlists = list
+      }
+      guard !list.isEmpty else {
+        return SpotifyCommandResult(spokenMessage: "No playlists found in your Spotify library.")
+      }
+      let preview = list.prefix(6).map(\.name)
+      let extra = list.count - preview.count
+      let body: String
+      if extra > 0 {
+        body = preview.joined(separator: ", ") + ", and \(extra) more"
+      } else {
+        body = preview.joined(separator: ", ")
+      }
+      return SpotifyCommandResult(spokenMessage: "Your playlists: \(body).")
     case .setShuffle(let enabled):
       try await client.setShuffle(enabled: enabled, accessToken: accessToken)
       if let prev = lastPlaybackState {

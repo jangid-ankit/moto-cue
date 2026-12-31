@@ -260,21 +260,12 @@ struct MicGateControlStrip: View {
 
   var body: some View {
     VStack(spacing: 6) {
-      HStack(spacing: 8) {
-        Picker("Gate", selection: $session.micGateMode) {
-          ForEach(MicGateMode.allCases) { mode in
-            Text(mode.label).tag(mode)
-          }
+      Picker("Gate", selection: $session.micGateMode) {
+        ForEach(MicGateMode.allCases) { mode in
+          Text(mode.label).tag(mode)
         }
-        .pickerStyle(.segmented)
-
-        Toggle("1T ORT", isOn: $session.singleThreadORT)
-          .font(.caption2)
-          .toggleStyle(.switch)
-          .controlSize(.mini)
-          .fixedSize()
-          .disabled(session.isRecording || session.isLoading)
       }
+      .pickerStyle(.segmented)
 
       if session.micGateMode == .rmsGate {
         HStack(spacing: 6) {

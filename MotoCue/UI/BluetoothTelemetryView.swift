@@ -7,6 +7,7 @@ struct BluetoothTelemetryView: View {
 
   @State private var showScanSheet = false
   @State private var showDiagnosticsSheet = false
+  @State private var showBikeProfileSheet = false
   @AppStorage(TelemetryStore.autoRecordRideKey) private var autoRecordRideCSV: Bool = false
 
   private var theme: AppTheme { AppTheme.make(for: colorScheme) }
@@ -15,14 +16,19 @@ struct BluetoothTelemetryView: View {
     NavigationStack {
       List {
         bikeConnectionsSection
+        bikeProfileSection
         tankAndRideSection
-        ridesHistorySection
         diagnosticsSection
+        ridesHistorySection
       }
       .navigationTitle("Bike & Rides")
       .navigationBarTitleDisplayMode(.inline)
       .sheet(isPresented: $showScanSheet) {
         OBD2ScanSheet(telemetry: telemetry)
+          .applyAppAppearance()
+      }
+      .sheet(isPresented: $showBikeProfileSheet) {
+        BikeProfileEditorSheet(telemetry: telemetry)
           .applyAppAppearance()
       }
       .sheet(isPresented: $showDiagnosticsSheet) {
@@ -67,8 +73,6 @@ struct BluetoothTelemetryView: View {
       .font(.subheadline.weight(.semibold))
       .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
       .disabled(!honda.snapshot.canRequestMode)
-
-      Divider()
 
       VStack(alignment: .leading, spacing: 4) {
         HStack {
@@ -124,6 +128,44 @@ struct BluetoothTelemetryView: View {
         }
         .font(.caption.weight(.semibold))
         .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
+      }
+    }
+  }
+
+  // MARK: - Bike Profile & Operating Ranges
+
+  private var bikeProfileSection: some View {
+    let profile = telemetry.activeBikeProfile
+    let oilOpt = "\(Int((profile.ranges.oilTempC.optimalMin ?? 80).rounded()))–\(Int((profile.ranges.oilTempC.optimalMax ?? 100).rounded()))°C"
+    let ecoMin = Int((profile.ranges.rpm.optimalMin ?? 1200).rounded())
+    let ecoMax = Int((profile.ranges.rpm.optimalMax ?? 2500).rounded())
+    let warnStart = Int(profile.oilWarningStartC.rounded())
+
+    return Section("Bike Profile & Ranges") {
+      Button {
+        showBikeProfileSheet = true
+      } label: {
+        HStack(spacing: 10) {
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+              Text(profile.name)
+                .font(.subheadline.bold())
+                .foregroundStyle(.primary)
+              if telemetry.isCustomizedBuiltInProfile(profile.id) {
+                Text("Custom")
+                  .font(.caption2.weight(.semibold))
+                  .foregroundStyle(theme.accentBlue)
+              }
+            }
+            Text("Oil opt \(oilOpt), warn ≥\(warnStart)°C · Eco \(ecoMin)–\(ecoMax) RPM · \(Int(profile.tankCapacityL.rounded())) L")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+          Spacer()
+          Image(systemName: "chevron.right")
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+        }
       }
     }
   }
@@ -301,7 +343,7 @@ private struct LiveTankStatusView: View {
     let fraction = min(1.0, max(0.0, telemetry.fuelTank.remainingL / capacity))
     let estRangeKm = LiveContextSnapshot.estimateConservativeRangeKm(
       remainingL: telemetry.fuelTank.remainingL,
-      avgKmpl: telemetry.activeRide?.avgKmpl ?? 35.0,
+      avgKmpl: telemetry.activeRide?.avgKmpl ?? telemetry.rideAggregates.avgKmpl ?? telemetry.activeBikeProfile.fuelModel.fallbackKmpl,
       reserveL: telemetry.fuelTank.reserveL
     )
 
@@ -397,5 +439,252 @@ private struct OBD2ScanSheet: View {
         }
       }
     }
+  }
+}
+
+private struct BikeProfileEditorSheet: View {
+  @ObservedObject var telemetry: TelemetryStore
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var colorScheme
+
+  @State private var draft: BikeProfile
+  @State private var hasChanges = false
+
+  init(telemetry: TelemetryStore) {
+    self.telemetry = telemetry
+    self._draft = State(initialValue: telemetry.activeBikeProfile)
+  }
+
+  private var theme: AppTheme { AppTheme.make(for: colorScheme) }
+  private var isBuiltIn: Bool { BikeProfileCatalog.isBuiltIn(draft.id) }
+  private var isCustomizedBuiltIn: Bool { telemetry.isCustomizedBuiltInProfile(draft.id) }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        profilePickerSection
+        specsSection
+        oilRangesSection
+        rpmRangesSection
+        throttleAndEconomySection
+        actionsSection
+      }
+      .navigationTitle("Bike Profile & Ranges")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Close") { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            telemetry.saveBikeProfile(draft)
+            draft = telemetry.activeBikeProfile
+            hasChanges = false
+            dismiss()
+          }
+          .bold()
+          .disabled(!hasChanges && draft == telemetry.activeBikeProfile)
+        }
+      }
+    }
+  }
+
+  private var profilePickerSection: some View {
+    Section("Active Profile") {
+      ForEach(telemetry.availableBikeProfiles) { profile in
+        Button {
+          telemetry.selectBikeProfile(id: profile.id)
+          draft = telemetry.activeBikeProfile
+          hasChanges = false
+        } label: {
+          HStack {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(profile.name)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+              Text("\(profile.coolingType.rawValue) · \(profile.cylinders)-cyl · \(Int(profile.tankCapacityL.rounded())) L")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if profile.id == telemetry.activeBikeProfile.id {
+              Image(systemName: "checkmark")
+                .font(.caption.bold())
+                .foregroundStyle(theme.accentBlue)
+            }
+          }
+        }
+      }
+
+      Button {
+        let copy = telemetry.duplicateActiveBikeProfile()
+        draft = copy
+        hasChanges = false
+      } label: {
+        Label("Add Custom Bike (Duplicate)", systemImage: "plus")
+          .font(.subheadline.weight(.semibold))
+      }
+    }
+  }
+
+  private var specsSection: some View {
+    Section("Bike Specs & Tank") {
+      TextField("Profile name", text: binding(\.name))
+        .autocorrectionDisabled()
+      Picker("Cooling", selection: binding(\.coolingType)) {
+        Text("Air-cooled").tag(BikeCoolingType.airCooled)
+        Text("Oil-cooled").tag(BikeCoolingType.oilCooled)
+        Text("Liquid-cooled").tag(BikeCoolingType.liquidCooled)
+      }
+      Stepper("Cylinders: \(draft.cylinders)", value: binding(\.cylinders), in: 1...6)
+      Toggle("Has Liquid Coolant Sensor", isOn: binding(\.hasCoolantSensor))
+      Stepper(
+        String(format: "Tank Capacity: %.1f L", draft.tankCapacityL),
+        value: binding(\.tankCapacityL),
+        in: 3.0...40.0,
+        step: 0.5
+      )
+      Stepper(
+        String(format: "Reserve Fuel: %.1f L", draft.reserveL),
+        value: binding(\.reserveL),
+        in: 0.0...min(10.0, draft.tankCapacityL),
+        step: 0.5
+      )
+      Stepper(
+        String(format: "Fallback Economy: %.0f km/L", draft.fuelModel.fallbackKmpl),
+        value: binding(\.fuelModel.fallbackKmpl),
+        in: 10.0...90.0,
+        step: 1.0
+      )
+    }
+  }
+
+  private var oilRangesSection: some View {
+    let oil = draft.ranges.oilTempC
+    let warnMax = Int((oil.warningMax ?? 119).rounded())
+    return Section {
+      optionalTempStepper("Cold below", value: optionalBinding(\.ranges.oilTempC.coldBelow, fallback: 65), range: 30...90)
+      optionalTempStepper("Optimal min", value: optionalBinding(\.ranges.oilTempC.optimalMin, fallback: 80), range: 50...110)
+      optionalTempStepper("Optimal max", value: optionalBinding(\.ranges.oilTempC.optimalMax, fallback: 100), range: 70...120)
+      optionalTempStepper("Normal max", value: optionalBinding(\.ranges.oilTempC.normalMax, fallback: 109), range: 80...130)
+      optionalTempStepper("Warning max", value: optionalBinding(\.ranges.oilTempC.warningMax, fallback: 119), range: 90...150)
+    } header: {
+      Text("Oil Temperature (°C)")
+    } footer: {
+      Text("Above \(warnMax)°C is treated as critical high.")
+    }
+  }
+
+  private var rpmRangesSection: some View {
+    Section("RPM Zones") {
+      optionalRpmStepper("Eco min", value: optionalBinding(\.ranges.rpm.optimalMin, fallback: 1200), range: 800...5000)
+      optionalRpmStepper("Eco max", value: optionalBinding(\.ranges.rpm.optimalMax, fallback: 2500), range: 1200...8000)
+      optionalRpmStepper("Normal max", value: optionalBinding(\.ranges.rpm.normalMax, fallback: 5499), range: 2000...14000)
+      optionalRpmStepper("Warning max", value: optionalBinding(\.ranges.rpm.warningMax, fallback: 5999), range: 2500...15000)
+      Stepper(
+        "Redline: \(Int(draft.ranges.rpmRedline.rounded())) RPM",
+        value: binding(\.ranges.rpmRedline),
+        in: 3000...16000,
+        step: 250
+      )
+      Stepper(
+        "Cluster max: \(Int(draft.ranges.rpmGaugeMax.rounded())) RPM",
+        value: binding(\.ranges.rpmGaugeMax),
+        in: 4000...18000,
+        step: 250
+      )
+    }
+  }
+
+  private var throttleAndEconomySection: some View {
+    Section("Throttle, Economy & Fuel Trim") {
+      optionalIntStepper("Avg throttle eco max", unit: "%", value: optionalBinding(\.ranges.avgThrottlePct.optimalMax, fallback: 30), range: 10...60, step: 5)
+      optionalIntStepper("Avg throttle normal max", unit: "%", value: optionalBinding(\.ranges.avgThrottlePct.normalMax, fallback: 50), range: 20...80, step: 5)
+      optionalIntStepper("Avg throttle spirited max", unit: "%", value: optionalBinding(\.ranges.avgThrottlePct.warningMax, fallback: 70), range: 30...95, step: 5)
+      optionalIntStepper("Economy critical below", unit: "km/L", value: optionalBinding(\.ranges.rideAvgKmpl.criticalLowBelow, fallback: 22), range: 5...60, step: 1)
+      optionalIntStepper("Economy low below", unit: "km/L", value: optionalBinding(\.ranges.rideAvgKmpl.warningLowBelow, fallback: 28), range: 10...70, step: 1)
+      optionalIntStepper("Economy optimal min", unit: "km/L", value: optionalBinding(\.ranges.rideAvgKmpl.optimalMin, fallback: 36), range: 15...90, step: 1)
+      optionalIntStepper("STFT warning limit", unit: "%", value: symmetricStftBinding(high: \.ranges.stftPct.normalMax, low: \.ranges.stftPct.warningLowBelow, fallback: 10), range: 5...25, step: 1)
+      optionalIntStepper("STFT critical limit", unit: "%", value: symmetricStftBinding(high: \.ranges.stftPct.warningMax, low: \.ranges.stftPct.criticalLowBelow, fallback: 20), range: 10...35, step: 1)
+    }
+  }
+
+  @ViewBuilder
+  private var actionsSection: some View {
+    if isBuiltIn && (isCustomizedBuiltIn || hasChanges) {
+      Section {
+        Button(role: .destructive) {
+          telemetry.resetOrDeleteBikeProfile(id: draft.id)
+          draft = telemetry.activeBikeProfile
+          hasChanges = false
+        } label: {
+          Label("Reset to Default Ranges", systemImage: "arrow.counterclockwise")
+        }
+      }
+    } else if !isBuiltIn {
+      Section {
+        Button(role: .destructive) {
+          telemetry.resetOrDeleteBikeProfile(id: draft.id)
+          draft = telemetry.activeBikeProfile
+          hasChanges = false
+        } label: {
+          Label("Delete Custom Profile", systemImage: "trash")
+        }
+      }
+    }
+  }
+
+  private func binding<T>(_ keyPath: WritableKeyPath<BikeProfile, T>) -> Binding<T> {
+    Binding(
+      get: { draft[keyPath: keyPath] },
+      set: {
+        draft[keyPath: keyPath] = $0
+        hasChanges = true
+      }
+    )
+  }
+
+  private func optionalBinding(_ keyPath: WritableKeyPath<BikeProfile, Double?>, fallback: Double) -> Binding<Double> {
+    Binding(
+      get: { draft[keyPath: keyPath] ?? fallback },
+      set: {
+        draft[keyPath: keyPath] = $0
+        hasChanges = true
+      }
+    )
+  }
+
+  private func symmetricStftBinding(
+    high: WritableKeyPath<BikeProfile, Double?>,
+    low: WritableKeyPath<BikeProfile, Double?>,
+    fallback: Double
+  ) -> Binding<Double> {
+    Binding(
+      get: { abs(draft[keyPath: high] ?? fallback) },
+      set: {
+        let clamped = abs($0)
+        draft[keyPath: high] = clamped
+        draft[keyPath: low] = -clamped
+        hasChanges = true
+      }
+    )
+  }
+
+  private func optionalTempStepper(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+    Stepper("\(label): \(Int(value.wrappedValue.rounded()))°C", value: value, in: range, step: 1)
+  }
+
+  private func optionalRpmStepper(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+    Stepper("\(label): \(Int(value.wrappedValue.rounded())) RPM", value: value, in: range, step: 100)
+  }
+
+  private func optionalIntStepper(
+    _ label: String,
+    unit: String,
+    value: Binding<Double>,
+    range: ClosedRange<Double>,
+    step: Double
+  ) -> some View {
+    Stepper("\(label): \(Int(value.wrappedValue.rounded())) \(unit)", value: value, in: range, step: step)
   }
 }

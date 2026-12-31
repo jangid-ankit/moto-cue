@@ -47,6 +47,8 @@ final class TelemetryStore: ObservableObject {
     }
   }
   private(set) var fuelTank: FuelTankState = .makeDefault()
+  @Published private(set) var activeBikeProfile: BikeProfile = .cb350rs
+  @Published private(set) var customBikeProfiles: [BikeProfile] = []
   @Published private(set) var lastAdapter: SavedAdapterInfo?
   @Published private(set) var rides: [RideSummary] = []
   @Published private(set) var activeRide: RideSummary?
@@ -87,11 +89,14 @@ final class TelemetryStore: ObservableObject {
   private var activeRideRpmSum = 0.0
   private var activeRideRpmCount = 0
   private var tripStats = TripStatsAccumulator()
+  private var rideAccumulator = RideTelemetryAccumulator()
+  private var activeSessionDeviceId: String?
   private var mockTimer: Timer?
   private var mockTick = 0
   private var appStateString = "active"
   private var didMutateFuelTank = false
   private var didMutateLastAdapter = false
+  private var didMutateBikeProfiles = false
   private var observers: [NSObjectProtocol] = []
   private weak var rideLogger: RideSessionLogger?
 
@@ -108,7 +113,8 @@ final class TelemetryStore: ObservableObject {
         speedKmh: $0.speedKmh,
         iatC: $0.iatC,
         stftPct: $0.stftB1Pct,
-        mode: fuelModelMode
+        mode: fuelModelMode,
+        params: activeBikeProfile.fuelModel
       )
     }
     return RideTelemetrySnapshotPayload(
@@ -166,25 +172,36 @@ final class TelemetryStore: ObservableObject {
 
   func resetTripStats() {
     tripStats.reset()
+    rideAccumulator.reset()
     displayClock.tick &+= 1
+  }
+
+  var rideAggregates: RideAggregatesSnapshot {
+    rideAccumulator.snapshot()
   }
 
   var liveSnapshot: LiveContextSnapshot {
     let ride = activeRide
-    let rideAvgKmpl = ride?.avgKmpl
+    let agg = rideAccumulator.snapshot()
+    let rideAvgKmpl = ride?.avgKmpl ?? agg.avgKmpl
     let rideAvgRpm = (ride != nil && activeRideRpmCount > 0)
       ? (activeRideRpmSum / Double(activeRideRpmCount)).rounded()
-      : nil
+      : agg.avgRpm
     let estRangeKm = LiveContextSnapshot.estimateConservativeRangeKm(
       remainingL: fuelTank.remainingL,
-      avgKmpl: rideAvgKmpl ?? 35.0,
+      avgKmpl: rideAvgKmpl ?? activeBikeProfile.fuelModel.fallbackKmpl,
       reserveL: fuelTank.reserveL)
     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-    let durationSec = ride.map { max(0, Double(nowMs - $0.startedAtMs) / 1000.0) } ?? 0
-    let rideAvgSpeedKmh: Double? = (ride != nil && durationSec >= 2.0)
-      ? (ride!.distanceEstKm / (durationSec / 3_600.0)).rounded()
-      : nil
-    let rideMaxSpeedKmh: Double? = ride.flatMap { $0.maxSpeedKmh > 0 ? $0.maxSpeedKmh : nil }
+    let durationSec = ride.map { max(0, Double(nowMs - $0.startedAtMs) / 1000.0) } ?? agg.durationSec
+    let rideAvgSpeedKmh: Double?
+    if let ride, durationSec >= 2.0 {
+      rideAvgSpeedKmh = (ride.distanceEstKm / (durationSec / 3_600.0)).rounded()
+    } else {
+      rideAvgSpeedKmh = agg.movingAvgSpeedKmh ?? agg.overallAvgSpeedKmh
+    }
+    let rideMaxSpeedKmh: Double? = ride.flatMap { $0.maxSpeedKmh > 0 ? $0.maxSpeedKmh : nil } ?? agg.maxSpeedKmh
+    let rideDistanceKm = ride?.distanceEstKm ?? agg.distanceKm
+    let rideFuelUsedL = ride?.estFuelUsedL ?? agg.fuelUsedL
 
     return LiveContextSnapshot(
       connected: connectedDeviceId != nil,
@@ -194,13 +211,15 @@ final class TelemetryStore: ObservableObject {
       remainingFuelL: fuelTank.remainingL,
       tankCapacityL: fuelTank.capacityL,
       estRangeKm: estRangeKm,
-      rideDistanceKm: ride?.distanceEstKm ?? 0,
-      rideFuelUsedL: ride?.estFuelUsedL ?? 0,
+      rideDistanceKm: rideDistanceKm,
+      rideFuelUsedL: rideFuelUsedL,
       rideDurationSec: durationSec,
       rideAvgKmpl: rideAvgKmpl,
       rideAvgRpm: rideAvgRpm,
       rideMaxSpeedKmh: rideMaxSpeedKmh,
       rideAvgSpeedKmh: rideAvgSpeedKmh,
+      rideAggregates: agg.hasData ? agg : nil,
+      bikeProfile: activeBikeProfile,
       milOn: healthCheck?.milOn,
       dtcCount: healthCheck?.dtcCount,
       milDistanceKm: healthCheck?.milDistanceKm,
@@ -229,10 +248,13 @@ final class TelemetryStore: ObservableObject {
   }
 
   func cancelConnect() {
+    activeSessionDeviceId = nil
     manager.disconnect()
   }
 
   func disconnect() {
+    activeSessionDeviceId = nil
+    rideAccumulator.reset()
     if isMockMode {
       stopMockSession()
       return
@@ -254,6 +276,9 @@ final class TelemetryStore: ObservableObject {
     lastFuelRateLh = nil
     activeRideRpmSum = 0
     activeRideRpmCount = 0
+    if !reconnecting {
+      rideAccumulator.reset()
+    }
     manager.startRide(
       fuelModel: fuelModelMode.rawValue,
       milOn: healthCheck?.milOn,
@@ -282,13 +307,80 @@ final class TelemetryStore: ObservableObject {
     lastFuelRateLh = nil
   }
 
+  var availableBikeProfiles: [BikeProfile] {
+    BikeProfileCatalog.allProfiles(custom: customBikeProfiles)
+  }
+
+  func isCustomizedBuiltInProfile(_ id: String) -> Bool {
+    BikeProfileCatalog.isCustomizedBuiltIn(id, custom: customBikeProfiles)
+  }
+
+  func selectBikeProfile(id: String) {
+    didMutateBikeProfiles = true
+    let resolved = BikeProfileCatalog.resolveActive(id: id, custom: customBikeProfiles)
+    applyActiveProfile(resolved, syncTank: true)
+    persistAppState()
+  }
+
+  func saveBikeProfile(_ profile: BikeProfile) {
+    didMutateBikeProfiles = true
+    let clean = BikeProfileCatalog.sanitized(profile)
+    customBikeProfiles = BikeProfileCatalog.upsert(clean, in: customBikeProfiles)
+    let resolved = BikeProfileCatalog.resolveActive(id: clean.id, custom: customBikeProfiles)
+    applyActiveProfile(resolved, syncTank: true)
+    persistAppState()
+  }
+
+  func duplicateActiveBikeProfile() -> BikeProfile {
+    didMutateBikeProfiles = true
+    let existing = Set(availableBikeProfiles.map(\.id))
+    let duplicate = BikeProfileCatalog.makeDuplicate(of: activeBikeProfile, existingIds: existing)
+    customBikeProfiles = BikeProfileCatalog.upsert(duplicate, in: customBikeProfiles)
+    applyActiveProfile(duplicate, syncTank: false)
+    persistAppState()
+    return duplicate
+  }
+
+  func resetOrDeleteBikeProfile(id: String) {
+    didMutateBikeProfiles = true
+    customBikeProfiles = BikeProfileCatalog.deleteOrReset(id: id, from: customBikeProfiles)
+    let nextId = BikeProfileCatalog.isBuiltIn(id) ? id : BikeProfile.cb350rs.id
+    let resolved = BikeProfileCatalog.resolveActive(id: nextId, custom: customBikeProfiles)
+    applyActiveProfile(resolved, syncTank: true)
+    persistAppState()
+  }
+
+  private func applyActiveProfile(_ profile: BikeProfile, syncTank: Bool) {
+    activeBikeProfile = profile
+    if syncTank {
+      didMutateFuelTank = true
+      fuelTank.capacityL = profile.tankCapacityL
+      fuelTank.reserveL = min(profile.reserveL, profile.tankCapacityL)
+      fuelTank.remainingL = min(fuelTank.remainingL, profile.tankCapacityL)
+    }
+    displayClock.tick &+= 1
+  }
+
+  private func persistedAppStateSnapshot() -> PersistedAppState {
+    PersistedAppState(
+      fuelTank: fuelTank,
+      lastAdapter: lastAdapter,
+      activeBikeProfileId: activeBikeProfile.id,
+      customBikeProfiles: customBikeProfiles.isEmpty ? nil : customBikeProfiles
+    )
+  }
+
+  private func persistAppState() {
+    let state = persistedAppStateSnapshot()
+    Task { await storage.saveAppState(state) }
+  }
+
   func refillTank() {
     didMutateFuelTank = true
     fuelTank.remainingL = fuelTank.capacityL
     fuelTank.lastRefillAtMs = Int64(Date().timeIntervalSince1970 * 1000)
     displayClock.tick &+= 1
-    let state = PersistedAppState(fuelTank: fuelTank, lastAdapter: lastAdapter)
-    Task { await storage.saveAppState(state) }
+    persistAppState()
   }
 
   func deleteRide(_ ride: RideSummary) {
@@ -405,6 +497,11 @@ final class TelemetryStore: ObservableObject {
   private func loadPersistedState() async {
     let appState = await storage.loadAppState()
     let recoveredRides = await storage.loadAndRecoverRides()
+    if !didMutateBikeProfiles {
+      let savedCustom = appState.customBikeProfiles ?? []
+      customBikeProfiles = savedCustom
+      activeBikeProfile = BikeProfileCatalog.resolveActive(id: appState.activeBikeProfileId, custom: savedCustom)
+    }
     if !didMutateFuelTank {
       fuelTank = appState.fuelTank
     }
@@ -460,8 +557,8 @@ final class TelemetryStore: ObservableObject {
           guard let self else { return }
           self.appStateString = "background"
           self.manager.setAppContext(appState: "background", screenAwake: self.keepScreenAwake)
-          if self.didMutateFuelTank {
-            let persisted = PersistedAppState(fuelTank: self.fuelTank, lastAdapter: self.lastAdapter)
+          if self.didMutateFuelTank || self.didMutateBikeProfiles {
+            let persisted = self.persistedAppStateSnapshot()
             await self.storage.saveAppState(persisted)
           }
         }
@@ -477,7 +574,7 @@ final class TelemetryStore: ObservableObject {
     let becameDisconnected = prevConnected != nil && state.connectedDeviceId == nil
 
     if becameDisconnected {
-      clearLiveState(state.statusMessage)
+      clearLiveState(state.statusMessage, preserveRideAggregates: state.reconnecting)
     }
 
     bleState = state.bleState
@@ -511,12 +608,15 @@ final class TelemetryStore: ObservableObject {
 
     if becameConnected {
       initMetrics(for: state.supportedPids)
+      if activeSessionDeviceId != state.connectedDeviceId {
+        rideAccumulator.reset()
+        activeSessionDeviceId = state.connectedDeviceId
+      }
       if let ep = state.endpoints, let devId = state.connectedDeviceId {
         let saved = SavedAdapterInfo(deviceId: devId, name: state.connectedDeviceName, endpoints: ep)
         didMutateLastAdapter = true
         lastAdapter = saved
-        let persisted = PersistedAppState(fuelTank: fuelTank, lastAdapter: saved)
-        Task { await storage.saveAppState(persisted) }
+        persistAppState()
       }
     }
     if !wasPolling && state.isPolling {
@@ -576,8 +676,7 @@ final class TelemetryStore: ObservableObject {
         isRecording = false
       }
       rideLogger?.endTrigger(.obd2CSV, reason: "obd2_stopped")
-      let persisted = PersistedAppState(fuelTank: fuelTank, lastAdapter: lastAdapter)
-      Task { await storage.saveAppState(persisted) }
+      persistAppState()
     } else {
       activeRide = merged
       isRecording = true
@@ -647,12 +746,30 @@ final class TelemetryStore: ObservableObject {
       speedKmh: speedKmh,
       iatC: iatC,
       stftPct: stftB1Pct,
-      mode: fuelModelMode)
+      mode: fuelModelMode,
+      params: activeBikeProfile.fuelModel)
+
+    let sample = TelemetrySample(
+      timestampMs: nowMs,
+      rpm: rpm,
+      speedKmh: speedKmh,
+      mapKpa: mapKpa,
+      throttlePct: throttlePct,
+      stftB1Pct: stftB1Pct,
+      iatC: iatC,
+      oilTempC: oilTempC,
+      fuelRateLh: est.fuelRateLh,
+      kmpl: est.kmpl,
+      ridingState: ridingState)
 
     let dtMs = lastSampleAtMs > 0 ? (nowMs - lastSampleAtMs) : 0
+    let distKm = dtMs > 0
+      ? OBDFuelEstimator.integrateDistanceKm(prevSpeedKmh: lastSpeedKmh, nextSpeedKmh: speedKmh, deltaMs: dtMs)
+      : 0
+    let usedL = dtMs > 0
+      ? OBDFuelEstimator.integrateFuelUsedL(prevRateLh: lastFuelRateLh, nextRateLh: est.fuelRateLh, deltaMs: dtMs)
+      : 0
     if dtMs > 0 {
-      let distKm = OBDFuelEstimator.integrateDistanceKm(prevSpeedKmh: lastSpeedKmh, nextSpeedKmh: speedKmh, deltaMs: dtMs)
-      let usedL = OBDFuelEstimator.integrateFuelUsedL(prevRateLh: lastFuelRateLh, nextRateLh: est.fuelRateLh, deltaMs: dtMs)
       if usedL > 0 {
         didMutateFuelTank = true
         fuelTank.remainingL = max(0, fuelTank.remainingL - usedL)
@@ -668,26 +785,22 @@ final class TelemetryStore: ObservableObject {
         activeRideRpmCount += 1
       }
     }
+    rideAccumulator.record(
+      sample: sample,
+      deltaMs: dtMs,
+      distanceKm: distKm,
+      fuelUsedL: usedL,
+      profile: activeBikeProfile
+    )
 
     lastSampleAtMs = nowMs
     lastSpeedKmh = speedKmh
     lastFuelRateLh = est.fuelRateLh
 
-    ringBuffer.push(TelemetrySample(
-      timestampMs: nowMs,
-      rpm: rpm,
-      speedKmh: speedKmh,
-      mapKpa: mapKpa,
-      throttlePct: throttlePct,
-      stftB1Pct: stftB1Pct,
-      iatC: iatC,
-      oilTempC: oilTempC,
-      fuelRateLh: est.fuelRateLh,
-      kmpl: est.kmpl,
-      ridingState: ridingState))
+    ringBuffer.push(sample)
   }
 
-  private func clearLiveState(_ reason: String) {
+  private func clearLiveState(_ reason: String, preserveRideAggregates: Bool = false) {
     connectedDeviceId = nil
     connectedDeviceName = nil
     connectingDeviceId = nil
@@ -712,6 +825,10 @@ final class TelemetryStore: ObservableObject {
     lastFuelRateLh = nil
     activeRideRpmSum = 0
     activeRideRpmCount = 0
+    if !preserveRideAggregates {
+      rideAccumulator.reset()
+      activeSessionDeviceId = nil
+    }
     displayClock.tick &+= 1
   }
 

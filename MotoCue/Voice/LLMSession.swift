@@ -627,7 +627,11 @@ final class LLMSession: ObservableObject {
         lastSpokenCue: nav.lastSpokenCue?.text)
     } : nil
     let spotifyIntent = (utilityAnswer == nil && navIntent == nil) ? spotify.flatMap { store in
-      DeterministicIntentRouter.trySpotifyIntent(query: trimmed, isConnected: store.isConnected)
+      DeterministicIntentRouter.trySpotifyIntent(
+        query: trimmed,
+        isConnected: store.isConnected,
+        playlists: store.playlists
+      )
     } : nil
     let snap = telemetry?.liveSnapshot
     let rides = telemetry?.rides ?? []
@@ -646,10 +650,11 @@ final class LLMSession: ObservableObject {
         if cmd.isSilentExecute {
           let memMB = MemorySampler.currentFootprintMB()
           let thermal = ThermalHelper.label()
-          let route = "Fast-Path (\(cmd.intentName))"
+          let route = "Fast-Path (\(cmd.intentName)) · silent"
+          let replyText = outcome.spokenMessage ?? cmd.defaultSuccessMessage
           let record = PipelineTurnRecord(
             query: trimmed,
-            responseText: "[silent]",
+            responseText: replyText,
             sttLatencyMs: sttLatencyMs,
             llmTTFTMs: 0,
             llmFirstSentenceMs: 0,
@@ -665,7 +670,7 @@ final class LLMSession: ObservableObject {
           pipelineTurns.append(record)
           rideLogger?.recordVoiceTurn(RideVoiceTurnPayload(
             query: trimmed,
-            reply: "[silent]",
+            reply: replyText,
             route: route,
             usedFastPath: true,
             cancelled: false,
@@ -696,7 +701,7 @@ final class LLMSession: ObservableObject {
           if isAppActive {
             status = String(format: "Fast-Path (silent): %.0f ms (%@)", sttLatencyMs, cmd.intentName)
           }
-          return nil
+          return ConversationTurn(user: trimmed, assistant: replyText)
         } else {
           spotifyDeterministic = DeterministicAnswer(
             intent: cmd.intentName,

@@ -631,7 +631,7 @@ private struct LeanTurnListView: View {
                   )
               }
               if turn.usedFastPath {
-                Text("Fast-Path")
+                Text(turn.computeTag.contains("silent") ? "Fast-Path · Silent" : "Fast-Path")
               } else if showTimingDetails {
                 Text(String(format: "STT %.0f", turn.sttLatencyMs))
                 Text(String(format: "TTFT %.0f", turn.llmTTFTMs))

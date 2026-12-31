@@ -6,6 +6,8 @@ final class HondaBTUStore: ObservableObject {
 
   /// Callback fired when a valid short ENT tap occurs (wired by RideVoiceCoordinator).
   var onShortEntTap: (() -> Void)?
+  /// Callback fired when a valid short Up / Down / Back handlebar tap occurs.
+  var onButtonTap: ((HondaButton) -> Void)?
   /// Callback fired on every Honda state transition (used to handle disconnect / auto-rearm).
   var onStateTransition: ((HondaBTUSnapshot) -> Void)?
 
@@ -25,6 +27,11 @@ final class HondaBTUStore: ObservableObject {
     manager.onShortEntTap = { [weak self] in
       Task { @MainActor [weak self] in
         self?.onShortEntTap?()
+      }
+    }
+    manager.onButtonTap = { [weak self] button in
+      Task { @MainActor [weak self] in
+        self?.onButtonTap?(button)
       }
     }
   }
@@ -51,5 +58,21 @@ final class HondaBTUStore: ObservableObject {
 
   func simulateEntShortTap() {
     manager.triggerVoice()
+  }
+
+  func simulateButtonTap(_ button: HondaButton) {
+    manager.triggerButton(button)
+  }
+
+  func probeButtonRegistration(buttonID: UInt8, assignType: UInt8 = 2) {
+    manager.probeButtonRegistration(buttonID: buttonID, assignType: assignType)
+  }
+
+  func commitButtonRegistration() {
+    manager.commitButtonRegistration()
+  }
+
+  func clearButtonTrace() {
+    manager.clearButtonTrace()
   }
 }

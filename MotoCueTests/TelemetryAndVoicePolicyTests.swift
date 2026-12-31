@@ -79,7 +79,7 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
       DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my current engine oil temperature and RPM?", snap: connectedSnap))
     XCTAssertEqual(
       DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my current engine oil temperature?", snap: connectedSnap)?.text,
-      "Engine oil temperature is 96°C.")
+      "Engine oil temperature is 96°C, optimal.")
     XCTAssertNil(
       DeterministicIntentRouter.tryDeterministicAnswer(query: "Why is my oil temperature rising compared to yesterday?", snap: connectedSnap))
 
@@ -302,10 +302,13 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
 
     XCTAssertEqual(ConsoleClusterMath.oilStatus(for: nil), "Oil")
     XCTAssertEqual(ConsoleClusterMath.oilStatus(for: 55), "Oil, cold")
+    XCTAssertEqual(ConsoleClusterMath.oilStatus(for: 72), "Oil, warm")
     XCTAssertEqual(ConsoleClusterMath.oilStatus(for: 92), "Oil, ok")
-    XCTAssertEqual(ConsoleClusterMath.oilStatus(for: 118), "Oil, hot")
-    XCTAssertTrue(ConsoleClusterMath.isOilHot(116))
-    XCTAssertFalse(ConsoleClusterMath.isOilHot(115))
+    XCTAssertEqual(ConsoleClusterMath.oilStatus(for: 115), "Oil, hot")
+    XCTAssertEqual(ConsoleClusterMath.oilStatus(for: 122), "Oil, hot")
+    XCTAssertTrue(ConsoleClusterMath.isOilHot(110))
+    XCTAssertTrue(ConsoleClusterMath.isOilHot(115))
+    XCTAssertFalse(ConsoleClusterMath.isOilHot(109))
 
     XCTAssertEqual(ConsoleClusterMath.fuelRiskLevel(estRangeKm: 80, remainingDistanceM: 100_000, isNavigating: false), .none)
     XCTAssertEqual(ConsoleClusterMath.fuelRiskLevel(estRangeKm: 80, remainingDistanceM: 100_000, isNavigating: true), .critical)
@@ -643,7 +646,7 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
       DeterministicIntentRouter.tryDeterministicAnswer(query: "Is my oil temp rising?", snap: ridingSnap))
     XCTAssertEqual(
       DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my engine oil temperature?", snap: ridingSnap)?.text,
-      "Engine oil temperature is 62°C.")
+      "Engine oil temperature is 62°C, cold.")
 
     // Turn #30: Shortened ride_summary (< 16 words) clarifies safe range.
     let summary = DeterministicIntentRouter.tryDeterministicAnswer(query: "Summarize my current ride.", snap: ridingSnap)
@@ -1144,7 +1147,9 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertNotNil(bikeCtx)
     XCTAssertTrue(bikeCtx!.contains("Honda CB350RS"))
     XCTAssertTrue(bikeCtx!.contains("air-cooled"))
-    XCTAssertTrue(bikeCtx!.contains("60-115 C"))
+    XCTAssertTrue(bikeCtx!.contains("optimal 80-100"))
+    XCTAssertTrue(bikeCtx!.contains("warning 110-119"))
+    XCTAssertTrue(bikeCtx!.contains("eco 1200-2500"))
 
     // ThinkStreamFilter strips trailing dangling comma/semicolon/colon cutoffs at finish().
     var filter = ThinkStreamFilter()
@@ -1316,13 +1321,37 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
   }
 
   func testSpotifyPhase2IntentRouting() {
-    // Silent mode toggles auto-close; playlist switch confirms verbally.
+    // Silent transport/mode/playlist-switch commands auto-close; read queries speak.
     XCTAssertTrue(SpotifyVoiceCommand.setShuffle(enabled: true).isSilentExecute)
     XCTAssertTrue(SpotifyVoiceCommand.setShuffle(enabled: true).shouldAutoCloseTurn)
     XCTAssertTrue(SpotifyVoiceCommand.setRepeat(mode: .track).isSilentExecute)
     XCTAssertTrue(SpotifyVoiceCommand.setRepeat(mode: .track).shouldAutoCloseTurn)
-    XCTAssertFalse(SpotifyVoiceCommand.playPlaylist(query: "road trip").isSilentExecute)
-    XCTAssertFalse(SpotifyVoiceCommand.playPlaylist(query: "road trip").shouldAutoCloseTurn)
+    XCTAssertTrue(SpotifyVoiceCommand.playPlaylist(query: "road trip").isSilentExecute)
+    XCTAssertTrue(SpotifyVoiceCommand.playPlaylist(query: "road trip").shouldAutoCloseTurn)
+    XCTAssertFalse(SpotifyVoiceCommand.listPlaylists.isSilentExecute)
+    XCTAssertFalse(SpotifyVoiceCommand.listPlaylists.shouldAutoCloseTurn)
+    XCTAssertEqual(SpotifyVoiceCommand.playPlaylist(query: "Evening Wrap Up").defaultSuccessMessage, "Playing playlist Evening Wrap Up.")
+
+    // List playlists & conversational leading fillers.
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "Uh what are my playlists on spotify")?.command, .listPlaylists)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "list my playlists")?.command, .listPlaylists)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "which playlists do I have")?.command, .listPlaylists)
+
+    // Implicit playlist switch (without the word "playlist") matches only against saved playlists.
+    let savedPlaylists = [
+      SpotifyPlaylist(id: "p1", uri: "spotify:playlist:p1", name: "Evening Wrap Up", trackCount: 25),
+      SpotifyPlaylist(id: "p2", uri: "spotify:playlist:p2", name: "Road Trip", trackCount: 40),
+    ]
+    XCTAssertEqual(
+      DeterministicIntentRouter.trySpotifyIntent(query: "Then play my Evening wrap up", playlists: savedPlaylists)?.command,
+      .playPlaylist(query: "evening wrap up")
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.trySpotifyIntent(query: "Change to my playlist Evening Wrap Up", playlists: savedPlaylists)?.command,
+      .playPlaylist(query: "evening wrap up")
+    )
+    // Without saved playlists, bare non-"playlist" phrasing does not hijack arbitrary speech.
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "Then play my Evening wrap up"))
 
     // Shuffle & repeat commands.
     XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "shuffle")?.command, .setShuffle(enabled: true))
@@ -1442,6 +1471,24 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertEqual(log.method, "PUT")
     XCTAssertTrue(log.url.contains("/v1/me/player/repeat"))
     XCTAssertTrue(log.url.contains("state=context"))
+
+    // fetchPlaylists paginates across multiple pages.
+    final class PageCounter: @unchecked Sendable { var offsets: [String] = [] }
+    let pageCounter = PageCounter()
+    let pagedClient = SpotifyClient(dataLoader: { req in
+      let urlStr = req.url?.absoluteString ?? ""
+      pageCounter.offsets.append(urlStr)
+      if urlStr.contains("offset=0") {
+        let p1 = #"{"items":[{"id":"1","uri":"spotify:playlist:1","name":"One","tracks":{"total":1}},{"id":"2","uri":"spotify:playlist:2","name":"Two","tracks":{"total":2}}]}"#
+        return makeResponse(req.url!, status: 200, body: p1)
+      }
+      let p2 = #"{"items":[{"id":"3","uri":"spotify:playlist:3","name":"Three","tracks":{"total":3}}]}"#
+      return makeResponse(req.url!, status: 200, body: p2)
+    })
+    let allPaged = try await pagedClient.fetchPlaylists(limit: 2, accessToken: "tok")
+    XCTAssertEqual(allPaged.map(\.id), ["1", "2", "3"])
+    XCTAssertEqual(pageCounter.offsets.count, 2)
+    XCTAssertTrue(pageCounter.offsets[1].contains("offset=2"))
   }
 
   func testEphemeralNowPlayingContextScoping() {
@@ -1475,7 +1522,7 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     )
     XCTAssertNotNil(musicCtx)
     XCTAssertTrue(musicCtx?.contains("NOW PLAYING: Nightcall by Kavinsky — OutRun (playing)") == true)
-    XCTAssertFalse(musicCtx?.contains("BIKE SPEC:") == true)
+    XCTAssertFalse(musicCtx?.contains("BIKE PROFILE:") == true)
 
     // Included for follow-ups after a Spotify turn.
     let followUpCtx = BikePromptFormatter.buildEphemeralTurnContext(
@@ -1497,6 +1544,256 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
       spotifyNowPlaying: playing
     )
     XCTAssertFalse(bikeCtx?.contains("NOW PLAYING:") == true)
-    XCTAssertTrue(bikeCtx?.contains("BIKE SPEC:") == true)
+    XCTAssertTrue(bikeCtx?.contains("BIKE PROFILE:") == true)
+  }
+
+  func testBikeProfileRangeBoundariesAndPersistenceCompat() throws {
+    let profile = BikeProfile.cb350rs
+    // Oil temperature zone boundaries (CB350RS)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 64, band: profile.ranges.oilTempC).zone, .cold)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 65, band: profile.ranges.oilTempC).zone, .suboptimalLow)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 79, band: profile.ranges.oilTempC).zone, .suboptimalLow)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 80, band: profile.ranges.oilTempC).zone, .optimal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 100, band: profile.ranges.oilTempC).zone, .optimal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 101, band: profile.ranges.oilTempC).zone, .normal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 109, band: profile.ranges.oilTempC).zone, .normal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 110, band: profile.ranges.oilTempC).zone, .warningHigh)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 115, band: profile.ranges.oilTempC).zone, .warningHigh)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 119, band: profile.ranges.oilTempC).zone, .warningHigh)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 120, band: profile.ranges.oilTempC).zone, .criticalHigh)
+
+    // RPM eco range: 1200-2500 RPM
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 1100, band: profile.ranges.rpm).zone, .suboptimalLow)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 1200, band: profile.ranges.rpm).zone, .optimal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 1200, band: profile.ranges.rpm).label, "eco")
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 2500, band: profile.ranges.rpm).zone, .optimal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 2501, band: profile.ranges.rpm).zone, .normal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 5499, band: profile.ranges.rpm).zone, .normal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 5500, band: profile.ranges.rpm).zone, .warningHigh)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 5999, band: profile.ranges.rpm).zone, .warningHigh)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 6000, band: profile.ranges.rpm).zone, .criticalHigh)
+
+    // Throttle, fuel economy (higher is better), and STFT (centered at 0)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 25, band: profile.ranges.avgThrottlePct).label, "eco")
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 45, band: profile.ranges.avgThrottlePct).zone, .normal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 65, band: profile.ranges.avgThrottlePct).zone, .warningHigh)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 75, band: profile.ranges.avgThrottlePct).zone, .criticalHigh)
+
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 20, band: profile.ranges.rideAvgKmpl).zone, .criticalLow)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 25, band: profile.ranges.rideAvgKmpl).zone, .warningLow)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 32, band: profile.ranges.rideAvgKmpl).zone, .normal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 38, band: profile.ranges.rideAvgKmpl).zone, .optimal)
+
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: -22, band: profile.ranges.stftPct).zone, .criticalLow)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: -12, band: profile.ranges.stftPct).zone, .warningLow)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 0, band: profile.ranges.stftPct).zone, .optimal)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 15, band: profile.ranges.stftPct).zone, .warningHigh)
+    XCTAssertEqual(BikeRangeEvaluator.evaluate(value: 25, band: profile.ranges.stftPct).zone, .criticalHigh)
+
+    // BikeProfile Codable round-trip + legacy PersistedAppState decode compatibility
+    let encoded = try JSONEncoder().encode(profile)
+    let decoded = try JSONDecoder().decode(BikeProfile.self, from: encoded)
+    XCTAssertEqual(decoded, profile)
+
+    let legacyAppStateJSON = #"{"fuelTank":{"capacityL":15,"remainingL":12,"reserveL":2,"lastRefillAtMs":1700000000000}}"#
+    let legacyState = try JSONDecoder().decode(PersistedAppState.self, from: Data(legacyAppStateJSON.utf8))
+    XCTAssertNil(legacyState.activeBikeProfileId)
+    XCTAssertNil(legacyState.customBikeProfiles)
+    XCTAssertEqual(legacyState.fuelTank.remainingL, 12)
+  }
+
+  func testRideTelemetryAccumulatorAggregatesAndCrossChecking() {
+    var acc = RideTelemetryAccumulator()
+    let base: Int64 = 1_700_000_000_000
+
+    // Sample 1: idling at traffic light
+    acc.record(
+      sample: TelemetrySample(
+        timestampMs: base, rpm: 1300, speedKmh: 0, mapKpa: 45, throttlePct: 5,
+        stftB1Pct: 0, iatC: 30, oilTempC: 90, fuelRateLh: 0.6, kmpl: nil, ridingState: .stopped),
+      deltaMs: 0, distanceKm: 0, fuelUsedL: 0)
+    // Sample 2: cruising (2s delta)
+    acc.record(
+      sample: TelemetrySample(
+        timestampMs: base + 2_000, rpm: 2200, speedKmh: 50, mapKpa: 55, throttlePct: 25,
+        stftB1Pct: 2, iatC: 31, oilTempC: 112, fuelRateLh: 1.5, kmpl: 33.3, ridingState: .constant),
+      deltaMs: 2_000, distanceKm: 0.02, fuelUsedL: 0.0008)
+    // Sample 3: spirited acceleration (2s delta)
+    acc.record(
+      sample: TelemetrySample(
+        timestampMs: base + 4_000, rpm: 5600, speedKmh: 70, mapKpa: 80, throttlePct: 75,
+        stftB1Pct: 4, iatC: 33, oilTempC: 115, fuelRateLh: 3.0, kmpl: 23.3, ridingState: .acceleration),
+      deltaMs: 2_000, distanceKm: 0.035, fuelUsedL: 0.0012)
+    // Sample 4: BLE gap > 10s must be ignored for time/distance/hot duration/smoothness
+    acc.record(
+      sample: TelemetrySample(
+        timestampMs: base + 24_000, rpm: 2000, speedKmh: 60, mapKpa: 50, throttlePct: 20,
+        stftB1Pct: 0, iatC: 32, oilTempC: 115, fuelRateLh: 1.5, kmpl: 40.0, ridingState: .constant),
+      deltaMs: 20_000, distanceKm: 5.0, fuelUsedL: 0.5)
+
+    let agg = acc.snapshot()
+    XCTAssertTrue(agg.hasData)
+    XCTAssertEqual(agg.sampleCount, 4)
+    XCTAssertEqual(agg.durationSec, 4.0, accuracy: 0.001)
+    XCTAssertEqual(agg.distanceKm, 0.055, accuracy: 0.0001)
+    XCTAssertEqual(agg.movingAvgSpeedKmh, 60.0)
+    XCTAssertEqual(agg.maxSpeedKmh, 70.0)
+    XCTAssertEqual(agg.avgThrottlePct, 31.3)
+    XCTAssertEqual(agg.maxThrottlePct, 75.0)
+    XCTAssertEqual(agg.pctHighThrottle, 25)
+    XCTAssertEqual(agg.pctRpmNearRedline, 25)
+    XCTAssertEqual(agg.oilHotDurationSec, 4.0, accuracy: 0.001)
+    XCTAssertEqual(agg.minOilTempC, 90.0)
+    XCTAssertEqual(agg.maxOilTempC, 115.0)
+    XCTAssertNotNil(agg.avgThrottleDeltaPerSec)
+
+    // WindowStats includes throttle & moving avg speed
+    let buf = TelemetryRingBuffer(capacity: 10)
+    buf.push(TelemetrySample(
+      timestampMs: base, rpm: 1300, speedKmh: 0, mapKpa: 45, throttlePct: 10,
+      stftB1Pct: 0, iatC: 30, oilTempC: 90, fuelRateLh: 0.6, kmpl: nil, ridingState: .stopped))
+    buf.push(TelemetrySample(
+      timestampMs: base + 2_000, rpm: 2200, speedKmh: 60, mapKpa: 55, throttlePct: 30,
+      stftB1Pct: 1, iatC: 31, oilTempC: 115, fuelRateLh: 1.5, kmpl: 40, ridingState: .constant))
+    let win = buf.computeWindowStats(windowSeconds: 30, nowMs: base + 5_000)
+    XCTAssertEqual(win.avgThrottlePct, 20.0)
+    XCTAssertEqual(win.maxThrottlePct, 30.0)
+    XCTAssertEqual(win.movingAvgSpeedKmh, 60.0)
+    XCTAssertEqual(win.avgSpeedKmh, 30.0)
+
+    // Live vs aggregated Fast-Path routing & cross-check prompt formatting
+    let snap = LiveContextSnapshot(
+      connected: true, riding: false, fuelModel: .ols, latest: buf.getLatest(),
+      remainingFuelL: 10.0, tankCapacityL: 15.0, estRangeKm: 220,
+      rideDistanceKm: agg.distanceKm, rideFuelUsedL: agg.fuelUsedL, rideDurationSec: agg.durationSec,
+      rideAvgKmpl: 34.0, rideAvgRpm: agg.avgRpm, rideMaxSpeedKmh: agg.maxSpeedKmh,
+      rideAvgSpeedKmh: agg.movingAvgSpeedKmh, rideAggregates: agg,
+      milOn: false, dtcCount: 0, milDistanceKm: 0, sweepHz: 5.0
+    )
+
+    // Oil temp includes zone verdict
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my oil temp?", snap: snap)?.text,
+      "Engine oil temperature is 115°C, warning high.")
+    // Bare speed & RPM remain live
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my speed?", snap: snap)?.text,
+      "Speed is 60 km/h.")
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my RPM?", snap: snap)?.text,
+      "RPM is 2200.")
+    // Average speed uses moving average + max
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my average speed?", snap: snap)?.text,
+      "Your moving average speed is 60 km/h, max 70 km/h.")
+    // Throttle defaults to aggregated; "right now" returns live
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my throttle?", snap: snap)?.text,
+      "Average throttle is 31%, max 75%, normal.")
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my throttle right now?", snap: snap)?.text,
+      "Throttle position is 30.0%.")
+    // Economy defaults to ride average; "instant" returns live
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my mileage?", snap: snap)?.text,
+      "Fuel economy: ride average 34.0 km/L (normal).")
+    XCTAssertEqual(
+      DeterministicIntentRouter.tryDeterministicAnswer(query: "What is my instant mileage?", snap: snap)?.text,
+      "Instant fuel economy is 40.0 km/L.")
+    // Safety / hypothetical cross-check defers to LLM
+    XCTAssertNil(DeterministicIntentRouter.tryDeterministicAnswer(query: "Is 115 degrees safe to keep riding?", snap: snap))
+
+    let ctx = BikePromptFormatter.buildEphemeralTurnContext(
+      query: "Is 115 degrees safe to keep riding?",
+      snap: snap,
+      ringBuffer: buf,
+      recentRides: []
+    ) ?? ""
+    XCTAssertTrue(ctx.contains("LIVE BIKE STATUS:"))
+    XCTAssertTrue(ctx.contains("oil temp 115 C [WARNING HIGH]"))
+    XCTAssertTrue(ctx.contains("RIDE AGGREGATES:"))
+    XCTAssertTrue(ctx.contains("moving avg speed 60 km/h"))
+    XCTAssertTrue(ctx.contains("avg throttle 31% [NORMAL]"))
+    XCTAssertTrue(ctx.contains("RANGES REFERENCE:"))
+    XCTAssertTrue(ctx.contains("warning 110-119"))
+    XCTAssertTrue(ctx.contains("eco 1200-2500"))
+
+    acc.reset()
+    XCTAssertFalse(acc.snapshot().hasData)
+  }
+
+  func testBikeProfileCatalogAndRideStoragePersistence() async throws {
+    // Customizing a built-in profile stores an override; reverting drops it.
+    var customList: [BikeProfile] = []
+    var editedCB = BikeProfile.cb350rs
+    editedCB.ranges.oilTempC.warningMax = 125
+    editedCB.ranges.rpm.optimalMax = 2800
+    customList = BikeProfileCatalog.upsert(editedCB, in: customList)
+    XCTAssertTrue(BikeProfileCatalog.isCustomizedBuiltIn(BikeProfile.cb350rs.id, custom: customList))
+    XCTAssertEqual(BikeProfileCatalog.resolveActive(id: BikeProfile.cb350rs.id, custom: customList).ranges.oilTempC.warningMax, 125)
+
+    // Saving factory values removes the redundant override.
+    customList = BikeProfileCatalog.upsert(.cb350rs, in: customList)
+    XCTAssertFalse(BikeProfileCatalog.isCustomizedBuiltIn(BikeProfile.cb350rs.id, custom: customList))
+    XCTAssertTrue(customList.isEmpty)
+
+    // Duplicate generates unique id/name and sanitization fixes inverted bounds.
+    let existing = Set(BikeProfileCatalog.allProfiles(custom: customList).map(\.id))
+    var dup = BikeProfileCatalog.makeDuplicate(of: .cb350rs, existingIds: existing)
+    dup.name = "  "
+    dup.tankCapacityL = 12.0
+    dup.reserveL = 18.0
+    dup.ranges.oilTempC.coldBelow = 85
+    dup.ranges.oilTempC.optimalMin = 70
+    dup.ranges.oilTempC.optimalMax = 60
+    dup.ranges.oilTempC.normalMax = 50
+    dup.ranges.oilTempC.warningMax = 40
+    dup.ranges.rpm.optimalMin = 3000
+    dup.ranges.rpm.optimalMax = 2000
+    dup.ranges.rpm.normalMax = 1800
+    dup.ranges.rpm.warningMax = 1500
+    dup.ranges.rpmRedline = 1200
+    dup.ranges.rpmGaugeMax = 1000
+    let clean = BikeProfileCatalog.sanitized(dup)
+    XCTAssertEqual(clean.name, "My Motorcycle")
+    XCTAssertEqual(clean.reserveL, 12.0)
+    XCTAssertEqual(clean.ranges.oilTempC.optimalMin, 85)
+    XCTAssertEqual(clean.ranges.oilTempC.optimalMax, 85)
+    XCTAssertEqual(clean.ranges.oilTempC.normalMax, 85)
+    XCTAssertEqual(clean.ranges.oilTempC.warningMax, 85)
+    XCTAssertEqual(clean.ranges.rpm.optimalMax, 3000)
+    XCTAssertGreaterThanOrEqual(clean.ranges.rpmRedline, 3001)
+    XCTAssertGreaterThan(clean.ranges.rpmGaugeMax, clean.ranges.rpmRedline)
+
+    var customBike = BikeProfileCatalog.makeDuplicate(of: .cb350rs, existingIds: existing)
+    customBike.name = "Interceptor 650"
+    customBike.cylinders = 2
+    customBike.tankCapacityL = 13.7
+    customBike.reserveL = 2.5
+    customList = BikeProfileCatalog.upsert(customBike, in: customList)
+    XCTAssertEqual(BikeProfileCatalog.allProfiles(custom: customList).count, 2)
+
+    // Persist and reload through RideStorage (app_state.json).
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("bike_profile_storage_\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let storage = RideStorage(baseDirectoryURL: tempDir)
+    let savedState = PersistedAppState(
+      fuelTank: FuelTankState(capacityL: 13.7, remainingL: 10.5, reserveL: 2.5, lastRefillAtMs: 1_700_000_000_000),
+      lastAdapter: nil,
+      activeBikeProfileId: customBike.id,
+      customBikeProfiles: customList
+    )
+    await storage.saveAppState(savedState)
+    let reloaded = await storage.loadAppState()
+    XCTAssertEqual(reloaded.activeBikeProfileId, customBike.id)
+    XCTAssertEqual(reloaded.customBikeProfiles?.count, 1)
+    let resolved = BikeProfileCatalog.resolveActive(id: reloaded.activeBikeProfileId, custom: reloaded.customBikeProfiles ?? [])
+    XCTAssertEqual(resolved.name, "Interceptor 650")
+    XCTAssertEqual(resolved.cylinders, 2)
+
+    // Delete custom reverts resolution cleanly back to built-in default.
+    customList = BikeProfileCatalog.deleteOrReset(id: customBike.id, from: reloaded.customBikeProfiles ?? [])
+    XCTAssertEqual(BikeProfileCatalog.resolveActive(id: customBike.id, custom: customList).id, BikeProfile.cb350rs.id)
   }
 }

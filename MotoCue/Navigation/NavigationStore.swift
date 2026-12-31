@@ -697,6 +697,25 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
   }
 
+  /// Speaks the upcoming maneuver cue on explicit rider request (e.g. Honda Back button).
+  /// Uses `.commandAck` so it bypasses mute and routes cleanly through speech arbitration.
+  @discardableResult
+  func speakNextTurnCue() -> String? {
+    let nav = currentSnapshot
+    guard nav.active else { return nil }
+    let distText: String
+    if nav.nextDistM >= 1000 {
+      distText = String(format: "%.1f kilometers", Double(nav.nextDistM) / 1000.0)
+    } else {
+      distText = "\(NavigationEngine.roundMetersForSpeech(nav.nextDistM)) meters"
+    }
+    let cleanStep = nav.nextStep.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+    let flyHint = nav.onFlyover ? " You are on the flyover." : ""
+    let text = "In \(distText), \(cleanStep).\(flyHint)"
+    emitOrEnqueueCue(NavigationCue(kind: .commandAck, text: text, isTimeCritical: false))
+    return text
+  }
+
   /// Synchronous check for `RideVoiceCoordinator.triggerEntTap()`.
   /// Returns `true` when an active 10-second alternate route prompt was consumed so the
   /// ENT tap accepts the faster route WITHOUT waking the mic or CallKit.

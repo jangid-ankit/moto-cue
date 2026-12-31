@@ -401,6 +401,114 @@ final class RideVoiceCoordinator: ObservableObject {
     }
   }
 
+  /// Handles Honda handlebar `Up (01)`, `Down (02)`, and `Back (03)` short taps.
+  /// - `Up`: Spotify next track.
+  /// - `Down`: Spotify previous track.
+  /// - `Back`: Cancel active voice turn or nav cue; if navigating, speak next nav cue; otherwise toggle Spotify play/pause.
+  func triggerHondaButtonTap(_ button: HondaButton) {
+    switch button {
+    case .ent:
+      triggerEntTap()
+
+    case .up:
+      guard let spotify, spotify.isConnected else {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "up_spotify_disconnected")
+        statusBanner = "Up: connect Spotify for next track"
+        return
+      }
+      lastLoggedHondaState = honda.snapshot.state
+      rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "up_next_track")
+      statusBanner = "Spotify: Next track"
+      Task { @MainActor [weak self] in
+        let result = await spotify.execute(.next)
+        if case .failure(let error) = result {
+          self?.rideLogger?.recordError(subsystem: "spotify", message: error.localizedDescription, recoverable: true)
+          self?.statusBanner = "Spotify: \(error.spokenMessage)"
+        }
+      }
+
+    case .down:
+      guard let spotify, spotify.isConnected else {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "down_spotify_disconnected")
+        statusBanner = "Down: connect Spotify for previous track"
+        return
+      }
+      lastLoggedHondaState = honda.snapshot.state
+      rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "down_prev_track")
+      statusBanner = "Spotify: Previous track"
+      Task { @MainActor [weak self] in
+        let result = await spotify.execute(.previous)
+        if case .failure(let error) = result {
+          self?.rideLogger?.recordError(subsystem: "spotify", message: error.localizedDescription, recoverable: true)
+          self?.statusBanner = "Spotify: \(error.spokenMessage)"
+        }
+      }
+
+    case .back:
+      let entActive: Bool
+      if audioEngineMode == .entOnDemand && isRideVoiceArmed {
+        switch ridePhase {
+        case .activatingAudio, .listeningTurn, .listeningFollowUp, .thinking, .speaking:
+          entActive = true
+        default:
+          entActive = false
+        }
+      } else {
+        entActive = false
+      }
+
+      if entActive || llm.isGenerating || tts.isSpeaking {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "back_cancel_turn")
+        cancelActiveTurn(reason: "back_cancel")
+        if audioEngineMode == .entOnDemand && isRideVoiceArmed {
+          ridePhase = .entReady
+          statusBanner = "Cancelled · ENT Ready"
+        } else {
+          statusBanner = "Turn cancelled via Back"
+        }
+      } else if activeNavCueToken != nil {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "back_cancel_nav_cue")
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          await self.cancelActiveNavCueAsync(clearDeferred: false)
+          if self.isRideVoiceArmed && self.ridePhase == .thinking && self.alwaysOnTurnID == nil {
+            self.ridePhase = .listeningGated
+          }
+          if self.isRideVoiceArmed && self.stt.isRecording && !self.ridePhase.isInteractiveVoiceActive {
+            self.stt.setMuted(false)
+          }
+          self.statusBanner = "Nav cue dismissed via Back"
+        }
+      } else if let text = navigation?.speakNextTurnCue() {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "back_next_nav_cue")
+        statusBanner = "Next cue: \(text)"
+      } else if let spotify, spotify.isConnected {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "back_spotify_play_pause")
+        statusBanner = "Spotify: Toggling playback…"
+        Task { @MainActor [weak self] in
+          let result = await spotify.togglePlayPause()
+          switch result {
+          case .success(let isPlaying):
+            self?.statusBanner = isPlaying ? "Spotify: Playing" : "Spotify: Paused"
+          case .failure(let error):
+            self?.rideLogger?.recordError(subsystem: "spotify", message: error.localizedDescription, recoverable: true)
+            self?.statusBanner = "Spotify: \(error.spokenMessage)"
+          }
+        }
+      } else {
+        lastLoggedHondaState = honda.snapshot.state
+        rideLogger?.recordHondaEvent(state: honda.snapshot.state, entAction: "back_idle")
+        statusBanner = "Back: no active route"
+      }
+    }
+  }
+
   // MARK: - Private: Always-On Gated Wiring
 
   private func wireAlwaysOnSTT() {
@@ -623,8 +731,8 @@ final class RideVoiceCoordinator: ObservableObject {
 
       Task { @MainActor [weak self] in
         guard let self else { return }
-        // Bypass RMS gate in ENT On-Demand so rider speech inside the 8s window starts immediately.
-        let ok = await self.stt.startRecording(configureAudioSession: false, bypassGate: true)
+        // Respect rider's configured Gate mode (RMS Gate vs Always-On) and +6dB RPM boost.
+        let ok = await self.stt.startRecording(configureAudioSession: false, bypassGate: false)
         guard self.activeListenID == listenID, self.activeLineContinuation != nil, self.isRideVoiceArmed, !Task.isCancelled else {
           if ok { self.stt.stopRecording() }
           if self.activeListenID == listenID {
@@ -706,6 +814,9 @@ final class RideVoiceCoordinator: ObservableObject {
   private func wireCallbacks() {
     honda.onShortEntTap = { [weak self] in
       self?.triggerEntTap()
+    }
+    honda.onButtonTap = { [weak self] button in
+      self?.triggerHondaButtonTap(button)
     }
 
     honda.onStateTransition = { [weak self] snap in

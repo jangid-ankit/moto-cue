@@ -28,7 +28,11 @@ enum DeterministicIntentRouter {
   )
 
   private static let trendOrEvaluationRegex = try! NSRegularExpression(
-    pattern: "\\b(growing|rising|falling|dropping|warming|heating|cooling|increasing|decreasing|spiking|climbing|getting hotter|getting colder|going up|going down|rate|change|changing|higher end|lower end|high side|low side|is it okay|is that okay|is it ok|is that ok|is it good|is that good|is it bad|is that bad|is it safe|is that safe|is it normal|is that normal|too high|too low|too fast|too slow|within range|healthy|normal)\\b"
+    pattern: "\\b(growing|rising|falling|dropping|warming|heating|cooling|increasing|decreasing|spiking|climbing|getting hotter|getting colder|going up|going down|rate|change|changing|higher end|lower end|high side|low side|is it okay|is that okay|is it ok|is that ok|is it good|is that good|is it bad|is that bad|is it safe|is that safe|is it normal|is that normal|safe to|okay to|ok to|keep riding|keep going|overheat|overheating|lugging|too high|too low|too fast|too slow|too hot|too cold|within range|in range|healthy|normal|optimal|suboptimal|warning|critical|riding style|throttle behavior|throttle behaviour|riding hard|degrees?|celsius)\\b"
+  )
+
+  private static let explicitLiveQualifierRegex = try! NSRegularExpression(
+    pattern: "\\b(right now|current|currently|instant|instantaneous|at the moment|live|this second)\\b"
   )
 
   private static let pastOrFutureMetricRegex = try! NSRegularExpression(
@@ -40,7 +44,7 @@ enum DeterministicIntentRouter {
   )
 
   private static let bikeQueryRegex = try! NSRegularExpression(
-    pattern: "\\b(rpm|revs?|speed|fast|slow|throttle|tps|gear|shift|oil|engine|temp|temperature|hot|cold|coolant|iat|intake|map|manifold|pressure|stft|trim|fuel|tank|range|mileage|kmpl|km/l|economy|efficiency|fault|codes?|dtc|dtcs|mil|check engine|diagnostic|diagnostics|obd|ble|ride|riding|trip|distance|covered|ridden|traveled|travelled|cruise|cb350|bike|motorcycle|refuel|refueling)\\b"
+    pattern: "\\b(rpm|revs?|speed|fast|slow|throttle|tps|gear|shift|oil|engine|temp|temperature|hot|cold|coolant|overheat|overheating|lugging|redline|iat|intake|map|manifold|pressure|stft|trim|fuel|tank|range|mileage|kmpl|km/l|economy|efficiency|fault|codes?|dtc|dtcs|mil|check engine|diagnostic|diagnostics|obd|ble|ride|riding|trip|distance|covered|ridden|traveled|travelled|cruise|cb350|bike|motorcycle|refuel|refueling|degrees?|celsius|throttle behavior|throttle behaviour|riding style)\\b"
   )
 
   private static let navigationQueryRegex = try! NSRegularExpression(
@@ -119,9 +123,11 @@ enum DeterministicIntentRouter {
   /// or "next turn" always belong to Navigation.
   static func trySpotifyIntent(
     query: String,
-    isConnected: Bool = true
+    isConnected: Bool = true,
+    playlists: [SpotifyPlaylist] = []
   ) -> SpotifyIntentResult? {
-    let q = normalizeQuery(query)
+    let rawNormalized = normalizeQuery(query)
+    let q = stripLeadingConversationalFiller(from: rawNormalized)
     guard !q.isEmpty, q.count <= 96 else { return nil }
     let words = q.split(separator: " ").count
     guard words <= 12 else { return nil }
@@ -129,10 +135,18 @@ enum DeterministicIntentRouter {
     let hasNegation = matches("\\b(don'?t|do not|never)\\b", in: q)
     guard !hasNegation else { return nil }
 
-    // Switch playlist: "change/switch playlist to <name>", "play playlist <name>", "play my <name> playlist".
+    // List user playlists: "what are my playlists", "list my spotify playlists", "which playlists do I have".
+    if !matches("\\b(nav|navigation|alerts?|cues?|tolls?|reroute|obd)\\b", in: q),
+       matches("\\b(what(?:\\s+are|\\s*'s|\\s+is)|list|show|read|which|tell\\s+me)\\b.*\\bplaylists?\\b|\\bmy\\s+spotify\\s+playlists?\\b", in: q)
+    {
+      return SpotifyIntentResult(command: .listPlaylists)
+    }
+
+    // Switch playlist: "change/switch playlist to <name>", "play playlist <name>", "play my <name> playlist",
+    // and (when `playlists` is supplied) bare "play my <saved playlist name>".
     // Checked before the generic bike/nav keyword guard so playlist names like "Road Trip" or "Highway Mix" match cleanly.
     if !matches("\\b(nav|navigation|alerts?|cues?|tolls?|reroute|obd)\\b", in: q),
-       let playlistQuery = extractPlaylistQuery(from: q)
+       let playlistQuery = extractPlaylistQuery(from: q, playlists: playlists)
     {
       return SpotifyIntentResult(command: .playPlaylist(query: playlistQuery))
     }
@@ -144,7 +158,7 @@ enum DeterministicIntentRouter {
       return nil
     }
 
-    let isExplicitMedia = matches("\\b(spotify|music|song|track|audio|playback|volume|playlist|shuffle)\\b", in: q)
+    let isExplicitMedia = matches("\\b(spotify|music|song|track|audio|playback|volume|playlist|playlists|shuffle)\\b", in: q)
     // When disconnected, only match explicit media/Spotify queries so bare words
     // like "pause" or "next" don't hijack non-music prompts.
     guard isConnected || isExplicitMedia else { return nil }
@@ -224,14 +238,29 @@ enum DeterministicIntentRouter {
     return nil
   }
 
-  private static func extractPlaylistQuery(from q: String) -> String? {
+  private static func stripLeadingConversationalFiller(from q: String) -> String {
+    var current = q
+    let prefixPattern = "^(?:uh|um|er|erm|ah|oh|hmm|okay|ok|alright|hey|well|so|then|and|actually|please|can\\s+you|could\\s+you|would\\s+you)\\s+"
+    for _ in 0..<5 {
+      let next = current.replacingOccurrences(of: prefixPattern, with: "", options: .regularExpression)
+      if next == current { break }
+      current = next
+    }
+    return current.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private static func extractPlaylistQuery(
+    from q: String,
+    playlists: [SpotifyPlaylist] = []
+  ) -> String? {
     let ns = q as NSString
-    let patterns = [
+    let explicitPatterns = [
       "^(?:please\\s+)?(?:change|switch)(?:\\s+(?:the|my))?\\s+playlist\\s+to\\s+(.+?)(?:\\s+on\\s+spotify)?$",
       "^(?:please\\s+)?(?:change|switch|put\\s+on|play)\\s+(?:to\\s+)?(?:the\\s+|my\\s+)?playlist\\s+(.+?)(?:\\s+on\\s+spotify)?$",
       "^(?:please\\s+)?(?:change|switch|put\\s+on|play)\\s+(?:to\\s+)?(?:the\\s+|my\\s+)?(.+?)\\s+playlist(?:\\s+on\\s+spotify)?$",
     ]
-    for pattern in patterns {
+    let reserved: Set<String> = ["to", "the", "my", "a", "next", "previous", "prev", "this", "that", "it", "music", "song", "track", "spotify", "playback"]
+    for pattern in explicitPatterns {
       guard let regex = try? NSRegularExpression(pattern: pattern),
             let match = regex.firstMatch(in: q, range: NSRange(location: 0, length: ns.length)),
             match.numberOfRanges >= 2
@@ -239,8 +268,27 @@ enum DeterministicIntentRouter {
       let cleaned = ns.substring(with: match.range(at: 1))
         .replacingOccurrences(of: "\\s+on\\s+spotify$", with: "", options: .regularExpression)
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      let reserved: Set<String> = ["to", "the", "my", "a", "next", "previous", "prev", "this", "that", "it"]
       if cleaned.count >= 2 && !reserved.contains(cleaned) {
+        return cleaned
+      }
+    }
+
+    // Without the word "playlist" (e.g. "Then play my Evening wrap up"), only match if
+    // the candidate fuzzy-matches a real saved playlist in `playlists`.
+    guard !playlists.isEmpty else { return nil }
+    let implicitPatterns = [
+      "^(?:please\\s+)?(?:change|switch|put\\s+on|play)\\s+(?:to\\s+)?(?:the\\s+|my\\s+)?(.+?)(?:\\s+on\\s+spotify)?$",
+    ]
+    for pattern in implicitPatterns {
+      guard let regex = try? NSRegularExpression(pattern: pattern),
+            let match = regex.firstMatch(in: q, range: NSRange(location: 0, length: ns.length)),
+            match.numberOfRanges >= 2
+      else { continue }
+      let cleaned = ns.substring(with: match.range(at: 1))
+        .replacingOccurrences(of: "\\s+on\\s+spotify$", with: "", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard cleaned.count >= 2, !reserved.contains(cleaned) else { continue }
+      if SpotifyPlaylistMatcher.bestMatch(query: cleaned, in: playlists) != nil {
         return cleaned
       }
     }
@@ -500,8 +548,10 @@ enum DeterministicIntentRouter {
        !matches("\\b(why|compare|trend|explain|should|last ride|previous|recent|past|last \\d+|rides)\\b", in: q)
     {
       let text: String
-      if let avg = snap.rideAvgRpm {
-        text = "Your average RPM for this ride is \(Int(avg.rounded()))."
+      if let avg = snap.rideAvgRpm ?? snap.rideAggregates?.avgRpm {
+        let eval = BikeRangeEvaluator.evaluate(value: avg, band: snap.bikeProfile.ranges.rpm)
+        let maxPart = snap.rideAggregates?.maxRpm.map { ", max \(Int($0.rounded()))" } ?? ""
+        text = "Your average RPM for this ride is \(Int(avg.rounded()))\(maxPart), \(eval.label)."
       } else {
         text = "Not enough RPM samples recorded yet for this ride to compute an average."
       }
@@ -515,7 +565,10 @@ enum DeterministicIntentRouter {
        !matches("\\b(why|compare|trend|explain|should|last ride|previous|recent|past|last \\d+|rides)\\b", in: q)
     {
       let text: String
-      if let avg = snap.rideAvgSpeedKmh {
+      if let moving = snap.rideAggregates?.movingAvgSpeedKmh {
+        let maxPart = (snap.rideMaxSpeedKmh ?? snap.rideAggregates?.maxSpeedKmh).map { ", max \(Int($0.rounded())) km/h" } ?? ""
+        text = "Your moving average speed is \(Int(moving.rounded())) km/h\(maxPart)."
+      } else if let avg = snap.rideAvgSpeedKmh {
         text = "Your average speed for this ride is \(Int(avg.rounded())) km/h."
       } else {
         text = "Not enough live ride data yet to calculate average speed."
@@ -666,8 +719,13 @@ enum DeterministicIntentRouter {
        words <= 10,
        !matches(pastOrFutureMetricRegex, in: q)
     {
+      let wantsLive = matches(explicitLiveQualifierRegex, in: q)
       let text: String
-      if snap.connected, let tps = l?.throttlePct {
+      if !wantsLive, let avgTps = snap.rideAggregates?.avgThrottlePct {
+        let eval = BikeRangeEvaluator.evaluate(value: avgTps, band: snap.bikeProfile.ranges.avgThrottlePct)
+        let maxPart = snap.rideAggregates?.maxThrottlePct.map { String(format: ", max %.0f%%", $0) } ?? ""
+        text = String(format: "Average throttle is %.0f%%%@, %@.", avgTps, maxPart, eval.label)
+      } else if snap.connected, let tps = l?.throttlePct {
         text = String(format: "Throttle position is %.1f%%.", tps)
       } else {
         text = "Throttle position is not available right now."
@@ -682,7 +740,8 @@ enum DeterministicIntentRouter {
     {
       let text: String
       if snap.connected, let oil = l?.oilTempC {
-        text = String(format: "Engine oil temperature is %.0f°C.", oil)
+        let eval = BikeRangeEvaluator.evaluate(value: oil, band: snap.bikeProfile.ranges.oilTempC)
+        text = String(format: "Engine oil temperature is %.0f°C, %@.", oil, eval.label)
       } else {
         text = "Oil temperature is not available right now."
       }
@@ -731,17 +790,24 @@ enum DeterministicIntentRouter {
        words <= 8,
        !matches(pastOrFutureMetricRegex, in: q)
     {
-      var parts: [String] = []
-      if let kmpl = l?.kmpl {
-        parts.append(String(format: "instant %.1f km/L", kmpl))
+      let wantsLive = matches(explicitLiveQualifierRegex, in: q)
+      if wantsLive, let kmpl = l?.kmpl {
+        return DeterministicAnswer(
+          intent: "efficiency",
+          text: String(format: "Instant fuel economy is %.1f km/L.", kmpl))
       }
-      if let avg = snap.rideAvgKmpl {
-        parts.append(String(format: "ride average %.1f km/L", avg))
+      var parts: [String] = []
+      if let avg = snap.rideAvgKmpl ?? snap.rideAggregates?.avgKmpl {
+        let eval = BikeRangeEvaluator.evaluate(value: avg, band: snap.bikeProfile.ranges.rideAvgKmpl)
+        parts.append(String(format: "ride average %.1f km/L (%@)", avg, eval.label))
+      }
+      if let kmpl = l?.kmpl, parts.isEmpty {
+        parts.append(String(format: "instant %.1f km/L", kmpl))
       }
       if !parts.isEmpty {
         return DeterministicAnswer(
           intent: "efficiency",
-          text: "Fuel economy (\(snap.fuelModel.rawValue)): \(parts.joined(separator: ", ")).")
+          text: "Fuel economy: \(parts.joined(separator: ", ")).")
       }
       return DeterministicAnswer(
         intent: "efficiency",

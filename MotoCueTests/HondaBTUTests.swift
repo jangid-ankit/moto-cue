@@ -89,6 +89,45 @@ final class HondaBTUTests: XCTestCase {
     XCTAssertEqual(trace.count, 12)
     XCTAssertEqual(trace.recent.count, 10)
     XCTAssertEqual(trace.recent.first, "#12   04   +650 ms")
+
+    var wide = HondaButtonTrace(maxEntries: 25)
+    for i in 0..<15 { wide.record("RX-ASN 01 02 00 01", at: Double(i)) }
+    XCTAssertEqual(wide.recent.count, 15)
+    wide.clear()
+    XCTAssertEqual(wide.count, 0)
+    XCTAssertTrue(wide.recent.isEmpty)
+
+    XCTAssertEqual(HondaBTUManager.assignmentCommand(requestID: 1, buttonID: 4), Data([1, 1, 0, 4, 2]))
+    XCTAssertEqual(HondaBTUManager.assignmentCommand(requestID: 0x0102, buttonID: 3), Data([1, 2, 1, 3, 2]))
+  }
+
+  func testFourButtonRegistrationOrderAndTrackerDebounce() {
+    // ENT (4) registers first (required), followed by Up (1), Down (2), Back (3).
+    XCTAssertEqual(HondaButton.registrationOrder.map(\.requestID), [1, 2, 3, 4])
+    XCTAssertEqual(HondaButton.registrationOrder.map(\.button), [.ent, .up, .down, .back])
+
+    var tracker = HondaButtonTracker()
+    // Up tap fires immediately; repeated byte within releaseGap is debounced.
+    XCTAssertEqual(tracker.receive(Data([1]), at: 1.0), [HondaButtonEvent(button: .up, gesture: .short)])
+    XCTAssertEqual(tracker.receive(Data([1]), at: 1.2), [])
+    // After releaseGap of silence (1.2 -> 1.8 = 0.6s), next tap fires cleanly.
+    XCTAssertEqual(tracker.receive(Data([1]), at: 1.8), [HondaButtonEvent(button: .up, gesture: .short)])
+    // Down & Back fire immediately on transition.
+    XCTAssertEqual(tracker.receive(Data([2]), at: 1.9), [HondaButtonEvent(button: .down, gesture: .short)])
+    XCTAssertEqual(tracker.receive(Data([3]), at: 2.0), [HondaButtonEvent(button: .back, gesture: .short)])
+
+    // Pending ENT tap flushes as .short when another button is pressed.
+    XCTAssertEqual(tracker.receive(Data([4]), at: 2.2), [])
+    XCTAssertEqual(
+      tracker.receive(Data([3]), at: 2.4),
+      [
+        HondaButtonEvent(button: .ent, gesture: .short),
+        HondaButtonEvent(button: .back, gesture: .short),
+      ]
+    )
+    // Unknown byte resets debounce and emits nothing.
+    XCTAssertEqual(tracker.receive(Data([9]), at: 2.5), [])
+    XCTAssertNil(tracker.release())
   }
 
   func testShortAndRepeatedHold() {

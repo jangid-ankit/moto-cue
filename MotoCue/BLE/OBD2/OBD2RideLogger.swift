@@ -46,7 +46,8 @@ enum OBDFuelEstimator {
     speedKmh: Double?,
     iatC: Double?,
     stftPct: Double?,
-    mode: OBDFuelModelMode
+    mode: OBDFuelModelMode,
+    params: BikeFuelModelParams = BikeProfile.cb350rs.fuelModel
   ) -> (fuelRateLh: Double?, kmpl: Double?) {
     guard let rpm, let mapKpa, rpm >= 0, mapKpa > 0 else { return (nil, nil) }
     if rpm == 0 { return (0, nil) }
@@ -54,12 +55,12 @@ enum OBDFuelEstimator {
     let rawLh: Double
     switch mode {
     case .ols:
-      rawLh = max(0, olsInterceptLh + olsRpmMapPsiSlope * (rpm * mapKpa * kpaToPsi))
+      rawLh = max(0, params.olsInterceptLh + params.olsRpmMapPsiSlope * (rpm * mapKpa * kpaToPsi))
     case .speedDensity:
-      let iatKelvin = max(200.0, (iatC ?? defaultIatC) + 273.15)
-      let maf = (mapKpa * displacementL * volumetricEfficiency * (rpm / 120.0)) / (rSpecificAir * iatKelvin)
+      let iatKelvin = max(200.0, (iatC ?? params.defaultIatC) + 273.15)
+      let maf = (mapKpa * params.displacementL * params.volumetricEfficiency * (rpm / 120.0)) / (rSpecificAir * iatKelvin)
       let clampedTrim = max(-30.0, min(30.0, stftPct ?? 0.0))
-      rawLh = ((maf / (afr * fuelDensityGPerL)) * 3600.0) * (1.0 + clampedTrim / 100.0)
+      rawLh = ((maf / (params.afr * params.fuelDensityGPerL)) * 3600.0) * (1.0 + clampedTrim / 100.0)
     }
 
     let fuelLh = (rawLh * 1000).rounded() / 1000
@@ -176,6 +177,9 @@ final class OBD2RideLogger {
   private var bucketSpeedSum = 0.0
   private var bucketSpeedCount = 0
   private var bucketMaxSpeed: Double?
+  private var bucketThrottleSum = 0.0
+  private var bucketThrottleCount = 0
+  private var bucketMaxThrottle: Double?
   private var bucketMapSum = 0.0
   private var bucketMapCount = 0
   private var bucketFuelSum = 0.0
@@ -398,6 +402,7 @@ final class OBD2RideLogger {
     bucketSamples = 0
     bucketRpmSum = 0; bucketRpmCount = 0; bucketMaxRpm = nil
     bucketSpeedSum = 0; bucketSpeedCount = 0; bucketMaxSpeed = nil
+    bucketThrottleSum = 0; bucketThrottleCount = 0; bucketMaxThrottle = nil
     bucketMapSum = 0; bucketMapCount = 0
     bucketFuelSum = 0; bucketFuelCount = 0
     bucketKmplSum = 0; bucketKmplCount = 0
@@ -421,6 +426,10 @@ final class OBD2RideLogger {
     if let spd = s.speedKmh {
       bucketSpeedSum += spd; bucketSpeedCount += 1
       bucketMaxSpeed = bucketMaxSpeed.map { max($0, spd) } ?? spd
+    }
+    if let tps = s.throttlePct {
+      bucketThrottleSum += tps; bucketThrottleCount += 1
+      bucketMaxThrottle = bucketMaxThrottle.map { max($0, tps) } ?? tps
     }
     if let map = s.mapKpa { bucketMapSum += map; bucketMapCount += 1 }
     if let fuel = estFuelLh { bucketFuelSum += fuel; bucketFuelCount += 1 }
@@ -455,6 +464,8 @@ final class OBD2RideLogger {
       "maxRpm": bucketMaxRpm ?? NSNull(),
       "avgSpeedKmh": avg(bucketSpeedSum, bucketSpeedCount),
       "maxSpeedKmh": bucketMaxSpeed ?? NSNull(),
+      "avgThrottlePct": avg(bucketThrottleSum, bucketThrottleCount),
+      "maxThrottlePct": bucketMaxThrottle ?? NSNull(),
       "avgMapKpa": avg(bucketMapSum, bucketMapCount),
       "avgFuelLh": avg(bucketFuelSum, bucketFuelCount),
       "avgKmpl": avg(bucketKmplSum, bucketKmplCount),

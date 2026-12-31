@@ -96,6 +96,7 @@ enum SpotifyVoiceCommand: Equatable, Sendable {
   case volumeDown(step: Int = 15)
   case setVolume(percent: Int)
   case playPlaylist(query: String)
+  case listPlaylists
   case setShuffle(enabled: Bool)
   case setRepeat(mode: SpotifyRepeatMode)
 
@@ -110,17 +111,41 @@ enum SpotifyVoiceCommand: Equatable, Sendable {
     case .volumeDown: return "spotify_volume_down"
     case .setVolume: return "spotify_volume_set"
     case .playPlaylist: return "spotify_play_playlist"
+    case .listPlaylists: return "spotify_list_playlists"
     case .setShuffle(let enabled): return enabled ? "spotify_shuffle_on" : "spotify_shuffle_off"
     case .setRepeat(let mode): return "spotify_repeat_\(mode.rawValue)"
     }
   }
 
-  /// Silent transport/mode commands execute immediately with no spoken confirmation on success.
+  /// Human-readable result saved in chat history & ride logs even when executed silently (no TTS).
+  var defaultSuccessMessage: String {
+    switch self {
+    case .pause: return "Paused Spotify."
+    case .resume: return "Resumed Spotify."
+    case .next: return "Skipped to next track."
+    case .previous: return "Skipped to previous track."
+    case .nowPlaying: return "Checked now playing."
+    case .volumeUp: return "Volume up."
+    case .volumeDown: return "Volume down."
+    case .setVolume(let pct): return "Volume set to \(pct)%."
+    case .playPlaylist(let query): return "Playing playlist \(query)."
+    case .listPlaylists: return "Listed playlists."
+    case .setShuffle(let enabled): return enabled ? "Shuffle on." : "Shuffle off."
+    case .setRepeat(let mode):
+      switch mode {
+      case .off: return "Repeat off."
+      case .track: return "Repeat track."
+      case .context: return "Repeat playlist."
+      }
+    }
+  }
+
+  /// Silent transport/mode/playlist-switch commands execute immediately with no TTS ack on success.
   var isSilentExecute: Bool {
     switch self {
-    case .nowPlaying, .playPlaylist:
+    case .nowPlaying, .listPlaylists:
       return false
-    case .pause, .resume, .next, .previous, .volumeUp, .volumeDown, .setVolume, .setShuffle, .setRepeat:
+    case .pause, .resume, .next, .previous, .volumeUp, .volumeDown, .setVolume, .playPlaylist, .setShuffle, .setRepeat:
       return true
     }
   }
@@ -128,9 +153,9 @@ enum SpotifyVoiceCommand: Equatable, Sendable {
   /// Close the ENT On-Demand turn immediately so A2DP music resumes without the 8s wait.
   var shouldAutoCloseTurn: Bool {
     switch self {
-    case .pause, .resume, .next, .previous, .volumeUp, .volumeDown, .setVolume, .setShuffle, .setRepeat:
+    case .pause, .resume, .next, .previous, .volumeUp, .volumeDown, .setVolume, .playPlaylist, .setShuffle, .setRepeat:
       return true
-    case .nowPlaying, .playPlaylist:
+    case .nowPlaying, .listPlaylists:
       return false
     }
   }
@@ -219,6 +244,22 @@ struct SpotifyPlaybackState: Equatable, Sendable {
     }
     let status = isPlaying ? "playing" : "paused"
     return "NOW PLAYING: \(track)\(artistPart)\(albumPart) (\(status))"
+  }
+
+  func with(isPlaying: Bool) -> SpotifyPlaybackState {
+    SpotifyPlaybackState(
+      isPlaying: isPlaying,
+      trackName: trackName,
+      artistName: artistName,
+      albumName: albumName,
+      deviceName: deviceName,
+      volumePercent: volumePercent,
+      supportsVolume: supportsVolume,
+      progressMs: progressMs,
+      durationMs: durationMs,
+      shuffleState: shuffleState,
+      repeatState: repeatState
+    )
   }
 }
 
@@ -570,22 +611,33 @@ final class SpotifyClient: @unchecked Sendable {
     try await sendEmptyCommand(req)
   }
 
-  func fetchPlaylists(limit: Int = 50, accessToken: String) async throws -> [SpotifyPlaylist] {
-    let clampedLimit = max(1, min(50, limit))
-    let req = makeAPIRequest(
-      path: "me/playlists",
-      method: "GET",
-      accessToken: accessToken,
-      queryItems: [URLQueryItem(name: "limit", value: String(clampedLimit))]
-    )
-    let (data, response) = try await dataLoader(req)
-    guard let http = response as? HTTPURLResponse else {
-      throw SpotifyError.decodingFailed("Non-HTTP response")
+  func fetchPlaylists(limit: Int = 50, maxTotal: Int = 200, accessToken: String) async throws -> [SpotifyPlaylist] {
+    let pageSize = max(1, min(50, limit))
+    var collected: [SpotifyPlaylist] = []
+    var offset = 0
+    while collected.count < maxTotal {
+      let req = makeAPIRequest(
+        path: "me/playlists",
+        method: "GET",
+        accessToken: accessToken,
+        queryItems: [
+          URLQueryItem(name: "limit", value: String(pageSize)),
+          URLQueryItem(name: "offset", value: String(offset)),
+        ]
+      )
+      let (data, response) = try await dataLoader(req)
+      guard let http = response as? HTTPURLResponse else {
+        throw SpotifyError.decodingFailed("Non-HTTP response")
+      }
+      guard (200..<300).contains(http.statusCode) else {
+        throw mapAPIError(statusCode: http.statusCode, data: data)
+      }
+      let page = try Self.decodePlaylists(data: data)
+      collected.append(contentsOf: page)
+      if page.count < pageSize { break }
+      offset += page.count
     }
-    guard (200..<300).contains(http.statusCode) else {
-      throw mapAPIError(statusCode: http.statusCode, data: data)
-    }
-    return try Self.decodePlaylists(data: data)
+    return Array(collected.prefix(maxTotal))
   }
 
   func playPlaylist(uri: String, accessToken: String) async throws {

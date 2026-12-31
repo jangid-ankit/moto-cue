@@ -609,13 +609,13 @@ private struct ConsoleEconomyBlock: View {
     let oilTempC = latest?.oilTempC
     let iatC = latest?.iatC
     let throttlePct = latest?.throttlePct
-    let isOilHot = ConsoleClusterMath.isOilHot(oilTempC)
+    let isOilHot = ConsoleClusterMath.isOilHot(oilTempC, profile: telemetry.activeBikeProfile)
     let economyFontSize = min(54, max(34, availableHeight * 0.28))
     let secondaryFontSize = min(28, max(20, availableHeight * 0.16))
 
     let estRangeKm = LiveContextSnapshot.estimateConservativeRangeKm(
       remainingL: telemetry.fuelTank.remainingL,
-      avgKmpl: telemetry.activeRide?.avgKmpl ?? 35.0,
+      avgKmpl: telemetry.activeRide?.avgKmpl ?? telemetry.rideAggregates.avgKmpl ?? telemetry.activeBikeProfile.fuelModel.fallbackKmpl,
       reserveL: telemetry.fuelTank.reserveL
     )
     let risk = ConsoleClusterMath.fuelRiskLevel(
@@ -656,7 +656,7 @@ private struct ConsoleEconomyBlock: View {
       // Oil / Intake / Throttle
       HStack(alignment: .top, spacing: 10) {
         VStack(alignment: .leading, spacing: 2) {
-          Text(ConsoleClusterMath.oilStatus(for: oilTempC))
+          Text(ConsoleClusterMath.oilStatus(for: oilTempC, profile: telemetry.activeBikeProfile))
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(isOilHot ? palette.oilHot : palette.mutedText)
             .lineLimit(1)

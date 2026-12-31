@@ -190,9 +190,9 @@ struct VoiceAndComputeSettingsSheet: View {
 
         Toggle("8s Follow-Up Window After Reply", isOn: $rideVoice.followUpWindowEnabled)
         Toggle("Switch Direct Mode to A2DP for TTS", isOn: $rideVoice.useA2DPForDockedTTS)
-      } else {
-        MicGateControlStrip(session: stt)
       }
+
+      MicGateControlStrip(session: stt)
     }
   }
 

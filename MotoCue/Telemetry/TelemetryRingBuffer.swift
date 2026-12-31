@@ -78,6 +78,8 @@ final class TelemetryRingBuffer {
 
     var rpmSum = 0.0, rpmN = 0, maxRpm = -Double.infinity
     var spdSum = 0.0, spdN = 0, maxSpd = -Double.infinity
+    var movingSpdSum = 0.0, movingSpdN = 0
+    var tpsSum = 0.0, tpsN = 0, maxTps = -Double.infinity
     var mapSum = 0.0, mapN = 0
     var fuelSum = 0.0, fuelN = 0
     var kmplSum = 0.0, kmplN = 0
@@ -97,6 +99,15 @@ final class TelemetryRingBuffer {
         spdSum += spd
         spdN += 1
         if spd > maxSpd { maxSpd = spd }
+        if spd >= RideTelemetryAccumulator.movingSpeedThresholdKmh {
+          movingSpdSum += spd
+          movingSpdN += 1
+        }
+      }
+      if let tps = s.throttlePct {
+        tpsSum += tps
+        tpsN += 1
+        if tps > maxTps { maxTps = tps }
       }
       if let map = s.mapKpa {
         mapSum += map
@@ -134,7 +145,10 @@ final class TelemetryRingBuffer {
       avgRpm: rpmN > 0 ? Int((rpmSum / Double(rpmN)).rounded()) : nil,
       maxRpm: rpmN > 0 ? Int(maxRpm.rounded()) : nil,
       avgSpeedKmh: spdN > 0 ? ((spdSum / Double(spdN)) * 10).rounded() / 10 : nil,
+      movingAvgSpeedKmh: movingSpdN > 0 ? ((movingSpdSum / Double(movingSpdN)) * 10).rounded() / 10 : nil,
       maxSpeedKmh: spdN > 0 ? Int(maxSpd.rounded()) : nil,
+      avgThrottlePct: tpsN > 0 ? ((tpsSum / Double(tpsN)) * 10).rounded() / 10 : nil,
+      maxThrottlePct: tpsN > 0 ? ((maxTps) * 10).rounded() / 10 : nil,
       avgMapKpa: mapN > 0 ? ((mapSum / Double(mapN)) * 10).rounded() / 10 : nil,
       avgFuelLh: fuelN > 0 ? ((fuelSum / Double(fuelN)) * 100).rounded() / 100 : nil,
       avgKmpl: kmplN > 0 ? ((kmplSum / Double(kmplN)) * 10).rounded() / 10 : nil,
@@ -155,6 +169,7 @@ final class TelemetryRingBuffer {
 /// user turn so the static system prompt KV + short-conv prefix stays 100% cached.
 enum BikePromptFormatter {
   static func formatLiveSnapshotForPrompt(_ snap: LiveContextSnapshot) -> String {
+    let profile = snap.bikeProfile
     if !snap.connected {
       let rangeStr = snap.estRangeKm.map { "\($0) km" } ?? "unavailable"
       return String(
@@ -162,36 +177,111 @@ enum BikePromptFormatter {
         snap.remainingFuelL, snap.tankCapacityL, rangeStr)
     }
 
-    var parts: [String] = [
+    var lines: [String] = []
+    var instantParts: [String] = [
       "OBD2 connected (\(String(format: "%.1f", snap.sweepHz)) Hz)",
       snap.riding ? "recording ride" : "not recording",
     ]
     if let l = snap.latest {
-      if let rpm = l.rpm { parts.append("\(Int(rpm.rounded())) RPM") }
-      if let spd = l.speedKmh { parts.append("speed \(Int(spd.rounded())) km/h") }
-      if let map = l.mapKpa { parts.append("manifold pressure \(Int(map.rounded())) kPa") }
-      if let tps = l.throttlePct { parts.append(String(format: "throttle %.1f%%", tps)) }
-      if let oil = l.oilTempC { parts.append(String(format: "oil temp %.0f C", oil)) }
-      if let iat = l.iatC { parts.append(String(format: "intake air %.0f C", iat)) }
+      if let oil = l.oilTempC {
+        let eval = BikeRangeEvaluator.evaluate(value: oil, band: profile.ranges.oilTempC)
+        let adviceNote = eval.zone.isNotable ? eval.advice.map { " (\($0))" } ?? "" : ""
+        instantParts.append(String(format: "oil temp %.0f C [%@]%@", oil, eval.label.uppercased(), adviceNote))
+      }
+      if let iat = l.iatC {
+        let eval = BikeRangeEvaluator.evaluate(value: iat, band: profile.ranges.iatC)
+        let tag = eval.zone.isNotable ? " [\(eval.label.uppercased())]" : ""
+        instantParts.append(String(format: "intake air %.0f C%@", iat, tag))
+      }
+      if l.ridingState == .stopped && (l.rpm ?? 0) > 0 {
+        instantParts.append("engine idling")
+      } else {
+        instantParts.append("state \(l.ridingState.rawValue)")
+      }
+    }
+    instantParts.append(String(format: "fuel remaining %.1f L of %.0f L", snap.remainingFuelL, snap.tankCapacityL))
+    if let range = snap.estRangeKm {
+      instantParts.append("estimated range \(range) km (reserve excluded)")
+    }
+    if let milOn = snap.milOn {
+      instantParts.append("check engine light \(milOn ? "ON" : "OFF") with \(snap.dtcCount ?? 0) fault codes")
+    }
+    if let l = snap.latest, snap.rideAggregates == nil {
+      if let rpm = l.rpm { instantParts.append("\(Int(rpm.rounded())) RPM") }
+      if let spd = l.speedKmh { instantParts.append("speed \(Int(spd.rounded())) km/h") }
+      if let map = l.mapKpa { instantParts.append("manifold pressure \(Int(map.rounded())) kPa") }
+      if let tps = l.throttlePct { instantParts.append(String(format: "throttle %.1f%%", tps)) }
       if let stft = l.stftB1Pct {
         let sign = stft >= 0 ? "+" : ""
-        parts.append(String(format: "fuel trim %@%.1f%%", sign, stft))
+        instantParts.append(String(format: "fuel trim %@%.1f%%", sign, stft))
       }
-      if let rate = l.fuelRateLh { parts.append(String(format: "fuel rate %.2f L/h", rate)) }
-      if let kmpl = l.kmpl { parts.append(String(format: "instant economy %.1f km/L", kmpl)) }
-      if l.ridingState == .stopped && (l.rpm ?? 0) > 0 {
-        parts.append("engine idling")
-      } else {
-        parts.append("state \(l.ridingState.rawValue)")
+      if let rate = l.fuelRateLh { instantParts.append(String(format: "fuel rate %.2f L/h", rate)) }
+      if let kmpl = l.kmpl { instantParts.append(String(format: "instant economy %.1f km/L", kmpl)) }
+    }
+    lines.append("LIVE BIKE STATUS: " + instantParts.joined(separator: ", ") + ".")
+
+    if let agg = snap.rideAggregates, agg.hasData {
+      let mins = Int((agg.durationSec / 60.0).rounded())
+      var aggParts: [String] = [String(format: "%.2f km in %d min", agg.distanceKm, mins)]
+      if let moveSpd = agg.movingAvgSpeedKmh {
+        aggParts.append("moving avg speed \(Int(moveSpd.rounded())) km/h")
       }
-    }
-    parts.append(String(format: "fuel remaining %.1f L of %.0f L", snap.remainingFuelL, snap.tankCapacityL))
-    if let range = snap.estRangeKm {
-      parts.append("estimated range \(range) km")
-    }
-    if snap.riding {
+      if let overallSpd = agg.overallAvgSpeedKmh {
+        aggParts.append("overall avg speed \(Int(overallSpd.rounded())) km/h")
+      }
+      if let maxSpd = agg.maxSpeedKmh ?? snap.rideMaxSpeedKmh {
+        aggParts.append("max speed \(Int(maxSpd.rounded())) km/h")
+      }
+      if let avgRpm = agg.avgRpm ?? snap.rideAvgRpm {
+        let eval = BikeRangeEvaluator.evaluate(value: avgRpm, band: profile.ranges.rpm)
+        aggParts.append("avg \(Int(avgRpm.rounded())) RPM [\(eval.label.uppercased())]")
+      }
+      if let maxRpm = agg.maxRpm {
+        aggParts.append("max \(Int(maxRpm.rounded())) RPM")
+      }
+      if let pctRed = agg.pctRpmNearRedline, pctRed > 0 {
+        aggParts.append("\(pctRed)% near redline")
+      }
+      if let avgTps = agg.avgThrottlePct {
+        let eval = BikeRangeEvaluator.evaluate(value: avgTps, band: profile.ranges.avgThrottlePct)
+        aggParts.append(String(format: "avg throttle %.0f%% [%@]", avgTps, eval.label.uppercased()))
+      }
+      if let maxTps = agg.maxThrottlePct {
+        aggParts.append(String(format: "max throttle %.0f%%", maxTps))
+      }
+      if let pctHigh = agg.pctHighThrottle, pctHigh > 0 {
+        aggParts.append("\(pctHigh)% high throttle (>60%)")
+      }
+      if let dTps = agg.avgThrottleDeltaPerSec {
+        aggParts.append(String(format: "throttle rate %.1f%%/s", dTps))
+      }
+      if let avgKmpl = snap.rideAvgKmpl ?? agg.avgKmpl {
+        let eval = BikeRangeEvaluator.evaluate(value: avgKmpl, band: profile.ranges.rideAvgKmpl)
+        aggParts.append(String(format: "avg %.1f km/L [%@]", avgKmpl, eval.label.uppercased()))
+      }
+      if let avgMap = agg.avgMapKpa {
+        aggParts.append("avg MAP \(Int(avgMap.rounded())) kPa")
+      }
+      if let avgStft = agg.avgStftPct {
+        let sign = avgStft >= 0 ? "+" : ""
+        let eval = BikeRangeEvaluator.evaluate(value: avgStft, band: profile.ranges.stftPct)
+        aggParts.append(String(format: "avg fuel trim %@%.1f%% [%@]", sign, avgStft, eval.label.uppercased()))
+      }
+      if let maxOil = agg.maxOilTempC {
+        aggParts.append(String(format: "max oil %.0f C", maxOil))
+      }
+      if agg.oilHotDurationSec >= 5.0 {
+        aggParts.append(String(format: "hot oil %.0fs", agg.oilHotDurationSec))
+      }
+      let accel = agg.stateBreakdownPct[.acceleration] ?? 0
+      let cruise = agg.stateBreakdownPct[.constant] ?? 0
+      let decel = agg.stateBreakdownPct[.deceleration] ?? 0
+      let stop = agg.stateBreakdownPct[.stopped] ?? 0
+      aggParts.append("riding \(accel)% accel/\(cruise)% cruise/\(decel)% decel/\(stop)% stopped")
+      lines.append("RIDE AGGREGATES: " + aggParts.joined(separator: ", ") + ".")
+    } else if snap.riding {
       let min = Int((snap.rideDurationSec / 60).rounded())
-      var rideText = String(format: "current ride %.2f km in %d min", snap.rideDistanceKm, min)
+      var rideText = String(format: "RIDE AGGREGATES: current ride %.2f km in %d min", snap.rideDistanceKm, min)
       if let avgKmpl = snap.rideAvgKmpl {
         rideText += String(format: ", avg %.1f km/L", avgKmpl)
       }
@@ -204,12 +294,10 @@ enum BikePromptFormatter {
       if let avgRpm = snap.rideAvgRpm {
         rideText += ", avg \(Int(avgRpm.rounded())) RPM"
       }
-      parts.append(rideText)
+      lines.append(rideText + ".")
     }
-    if let milOn = snap.milOn {
-      parts.append("check engine light \(milOn ? "ON" : "OFF") with \(snap.dtcCount ?? 0) fault codes")
-    }
-    return "LIVE BIKE STATUS: " + parts.joined(separator: ", ") + "."
+
+    return lines.joined(separator: "\n")
   }
 
   static func formatWindowStatsForPrompt(_ stats: WindowStats) -> String {
@@ -219,8 +307,11 @@ enum BikePromptFormatter {
     var parts: [String] = ["\(stats.sampleCount) samples"]
     if let avgRpm = stats.avgRpm { parts.append("avg \(avgRpm) RPM") }
     if let maxRpm = stats.maxRpm { parts.append("max \(maxRpm) RPM") }
+    if let moveSpd = stats.movingAvgSpeedKmh { parts.append(String(format: "moving avg speed %.1f km/h", moveSpd)) }
     if let avgSpd = stats.avgSpeedKmh { parts.append(String(format: "avg speed %.1f km/h", avgSpd)) }
     if let maxSpd = stats.maxSpeedKmh { parts.append("max speed \(maxSpd) km/h") }
+    if let avgTps = stats.avgThrottlePct { parts.append(String(format: "avg throttle %.1f%%", avgTps)) }
+    if let maxTps = stats.maxThrottlePct { parts.append(String(format: "max throttle %.1f%%", maxTps)) }
     if let avgMap = stats.avgMapKpa { parts.append(String(format: "avg MAP %.0f kPa", avgMap)) }
     if let avgKmpl = stats.avgKmpl { parts.append(String(format: "avg economy %.1f km/L", avgKmpl)) }
     if let avgFuel = stats.avgFuelLh { parts.append(String(format: "avg fuel rate %.2f L/h", avgFuel)) }
@@ -310,13 +401,36 @@ enum BikePromptFormatter {
 
     var blocks: [String] = []
     let wantsBikeBlock = isBikeQuery || windowSec != nil || (!hasNav && snap.connected && !isSpotifyQuery)
+    let profile = snap.bikeProfile
+    let combinedQuery = ([query] + priorQueries).joined(separator: " ").lowercased()
+    let wantsThrottleRef = combinedQuery.contains("throttle") || combinedQuery.contains("tps") || combinedQuery.contains("style") || combinedQuery.contains("hard")
+    let wantsEconomyRef = combinedQuery.contains("mileage") || combinedQuery.contains("kmpl") || combinedQuery.contains("km/l") || combinedQuery.contains("economy") || combinedQuery.contains("efficiency") || combinedQuery.contains("fuel")
+    let wantsStftRef = combinedQuery.contains("stft") || combinedQuery.contains("trim") || combinedQuery.contains("rich") || combinedQuery.contains("lean")
+    let wantsIatRef = combinedQuery.contains("iat") || combinedQuery.contains("intake") || combinedQuery.contains("ambient")
+    let includeRpmRef = combinedQuery.contains("rpm") || combinedQuery.contains("rev") || combinedQuery.contains("redline") || combinedQuery.contains("lug") || combinedQuery.contains("eco") || combinedQuery.contains("shift") || wantsEconomyRef
     if hasLiveOrRides && wantsBikeBlock {
       blocks.append(formatLiveSnapshotForPrompt(snap))
       if isBikeQuery {
-        blocks.append("BIKE SPEC: Honda CB350RS, air-cooled single (no liquid coolant sensor), 15 L tank (2 L reserve). Normal oil temp 60-115 C.")
+        blocks.append(profile.promptSummaryLine)
+        blocks.append(profile.rangesReferenceLine(
+          includeOil: true,
+          includeRpm: includeRpmRef || (!wantsThrottleRef && !wantsStftRef && !wantsIatRef),
+          includeThrottle: wantsThrottleRef,
+          includeEconomy: wantsEconomyRef,
+          includeStft: wantsStftRef,
+          includeIat: wantsIatRef
+        ))
       }
     } else if isBikeQuery {
-      blocks.append("BIKE SPEC: Honda CB350RS, air-cooled single (no liquid coolant sensor), 15 L tank (2 L reserve). Normal oil temp 60-115 C.")
+      blocks.append(profile.promptSummaryLine)
+      blocks.append(profile.rangesReferenceLine(
+        includeOil: true,
+        includeRpm: includeRpmRef || (!wantsThrottleRef && !wantsStftRef && !wantsIatRef),
+        includeThrottle: wantsThrottleRef,
+        includeEconomy: wantsEconomyRef,
+        includeStft: wantsStftRef,
+        includeIat: wantsIatRef
+      ))
     }
     if let navSnapshot, navSnapshot.active {
       blocks.append(formatNavigationSnapshotForPrompt(navSnapshot))

@@ -10,6 +10,8 @@ struct BikeDiagnosticsSheet: View {
   @State private var rawCommandInput = "ATRV"
   @State private var rawCommandOutput = ""
   @State private var isSendingRaw = false
+  @State private var probeButtonID = 1
+  @State private var copiedHondaTrace = false
 
   init(honda: HondaBTUStore, telemetry: TelemetryStore) {
     self.honda = honda
@@ -26,6 +28,7 @@ struct BikeDiagnosticsSheet: View {
         rawConsoleSection
         supportedPidsSection
         hondaTraceSection
+        hondaProbeSection
       }
       .navigationTitle("Bike Diagnostics")
       .navigationBarTitleDisplayMode(.inline)
@@ -161,6 +164,58 @@ struct BikeDiagnosticsSheet: View {
             .font(.caption2.monospaced())
         }
       }
+    }
+  }
+
+  private var hondaProbeSection: some View {
+    Section {
+      Text("Press Up/Down/Back in Ready mode first. If silent, probe an ID on assign (4F5FBE6B), check RX-ASN, tap Commit 03, then press the buttons.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+
+      Stepper("Candidate ID: \(probeButtonID) (0x\(String(format: "%02X", probeButtonID)))", value: $probeButtonID, in: 1...15)
+        .font(.subheadline)
+        .padding(.vertical, 2)
+
+      HStack(spacing: 10) {
+        Button("Probe") {
+          honda.probeButtonRegistration(buttonID: UInt8(probeButtonID), assignType: 2)
+        }
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispProminentButtonStyle(compact: true, cornerRadius: 8))
+        .disabled(!honda.snapshot.isConnected)
+
+        Button("Commit 03") {
+          honda.commitButtonRegistration()
+        }
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
+        .disabled(!honda.snapshot.isConnected)
+
+        Spacer()
+
+        Button(copiedHondaTrace ? "Copied" : "Copy") {
+          UIPasteboard.general.string = honda.snapshot.recent.joined(separator: "\n")
+          copiedHondaTrace = true
+          Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            copiedHondaTrace = false
+          }
+        }
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
+        .disabled(honda.snapshot.recent.isEmpty)
+
+        Button("Clear") {
+          honda.clearButtonTrace()
+        }
+        .font(.caption.weight(.semibold))
+        .buttonStyle(CrispBorderedButtonStyle(compact: true, cornerRadius: 8))
+        .disabled(honda.snapshot.recent.isEmpty)
+      }
+      .padding(.vertical, 4)
+    } header: {
+      Text("Button Probe (Parked Only)")
     }
   }
 }
