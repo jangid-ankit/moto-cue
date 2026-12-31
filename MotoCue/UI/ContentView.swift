@@ -4,11 +4,15 @@ struct ContentView: View {
   let app: AppContainer
 
   @AppStorage("ui.developerLabEnabled") private var developerLabEnabled: Bool = false
+  @AppStorage(SetupReadiness.onboardingDismissedVersionKey) private var onboardingDismissedVersion: Int = 0
   @AppStorage(AppAppearance.storageKey) private var appearanceRaw: String = AppAppearance.system.rawValue
   @AppStorage(AppAppearance.consoleAlwaysDarkKey) private var consoleAlwaysDark: Bool = false
+  @Environment(\.scenePhase) private var scenePhase
   @State private var selectedTab: Int = 0
   @State private var showDeveloperLabSheet = false
   @State private var showLiveConsole = false
+  @State private var showSetupSheet = false
+  @State private var didEvaluateAutoSetup = false
 
   private var selectedAppearance: AppAppearance {
     AppAppearance(rawValue: appearanceRaw) ?? .system
@@ -25,7 +29,8 @@ struct ContentView: View {
         telemetry: app.telemetry,
         rideVoice: app.rideVoice,
         onOpenLiveConsole: { showLiveConsole = true },
-        onOpenDeveloperLab: { showDeveloperLabSheet = true }
+        onOpenDeveloperLab: { showDeveloperLabSheet = true },
+        onOpenSetup: { showSetupSheet = true }
       )
       .tabItem {
         Label("Ride", systemImage: "waveform.path.ecg")
@@ -73,6 +78,10 @@ struct ContentView: View {
     .onAppear {
       app.navigation.setNavTabVisible(selectedTab == 1 && !showLiveConsole)
       app.navigation.setConsoleNavVisible(showLiveConsole)
+      maybeAutoPresentSetup(phase: scenePhase)
+    }
+    .onChange(of: scenePhase) { _, phase in
+      maybeAutoPresentSetup(phase: phase)
     }
     .onChange(of: selectedTab) { _, tab in
       app.navigation.setNavTabVisible(tab == 1 && !showLiveConsole)
@@ -85,6 +94,20 @@ struct ContentView: View {
       if !enabled && selectedTab >= 3 {
         selectedTab = 0
       }
+    }
+    .sheet(isPresented: $showSetupSheet) {
+      SetupFlowView(
+        app: app,
+        stt: app.stt,
+        llm: app.llm,
+        tts: app.tts,
+        downloader: app.llm.downloader,
+        honda: app.honda,
+        telemetry: app.telemetry,
+        navigation: app.navigation,
+        spotify: app.spotify
+      )
+      .preferredColorScheme(selectedAppearance.colorScheme)
     }
     .sheet(isPresented: $showDeveloperLabSheet) {
       DeveloperLabSheet(
@@ -115,6 +138,20 @@ struct ContentView: View {
       }
     }
     .preferredColorScheme(selectedAppearance.colorScheme)
+  }
+
+  private func maybeAutoPresentSetup(phase: ScenePhase) {
+    guard !didEvaluateAutoSetup, phase == .active else { return }
+    didEvaluateAutoSetup = true
+    app.refreshAssetStatus()
+    let readiness = SetupReadinessSnapshotBuilder.make(app: app)
+    if SetupReadiness.shouldAutoPresent(
+      dismissedVersion: onboardingDismissedVersion,
+      sceneIsActive: phase == .active,
+      hasMissingCoreSetup: readiness.hasMissingCoreSetup
+    ) {
+      showSetupSheet = true
+    }
   }
 }
 

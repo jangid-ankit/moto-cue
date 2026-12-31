@@ -17,6 +17,7 @@ struct HondaBTUSnapshot: Equatable, Sendable {
   let recent: [String]
   let count: Int
   let device: String
+  var registeredButtons: Set<HondaButton> = []
 }
 
 /// App-owned so an iOS Bluetooth restoration launch works before SwiftUI mounts.
@@ -103,6 +104,7 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
   private var trace = HondaButtonTrace(maxEntries: 25)
   private var assignTimeout: DispatchWorkItem?
   private var nextProbeRequestID: UInt16 = 5
+  private var registeredButtons: Set<HondaButton> = []
   private var allowTap: Bool { defaults.object(forKey: "honda.allowTap") as? Bool ?? true }
   private var autoRequestPhoneMode: Bool {
     defaults.object(forKey: "honda.autoRequestPhoneMode") as? Bool ?? false
@@ -128,7 +130,8 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
       autoRequestPhoneMode: autoRequestPhoneMode,
       recent: trace.recent,
       count: trace.count,
-      device: bike?.name ?? Self.targetName
+      device: bike?.name ?? Self.targetName,
+      registeredButtons: registeredButtons
     )
   }
 
@@ -383,6 +386,7 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
     remaining.removeAll()
     subscriptions.removeAll()
     writes.removeAll()
+    registeredButtons.removeAll()
   }
 
   // During ignition-off, pending GATT operations can fail before didDisconnect.
@@ -653,6 +657,9 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
           assignTimeout?.cancel()
           assignTimeout = nil
           let accepted = bytes.count >= 4 && [1, 13].contains(bytes[3])
+          if accepted {
+            registeredButtons.insert(step.button)
+          }
           if index == 0 && !accepted {
             return fail("ENT assignment rejected")
           }

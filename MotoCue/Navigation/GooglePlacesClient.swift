@@ -424,11 +424,17 @@ final class GooglePlacesClient: Sendable {
   func autocompletePlaces(
     query: String,
     locationBias: RouteLatLng?,
-    sessionToken: String
+    sessionToken: String,
+    apiKeyOverride: String? = nil
   ) async throws -> [PlaceAutocompleteSuggestion] {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard trimmed.count >= 2 else { return [] }
-    let apiKey = try resolveAPIKey()
+    let apiKey: String
+    if let override = apiKeyOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+      apiKey = override
+    } else {
+      apiKey = try resolveAPIKey()
+    }
     let payload = PlacesAutocompleteRequest.make(
       input: trimmed,
       sessionToken: sessionToken,

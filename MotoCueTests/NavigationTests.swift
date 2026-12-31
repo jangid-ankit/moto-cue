@@ -1078,6 +1078,56 @@ final class NavigationTests: XCTestCase {
     XCTAssertTrue(rawURL.contains("ChIJ%2Ftest%3Fa=1%23frag%2520"))
     XCTAssertFalse(rawURL.contains("ChIJ/test"))
   }
+
+  func testHomeDestinationVoiceResolution() {
+    let home = SavedDestination(
+      name: "Home Bandra",
+      address: "Bandra West, Mumbai",
+      latitude: 19.0596,
+      longitude: 72.8295,
+      placeId: "ChIJhome123"
+    )
+
+    // With saved home: works even when navigation is inactive.
+    for phrase in [
+      "navigate home",
+      "destination as home",
+      "set destination to home",
+      "take me home",
+      "route to home",
+    ] {
+      let res = DeterministicIntentRouter.tryNavigationIntent(
+        query: phrase,
+        navSnapshot: .inactive,
+        homeDestination: home
+      )
+      XCTAssertEqual(res?.command, .navigateHome, "Failed for phrase: \(phrase)")
+      XCTAssertEqual(res?.answer.intent, "nav_home")
+      XCTAssertTrue(res?.answer.text.contains("Home Bandra") == true)
+    }
+
+    // Without saved home: returns clear prompt to set Home, no command.
+    let unset = DeterministicIntentRouter.tryNavigationIntent(
+      query: "navigate home",
+      navSnapshot: .inactive,
+      homeDestination: nil
+    )
+    XCTAssertNil(unset?.command)
+    XCTAssertEqual(unset?.answer.intent, "nav_home_unset")
+    XCTAssertTrue(unset?.answer.text.contains("Setup") == true)
+
+    // Negation and unrelated phrases do not trigger home navigation.
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(
+      query: "don't navigate home",
+      navSnapshot: .inactive,
+      homeDestination: home
+    ))
+    XCTAssertNil(DeterministicIntentRouter.tryNavigationIntent(
+      query: "how far from home",
+      navSnapshot: .inactive,
+      homeDestination: home
+    ))
+  }
 }
 
 private final class LockBox<Value>: @unchecked Sendable {

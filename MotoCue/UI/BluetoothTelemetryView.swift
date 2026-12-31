@@ -369,7 +369,7 @@ private struct LiveTankStatusView: View {
   }
 }
 
-private struct OBD2ScanSheet: View {
+struct OBD2ScanSheet: View {
   @ObservedObject var telemetry: TelemetryStore
   @Environment(\.dismiss) private var dismiss
 
@@ -442,7 +442,7 @@ private struct OBD2ScanSheet: View {
   }
 }
 
-private struct BikeProfileEditorSheet: View {
+struct BikeProfileEditorSheet: View {
   @ObservedObject var telemetry: TelemetryStore
   @Environment(\.dismiss) private var dismiss
   @Environment(\.colorScheme) private var colorScheme

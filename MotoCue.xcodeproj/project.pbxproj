@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		AA0000000000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000001 /* AppDelegate.swift */; };
 		AA0000000000000000000002 /* MotoCueApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000002 /* MotoCueApp.swift */; };
+		AA0000000000000000000050 /* SetupReadiness.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000050 /* SetupReadiness.swift */; };
 		AA0000000000000000000003 /* HondaCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000003 /* HondaCrypto.swift */; };
 		AA0000000000000000000004 /* HondaENT.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000004 /* HondaENT.swift */; };
 		AA0000000000000000000005 /* HondaBTUManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000005 /* HondaBTUManager.swift */; };
@@ -41,6 +42,7 @@
 		AA000000000000000000001D /* RideVoiceCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001D /* RideVoiceCoordinator.swift */; };
 		AA000000000000000000001E /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001E /* ContentView.swift */; };
 		AA000000000000000000001F /* LeanRideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001F /* LeanRideView.swift */; };
+		AA0000000000000000000051 /* SetupFlowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000051 /* SetupFlowView.swift */; };
 		AA0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift */; };
 		AA0000000000000000000021 /* BluetoothTelemetryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000021 /* BluetoothTelemetryView.swift */; };
 		AA0000000000000000000022 /* ComponentLabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000022 /* ComponentLabView.swift */; };
@@ -98,6 +100,7 @@
 /* Begin PBXFileReference section */
 		BB0000000000000000000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		BB0000000000000000000002 /* MotoCueApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotoCueApp.swift; sourceTree = "<group>"; };
+		BB0000000000000000000050 /* SetupReadiness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupReadiness.swift; sourceTree = "<group>"; };
 		BB0000000000000000000003 /* HondaCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HondaCrypto.swift; sourceTree = "<group>"; };
 		BB0000000000000000000004 /* HondaENT.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HondaENT.swift; sourceTree = "<group>"; };
 		BB0000000000000000000005 /* HondaBTUManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HondaBTUManager.swift; sourceTree = "<group>"; };
@@ -130,6 +133,7 @@
 		BB000000000000000000001D /* RideVoiceCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideVoiceCoordinator.swift; sourceTree = "<group>"; };
 		BB000000000000000000001E /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		BB000000000000000000001F /* LeanRideView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeanRideView.swift; sourceTree = "<group>"; };
+		BB0000000000000000000051 /* SetupFlowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupFlowView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAndComputeSettingsSheet.swift; sourceTree = "<group>"; };
 		BB0000000000000000000021 /* BluetoothTelemetryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BluetoothTelemetryView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000022 /* ComponentLabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComponentLabView.swift; sourceTree = "<group>"; };
@@ -218,6 +222,7 @@
 			children = (
 				BB0000000000000000000001 /* AppDelegate.swift */,
 				BB0000000000000000000002 /* MotoCueApp.swift */,
+				BB0000000000000000000050 /* SetupReadiness.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -293,6 +298,7 @@
 				BB000000000000000000001E /* ContentView.swift */,
 				BB0000000000000000000042 /* AppTheme.swift */,
 				BB000000000000000000001F /* LeanRideView.swift */,
+				BB0000000000000000000051 /* SetupFlowView.swift */,
 				BB0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift */,
 				BB000000000000000000002A /* SharedVoiceComponents.swift */,
 				BB000000000000000000002B /* BikeDiagnosticsSheet.swift */,
@@ -496,6 +502,7 @@
 			files = (
 				AA0000000000000000000001 /* AppDelegate.swift in Sources */,
 				AA0000000000000000000002 /* MotoCueApp.swift in Sources */,
+				AA0000000000000000000050 /* SetupReadiness.swift in Sources */,
 				AA0000000000000000000003 /* HondaCrypto.swift in Sources */,
 				AA0000000000000000000004 /* HondaENT.swift in Sources */,
 				AA0000000000000000000005 /* HondaBTUManager.swift in Sources */,
@@ -527,6 +534,7 @@
 				AA000000000000000000001E /* ContentView.swift in Sources */,
 				AA0000000000000000000040 /* AppTheme.swift in Sources */,
 				AA000000000000000000001F /* LeanRideView.swift in Sources */,
+				AA0000000000000000000051 /* SetupFlowView.swift in Sources */,
 				AA0000000000000000000020 /* VoiceAndComputeSettingsSheet.swift in Sources */,
 				AA0000000000000000000029 /* SharedVoiceComponents.swift in Sources */,
 				AA000000000000000000002A /* BikeDiagnosticsSheet.swift in Sources */,

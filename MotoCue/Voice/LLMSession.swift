@@ -616,7 +616,8 @@ final class LLMSession: ObservableObject {
         query: trimmed,
         navSnapshot: nav.currentSnapshot,
         etaDate: nav.etaDate,
-        lastSpokenCue: nav.lastSpokenCue?.text)
+        lastSpokenCue: nav.lastSpokenCue?.text,
+        homeDestination: telemetry?.homeDestination)
     } : nil
     let spotifyIntent = (utilityAnswer == nil && navIntent == nil) ? spotify.flatMap { store in
       DeterministicIntentRouter.trySpotifyIntent(

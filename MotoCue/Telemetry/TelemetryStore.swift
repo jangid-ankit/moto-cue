@@ -49,6 +49,7 @@ final class TelemetryStore: ObservableObject {
   private(set) var fuelTank: FuelTankState = .makeDefault()
   @Published private(set) var activeBikeProfile: BikeProfile = .cb350rs
   @Published private(set) var customBikeProfiles: [BikeProfile] = []
+  @Published private(set) var homeDestination: SavedDestination?
   @Published private(set) var lastAdapter: SavedAdapterInfo?
   @Published private(set) var rides: [RideSummary] = []
   @Published private(set) var activeRide: RideSummary?
@@ -97,6 +98,7 @@ final class TelemetryStore: ObservableObject {
   private var didMutateFuelTank = false
   private var didMutateLastAdapter = false
   private var didMutateBikeProfiles = false
+  private var didMutateHomeDestination = false
   private var observers: [NSObjectProtocol] = []
   private weak var rideLogger: RideSessionLogger?
 
@@ -361,12 +363,19 @@ final class TelemetryStore: ObservableObject {
     displayClock.tick &+= 1
   }
 
+  func setHomeDestination(_ destination: SavedDestination?) {
+    didMutateHomeDestination = true
+    homeDestination = destination
+    persistAppState()
+  }
+
   private func persistedAppStateSnapshot() -> PersistedAppState {
     PersistedAppState(
       fuelTank: fuelTank,
       lastAdapter: lastAdapter,
       activeBikeProfileId: activeBikeProfile.id,
-      customBikeProfiles: customBikeProfiles.isEmpty ? nil : customBikeProfiles
+      customBikeProfiles: customBikeProfiles.isEmpty ? nil : customBikeProfiles,
+      homeDestination: homeDestination
     )
   }
 
@@ -508,6 +517,9 @@ final class TelemetryStore: ObservableObject {
     if !didMutateLastAdapter {
       lastAdapter = appState.lastAdapter
     }
+    if !didMutateHomeDestination {
+      homeDestination = appState.homeDestination
+    }
     var mergedById: [String: RideSummary] = [:]
     for r in recoveredRides { mergedById[r.id] = r }
     for r in rides { mergedById[r.id] = r }
@@ -557,7 +569,7 @@ final class TelemetryStore: ObservableObject {
           guard let self else { return }
           self.appStateString = "background"
           self.manager.setAppContext(appState: "background", screenAwake: self.keepScreenAwake)
-          if self.didMutateFuelTank || self.didMutateBikeProfiles {
+          if self.didMutateFuelTank || self.didMutateBikeProfiles || self.didMutateHomeDestination {
             let persisted = self.persistedAppStateSnapshot()
             await self.storage.saveAppState(persisted)
           }

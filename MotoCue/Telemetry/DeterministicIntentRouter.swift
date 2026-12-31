@@ -318,13 +318,32 @@ enum DeterministicIntentRouter {
     query: String,
     navSnapshot: NavigationSnapshot,
     etaDate: Date? = nil,
-    lastSpokenCue: String? = nil
+    lastSpokenCue: String? = nil,
+    homeDestination: SavedDestination? = nil
   ) -> NavigationIntentResult? {
     let q = normalizeQuery(query)
     guard !q.isEmpty, q.count <= 96 else { return nil }
     let words = q.split(separator: " ").count
 
     let hasNegation = matches("\\b(don'?t|do not|never)\\b", in: q)
+
+    // Saved Home destination voice requests (work whether or not a route is currently active).
+    if words <= 10, !hasNegation,
+       !matches("\\b(from\\s+home|home\\s+button|how\\s+far|should|why|if)\\b", in: q),
+       matches("\\b(?:(?:set\\s+)?destination\\s+(?:as|to)\\s+home|(?:navigate|route|directions?|take\\s+me|go|head)\\s+(?:to\\s+)?home)\\b", in: q)
+    {
+      if let home = homeDestination {
+        return NavigationIntentResult(
+          answer: DeterministicAnswer(intent: "nav_home", text: "Starting navigation to \(home.name)."),
+          command: .navigateHome
+        )
+      } else {
+        return NavigationIntentResult(
+          answer: DeterministicAnswer(intent: "nav_home_unset", text: "No home destination saved yet. Open Setup to set Home."),
+          command: nil
+        )
+      }
+    }
 
     // Always allow mute / unmute / avoid-preference commands even if phrasing is short.
     if words <= 6, !hasNegation, matches("\\b(unmute|resume)\\s+(nav|navigation|alerts?|cues?)\\b", in: q) {

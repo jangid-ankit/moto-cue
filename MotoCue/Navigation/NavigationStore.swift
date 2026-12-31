@@ -292,6 +292,41 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
     }
   }
 
+  func testAPIKey(_ rawKey: String? = nil) async -> Result<String, Error> {
+    let candidate = rawKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+    do {
+      let items = try await placesClient.autocompletePlaces(
+        query: "Mumbai",
+        locationBias: nil,
+        sessionToken: UUID().uuidString,
+        apiKeyOverride: (candidate?.isEmpty == false) ? candidate : nil
+      )
+      return .success("Places API OK (\(items.count) suggestions).")
+    } catch {
+      return .failure(error)
+    }
+  }
+
+  func resolvePlaceForHome(_ suggestion: PlaceAutocompleteSuggestion) async -> Result<SavedDestination, Error> {
+    let token = placeSessionToken
+    do {
+      let resolved = try await placesClient.fetchPlaceDetails(
+        placeId: suggestion.placeId,
+        sessionToken: token
+      )
+      clearPlaceSuggestions()
+      return .success(SavedDestination(
+        name: resolved.name,
+        address: suggestion.secondaryText.isEmpty ? suggestion.fullText : suggestion.secondaryText,
+        latitude: resolved.coordinate.latitude,
+        longitude: resolved.coordinate.longitude,
+        placeId: resolved.placeId
+      ))
+    } catch {
+      return .failure(error)
+    }
+  }
+
   // MARK: - Destination Autocomplete (Google Places API New)
 
   func searchPlaces(query: String) {
@@ -694,6 +729,18 @@ final class NavigationStore: NSObject, ObservableObject, CLLocationManagerDelega
       guard options.avoidHighways != avoid else { return }
       options.avoidHighways = avoid
       if isNavigating { triggerReroute(reason: avoid ? "voice_avoid_highways" : "voice_allow_highways", forceIgnoreCooldown: true) }
+    case .navigateHome:
+      guard let home = telemetry.homeDestination else {
+        lastError = "No home address saved yet. Open Setup to set Home."
+        return
+      }
+      Task { @MainActor [weak self] in
+        await self?.startNavigation(
+          origin: nil,
+          destination: .coordinate(CLLocationCoordinate2D(latitude: home.latitude, longitude: home.longitude)),
+          label: home.name
+        )
+      }
     }
   }
 

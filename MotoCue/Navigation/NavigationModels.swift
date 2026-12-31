@@ -589,6 +589,7 @@ enum NavigationVoiceCommand: Equatable, Sendable {
   case reroute
   case setAvoidTolls(Bool)
   case setAvoidHighways(Bool)
+  case navigateHome
 }
 
 struct PendingAlternateRoutePrompt: Equatable, Sendable {

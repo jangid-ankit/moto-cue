@@ -1950,4 +1950,143 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     )
     XCTAssertTrue(coalescer.shouldReleaseBackgroundLease(isLoading: false, isSwitchingCompute: false))
   }
+
+  func testSetupReadinessEvaluationAndAutoPresentGating() {
+    let allReady = SetupReadiness.evaluate(SetupReadinessInput(
+      micPermission: .granted,
+      locationPermission: .always,
+      bluetoothPermission: .granted,
+      sttModelPresent: true,
+      llmModelPresent: true,
+      ttsModelPresent: true,
+      hasGoogleAPIKey: true,
+      hasHomeDestination: true,
+      hondaConnected: true,
+      hondaRegisteredButtons: [.ent, .up, .down, .back],
+      hasSavedOBD2Adapter: true,
+      obd2Connected: true,
+      bikeProfileName: "Honda CB350RS",
+      spotifyConnected: true
+    ))
+    XCTAssertEqual(allReady.permissionsStatus, .ready)
+    XCTAssertEqual(allReady.voiceModelsStatus, .ready)
+    XCTAssertEqual(allReady.navAndHomeStatus, .ready)
+    XCTAssertEqual(allReady.bikeAndBLEStatus, .ready)
+    XCTAssertEqual(allReady.spotifyAndControlsStatus, .ready)
+    XCTAssertFalse(allReady.hasMissingCoreSetup)
+    XCTAssertFalse(allReady.hasAnyIncomplete)
+    XCTAssertEqual(allReady.incompleteCount, 0)
+
+    // Core ready, optional items incomplete (Home unset, Bike/Spotify disconnected).
+    let optionalOnly = SetupReadiness.evaluate(SetupReadinessInput(
+      micPermission: .granted,
+      locationPermission: .whenInUse,
+      bluetoothPermission: .granted,
+      sttModelPresent: true,
+      llmModelPresent: true,
+      ttsModelPresent: true,
+      hasGoogleAPIKey: true,
+      hasHomeDestination: false,
+      hondaConnected: false,
+      hondaRegisteredButtons: [],
+      hasSavedOBD2Adapter: false,
+      obd2Connected: false,
+      bikeProfileName: "Honda CB350RS",
+      spotifyConnected: false
+    ))
+    XCTAssertEqual(optionalOnly.permissionsStatus, .ready)
+    XCTAssertEqual(optionalOnly.navAndHomeStatus, .optional)
+    XCTAssertEqual(optionalOnly.bikeAndBLEStatus, .optional)
+    XCTAssertEqual(optionalOnly.spotifyAndControlsStatus, .optional)
+    XCTAssertFalse(optionalOnly.hasMissingCoreSetup)
+    XCTAssertTrue(optionalOnly.hasAnyIncomplete)
+
+    // Missing core setup (API key + models + mic).
+    let missingCore = SetupReadiness.evaluate(SetupReadinessInput(
+      micPermission: .denied,
+      locationPermission: .notDetermined,
+      bluetoothPermission: .notDetermined,
+      sttModelPresent: false,
+      llmModelPresent: false,
+      ttsModelPresent: false,
+      hasGoogleAPIKey: false,
+      hasHomeDestination: false,
+      hondaConnected: false,
+      hondaRegisteredButtons: [],
+      hasSavedOBD2Adapter: false,
+      obd2Connected: false,
+      bikeProfileName: "Honda CB350RS",
+      spotifyConnected: false
+    ))
+    XCTAssertEqual(missingCore.permissionsStatus, .incomplete)
+    XCTAssertEqual(missingCore.voiceModelsStatus, .incomplete)
+    XCTAssertEqual(missingCore.navAndHomeStatus, .incomplete)
+    XCTAssertTrue(missingCore.hasMissingCoreSetup)
+    XCTAssertTrue(missingCore.hasAnyIncomplete)
+
+    // Auto-presentation must NEVER fire unless sceneIsActive == true (no CB background wakes).
+    XCTAssertFalse(SetupReadiness.shouldAutoPresent(
+      dismissedVersion: 0,
+      currentVersion: 1,
+      sceneIsActive: false,
+      hasMissingCoreSetup: true
+    ))
+    XCTAssertTrue(SetupReadiness.shouldAutoPresent(
+      dismissedVersion: 0,
+      currentVersion: 1,
+      sceneIsActive: true,
+      hasMissingCoreSetup: true
+    ))
+    XCTAssertFalse(SetupReadiness.shouldAutoPresent(
+      dismissedVersion: 1,
+      currentVersion: 1,
+      sceneIsActive: true,
+      hasMissingCoreSetup: true
+    ))
+    XCTAssertFalse(SetupReadiness.shouldAutoPresent(
+      dismissedVersion: 0,
+      currentVersion: 1,
+      sceneIsActive: true,
+      hasMissingCoreSetup: false
+    ))
+  }
+
+  func testAppStateHomeDestinationRoundTripAndLegacyDecode() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("motocue-home-state-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+    // 1. Legacy app_state.json without homeDestination decodes cleanly.
+    let legacyJSON = """
+    {
+      "fuelTank": {
+        "capacityL": 15.0,
+        "lastRefillAtMs": 1700000000000,
+        "remainingL": 11.5,
+        "reserveL": 2.0
+      }
+    }
+    """
+    let stateURL = tempDir.appendingPathComponent("app_state.json")
+    try legacyJSON.data(using: .utf8)!.write(to: stateURL)
+
+    let storage = RideStorage(baseDirectoryURL: tempDir)
+    let legacyLoaded = await storage.loadAppState()
+    XCTAssertEqual(legacyLoaded.fuelTank.remainingL, 11.5, accuracy: 0.001)
+    XCTAssertNil(legacyLoaded.homeDestination)
+
+    // 2. Round-trip with homeDestination persists all fields.
+    var updated = legacyLoaded
+    updated.homeDestination = SavedDestination(
+      name: "Home",
+      address: "Bandra West, Mumbai",
+      latitude: 19.0596,
+      longitude: 72.8295,
+      placeId: "ChIJhome456"
+    )
+    await storage.saveAppState(updated)
+    let reloaded = await storage.loadAppState()
+    XCTAssertEqual(reloaded.homeDestination, updated.homeDestination)
+  }
 }

@@ -14,6 +14,7 @@ struct LeanRideView: View {
   let rideVoice: RideVoiceCoordinator
   let onOpenLiveConsole: () -> Void
   let onOpenDeveloperLab: () -> Void
+  let onOpenSetup: () -> Void
 
   @Environment(\.colorScheme) private var colorScheme
   @State private var showSettingsSheet = false
@@ -90,7 +91,8 @@ struct LeanRideView: View {
             stt: stt,
             llm: llm,
             tts: tts,
-            onOpenDeveloperLab: onOpenDeveloperLab
+            onOpenDeveloperLab: onOpenDeveloperLab,
+            onOpenSetup: onOpenSetup
           )
         }
       }
@@ -118,6 +120,7 @@ private struct LeanRideOverflowMenu: View {
   @ObservedObject var llm: LLMSession
   @ObservedObject var tts: TTSSession
   let onOpenDeveloperLab: () -> Void
+  let onOpenSetup: () -> Void
 
   private var cannotClear: Bool {
     llm.isGenerating
@@ -147,6 +150,12 @@ private struct LeanRideOverflowMenu: View {
       .disabled(cannotClear)
 
       Divider()
+
+      Button {
+        onOpenSetup()
+      } label: {
+        Label("Setup Checklist", systemImage: "checklist")
+      }
 
       Button {
         onOpenDeveloperLab()

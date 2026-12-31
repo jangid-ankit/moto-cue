@@ -17,11 +17,20 @@ struct SavedAdapterInfo: Codable, Equatable, Sendable {
   let endpoints: OBD2UartEndpoints
 }
 
+struct SavedDestination: Codable, Equatable, Sendable {
+  var name: String
+  var address: String?
+  var latitude: Double
+  var longitude: Double
+  var placeId: String?
+}
+
 struct PersistedAppState: Codable, Equatable, Sendable {
   var fuelTank: FuelTankState
   var lastAdapter: SavedAdapterInfo?
   var activeBikeProfileId: String?
   var customBikeProfiles: [BikeProfile]?
+  var homeDestination: SavedDestination?
 }
 
 // MARK: - Per-Bike Operating Ranges & Profile Model (macOS-testable)
