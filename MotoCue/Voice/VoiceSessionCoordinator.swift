@@ -2,44 +2,6 @@ import AVFoundation
 import Foundation
 import UIKit
 
-/// User-selectable voice audio session mode for on-demand ENT turns.
-enum VoiceAudioMode: String, CaseIterable, Identifiable, Sendable {
-  case automatic
-  case callKitHFP
-  case directDocked
-
-  var id: String { rawValue }
-
-  var label: String {
-    switch self {
-    case .automatic: return "Automatic"
-    case .callKitHFP: return "CallKit HFP"
-    case .directDocked: return "Direct"
-    }
-  }
-
-  /// Resolves the concrete pipeline ONCE at trigger time so the turn never
-  /// switches mid-interaction if the screen locks or unlocks.
-  static func resolve(
-    mode: VoiceAudioMode,
-    isAppActive: Bool
-  ) -> ResolvedAudioPipeline {
-    switch mode {
-    case .callKitHFP:
-      return .callKitHFP
-    case .directDocked:
-      return .directDocked
-    case .automatic:
-      return isAppActive ? .directDocked : .callKitHFP
-    }
-  }
-}
-
-enum ResolvedAudioPipeline: String, Sendable {
-  case callKitHFP
-  case directDocked
-}
-
 enum VoiceSessionState: String, Sendable {
   case idle
   case activating

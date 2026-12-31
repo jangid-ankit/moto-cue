@@ -28,8 +28,9 @@ Pure-Swift iOS motorcycle riding voice assistant combining offline on-device voi
 2. Configure a Google Cloud key with **Routes API** and **Places API (New)** enabled — in-app (**Nav → key icon**) or via gitignored `Config/Local.xcconfig` (see [`DEV.md`](DEV.md)).
 3. Check, test, and install on a connected physical iPhone:
    ```sh
-   ./scripts/dev.sh check     # Fast compile + SF Symbol check (no device needed)
-   ./scripts/dev.sh verify    # Run unit tests + reinstall signed Release
+   ./scripts/dev.sh unit      # Fast pure-Swift XCTests on macOS (~0.25 s cached, no phone needed)
+   ./scripts/dev.sh check     # Fast iOS Debug compile + SF Symbol check (no device needed)
+   ./scripts/dev.sh verify    # Symbols + llama verify + macOS unit tests + signed Release install
    ./scripts/dev.sh release   # Build & install signed Release only
    ```
 
@@ -49,5 +50,5 @@ Pure-Swift iOS motorcycle riding voice assistant combining offline on-device voi
 
 ## Repository Hygiene
 
-- Never commit `Config/Local.xcconfig`, API keys, `Frameworks/llama.xcframework/`, or raw ride CSVs/location traces.
-- Use `./scripts/dev.sh check` for UI-only verification and `./scripts/dev.sh verify` to restore **Release** after running tests.
+- Never commit `Config/Local.xcconfig`, `Config/BuildVersion.xcconfig`, API keys, `Frameworks/llama.xcframework/`, or raw ride CSVs/location traces.
+- Use `./scripts/dev.sh unit` for fast logic iteration, `./scripts/dev.sh check` for UI-only verification, `./scripts/dev.sh verify` to test on macOS and install signed **Release**, and `./scripts/dev.sh test --reinstall-release` when testing iOS-only hardware/BLE/CallKit behavior.

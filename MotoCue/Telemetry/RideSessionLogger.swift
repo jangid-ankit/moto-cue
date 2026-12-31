@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
+#if canImport(UIKit)
 import UIKit
+#endif
 
 // MARK: - Monotonic Clock (keeps ticking during iOS sleep/screen lock)
 
@@ -159,6 +161,7 @@ struct RideBatteryReading: Codable, Equatable, Sendable {
     case lowPowerMode = "low_power_mode"
   }
 
+  #if canImport(UIKit)
   static func from(level: Float, state: UIDevice.BatteryState, lowPowerMode: Bool) -> RideBatteryReading {
     let pct: Int? = (level >= 0 && level.isFinite) ? Int((min(1.0, max(0.0, level)) * 100.0).rounded()) : nil
     let stateLabel: String
@@ -171,6 +174,7 @@ struct RideBatteryReading: Codable, Equatable, Sendable {
     }
     return RideBatteryReading(batteryPct: pct, batteryState: stateLabel, lowPowerMode: lowPowerMode)
   }
+  #endif
 }
 
 struct RideAppBuildInfo: Equatable, Sendable {
@@ -753,11 +757,18 @@ final class RideSessionLogger: @unchecked Sendable {
     let battery = batteryProvider()
     let ctx = sessionContextProvider?() ?? RideSessionStartContext()
     let buildInfo = RideAppBuildInfo.from(infoDictionary: Bundle.main.infoDictionary)
+    #if canImport(UIKit)
+    let deviceModel = UIDevice.current.model
+    let osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+    #else
+    let deviceModel = "macOS"
+    let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+    #endif
     let startPayload = RideSessionStartPayload(
       csvFile: initialCsvFileName,
       trigger: trigger.rawValue,
-      deviceModel: UIDevice.current.model,
-      osVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+      deviceModel: deviceModel,
+      osVersion: osVersion,
       appVersion: buildInfo.version,
       buildNumber: buildInfo.build,
       gitSHA: buildInfo.gitSHA,
@@ -853,6 +864,7 @@ final class RideSessionLogger: @unchecked Sendable {
   func recordDeviceHealth(reason: String) {
     guard isActive else { return }
     let battery = batteryProvider()
+    #if canImport(UIKit)
     let appState: String
     switch UIApplication.shared.applicationState {
     case .active: appState = "active"
@@ -860,6 +872,9 @@ final class RideSessionLogger: @unchecked Sendable {
     case .background: appState = "background"
     @unknown default: appState = "unknown"
     }
+    #else
+    let appState = "active"
+    #endif
     let payload = RideDeviceHealthPayload(
       reason: reason,
       batteryPct: battery.batteryPct,
@@ -1220,16 +1235,20 @@ final class RideSessionLogger: @unchecked Sendable {
 
   @MainActor
   private func enableBatteryMonitoringIfNeeded() {
+    #if canImport(UIKit)
     guard priorBatteryMonitoringEnabled == nil else { return }
     priorBatteryMonitoringEnabled = UIDevice.current.isBatteryMonitoringEnabled
     UIDevice.current.isBatteryMonitoringEnabled = true
+    #endif
   }
 
   @MainActor
   private func restoreBatteryMonitoringIfNeeded() {
+    #if canImport(UIKit)
     guard let prior = priorBatteryMonitoringEnabled else { return }
     UIDevice.current.isBatteryMonitoringEnabled = prior
     priorBatteryMonitoringEnabled = nil
+    #endif
   }
 
   @MainActor
@@ -1254,7 +1273,16 @@ final class RideSessionLogger: @unchecked Sendable {
   private func installSystemObservers() {
     guard observers.isEmpty else { return }
     let center = NotificationCenter.default
-    observers = [
+    var nextObservers: [NSObjectProtocol] = [
+      center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          guard let self, self.isActive else { return }
+          self.recordDeviceHealth(reason: "thermal_state")
+        }
+      },
+    ]
+    #if canImport(UIKit)
+    nextObservers.append(contentsOf: [
       center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
         Task { @MainActor [weak self] in
           guard let self, self.isActive else { return }
@@ -1282,13 +1310,9 @@ final class RideSessionLogger: @unchecked Sendable {
           self.recordDeviceHealth(reason: "battery_state")
         }
       },
-      center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-        Task { @MainActor [weak self] in
-          guard let self, self.isActive else { return }
-          self.recordDeviceHealth(reason: "thermal_state")
-        }
-      },
-    ]
+    ])
+    #endif
+    observers = nextObservers
   }
 
   @MainActor
@@ -1301,10 +1325,18 @@ final class RideSessionLogger: @unchecked Sendable {
   }
 
   private static func defaultBatteryReading() -> RideBatteryReading {
-    RideBatteryReading.from(
+    #if canImport(UIKit)
+    return RideBatteryReading.from(
       level: UIDevice.current.batteryLevel,
       state: UIDevice.current.batteryState,
       lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
     )
+    #else
+    return RideBatteryReading(
+      batteryPct: nil,
+      batteryState: "unknown",
+      lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+    )
+    #endif
   }
 }

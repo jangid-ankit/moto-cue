@@ -13,8 +13,9 @@ DerivedData/
 *.dSYM.zip
 *.dSYM
 
-# Untracked local secrets (API keys)
+# Untracked local secrets & generated build version overrides
 Config/Local.xcconfig
+Config/BuildVersion.xcconfig
 
 # Ride data, profiling traces & local AI model weights
 *.csv

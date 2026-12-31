@@ -136,13 +136,13 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
 
     // computeTag comes from actual generation metrics label, not post-TTS state
     XCTAssertEqual(
-      LLMSession.normalizedComputeTag(from: "CPU (n_gpu=0, t=4)", fallback: "Metal GPU"),
+      LLMComputeTag.normalized(from: "CPU (n_gpu=0, t=4)", fallback: "Metal GPU"),
       "CPU")
     XCTAssertEqual(
-      LLMSession.normalizedComputeTag(from: "Metal GPU (ngl=99)", fallback: "CPU"),
+      LLMComputeTag.normalized(from: "Metal GPU (ngl=99)", fallback: "CPU"),
       "Metal GPU")
     XCTAssertEqual(
-      LLMSession.normalizedComputeTag(from: "Apple FM", fallback: "FM"),
+      LLMComputeTag.normalized(from: "Apple FM", fallback: "FM"),
       "FM")
   }
 
@@ -692,7 +692,9 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     var fakeMono: Int64 = 10_000
     var fakeBattery = RideBatteryReading(batteryPct: 84, batteryState: "unplugged", lowPowerMode: false)
 
+    #if canImport(UIKit)
     let priorBattery = await MainActor.run { UIDevice.current.isBatteryMonitoringEnabled }
+    #endif
     let logger = RideSessionLogger(
       ridesDirectoryURL: ridesDir,
       nowMs: { fakeNow },
@@ -722,7 +724,11 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     // Simulate screen-lock gap advancing monotonic clock independently of wall clock.
     fakeNow += 5_000
     fakeMono += 120_000
+    #if canImport(UIKit)
     fakeBattery = RideBatteryReading.from(level: -1.0, state: .unknown, lowPowerMode: true)
+    #else
+    fakeBattery = RideBatteryReading(batteryPct: nil, batteryState: "unknown", lowPowerMode: true)
+    #endif
     await MainActor.run {
       logger.recordDeviceHealth(reason: "interval")
     }
@@ -799,9 +805,11 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
       logger.flushNow(sync: true) { cont.resume() }
     }
 
+    #if canImport(UIKit)
     // Battery monitoring state is restored to prior value on close.
     let restoredBattery = await MainActor.run { UIDevice.current.isBatteryMonitoringEnabled }
     XCTAssertEqual(restoredBattery, priorBattery)
+    #endif
 
     // Verify JSONL write-through contents, monotonic ordering, redaction, and CSV bindings.
     let logURL = ridesDir.appendingPathComponent("\(stem).jsonl")
@@ -814,9 +822,14 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     XCTAssertEqual(records.map(\.seq), Array(1...records.count))
     XCTAssertEqual(records.first?.type, .sessionStart)
     XCTAssertNil(records.first?.sessionStart?.csvFile)
-    XCTAssertEqual(records.first?.sessionStart?.appVersion, "0.9.0")
     XCTAssertNotNil(records.first?.sessionStart?.buildNumber)
+    #if os(iOS)
+    XCTAssertEqual(records.first?.sessionStart?.appVersion, "0.9.0")
     XCTAssertTrue(records.first?.sessionStart?.appBuild.hasPrefix("0.9.0 (") == true)
+    #else
+    XCTAssertFalse(records.first?.sessionStart?.appVersion?.isEmpty ?? true)
+    XCTAssertFalse(records.first?.sessionStart?.appBuild.isEmpty ?? true)
+    #endif
     let fullBuild = RideAppBuildInfo.from(infoDictionary: [
       "CFBundleShortVersionString": "0.9.0",
       "CFBundleVersion": "30",
@@ -957,37 +970,37 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
   func testCallKitAndAudioSessionRetryPoliciesAndDefaultPrompt() {
     let cannotInterrupt = NSError(domain: NSOSStatusErrorDomain, code: 560557684, userInfo: nil)
     let otherAudioErr = NSError(domain: NSOSStatusErrorDomain, code: 12345, userInfo: nil)
-    XCTAssertTrue(CallKitSessionController.isCannotInterruptOthers(cannotInterrupt))
-    XCTAssertFalse(CallKitSessionController.isCannotInterruptOthers(otherAudioErr))
+    XCTAssertTrue(CallKitPolicy.isCannotInterruptOthers(cannotInterrupt))
+    XCTAssertFalse(CallKitPolicy.isCannotInterruptOthers(otherAudioErr))
 
     let maxGroupsErr = NSError(
-      domain: CXErrorDomainRequestTransaction,
-      code: CXErrorCodeRequestTransactionError.Code.maximumCallGroupsReached.rawValue,
+      domain: CallKitPolicy.requestTransactionErrorDomain,
+      code: CallKitPolicy.maximumCallGroupsReachedCode,
       userInfo: nil
     )
     let otherCallKitErr = NSError(
-      domain: CXErrorDomainRequestTransaction,
-      code: CXErrorCodeRequestTransactionError.Code.unknownCallProvider.rawValue,
+      domain: CallKitPolicy.requestTransactionErrorDomain,
+      code: 4, // CXErrorCodeRequestTransactionError.Code.unknownCallProvider
       userInfo: nil
     )
-    XCTAssertTrue(CallKitSessionController.isMaximumCallGroupsError(maxGroupsErr))
-    XCTAssertTrue(CallKitSessionController.shouldRetryStartAfterError(maxGroupsErr, alreadyRetried: false))
-    XCTAssertFalse(CallKitSessionController.shouldRetryStartAfterError(maxGroupsErr, alreadyRetried: true))
-    XCTAssertFalse(CallKitSessionController.shouldRetryStartAfterError(otherCallKitErr, alreadyRetried: false))
+    XCTAssertTrue(CallKitPolicy.isMaximumCallGroupsError(maxGroupsErr))
+    XCTAssertTrue(CallKitPolicy.shouldRetryStartAfterError(maxGroupsErr, alreadyRetried: false))
+    XCTAssertFalse(CallKitPolicy.shouldRetryStartAfterError(maxGroupsErr, alreadyRetried: true))
+    XCTAssertFalse(CallKitPolicy.shouldRetryStartAfterError(otherCallKitErr, alreadyRetried: false))
 
-    XCTAssertEqual(CallKitSessionController.endTimeout, 2.0)
-    XCTAssertEqual(CallKitSessionController.maxCallDuration, 90.0)
+    XCTAssertEqual(CallKitPolicy.endTimeout, 2.0)
+    XCTAssertEqual(CallKitPolicy.maxCallDuration, 90.0)
     let callID = UUID()
-    XCTAssertFalse(CallKitSessionController.canRenewMaxCallTimer(state: .idle))
-    XCTAssertFalse(CallKitSessionController.canRenewMaxCallTimer(state: .activating(callID)))
-    XCTAssertTrue(CallKitSessionController.canRenewMaxCallTimer(state: .active(callID)))
-    XCTAssertFalse(CallKitSessionController.canRenewMaxCallTimer(state: .ending(callID)))
-    XCTAssertEqual(RideVoiceCoordinator.maxFollowUpTurns, 10)
+    XCTAssertFalse(CallKitPolicy.canRenewMaxCallTimer(state: .idle))
+    XCTAssertFalse(CallKitPolicy.canRenewMaxCallTimer(state: .activating(callID)))
+    XCTAssertTrue(CallKitPolicy.canRenewMaxCallTimer(state: .active(callID)))
+    XCTAssertFalse(CallKitPolicy.canRenewMaxCallTimer(state: .ending(callID)))
+    XCTAssertEqual(RideVoicePolicy.maxFollowUpTurns, 10)
     XCTAssertEqual(ConversationHistoryBuffer.defaultMaxTurns, 4)
-    XCTAssertTrue(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 1, hasLastCallUUID: false))
-    XCTAssertTrue(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 0, hasLastCallUUID: true))
-    XCTAssertFalse(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 0, hasLastCallUUID: false))
-    XCTAssertFalse(CallKitSessionController.shouldTerminateOrphanedCalls(localStateIsIdle: false, observedCallCount: 1, hasLastCallUUID: true))
+    XCTAssertTrue(CallKitPolicy.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 1, hasLastCallUUID: false))
+    XCTAssertTrue(CallKitPolicy.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 0, hasLastCallUUID: true))
+    XCTAssertFalse(CallKitPolicy.shouldTerminateOrphanedCalls(localStateIsIdle: true, observedCallCount: 0, hasLastCallUUID: false))
+    XCTAssertFalse(CallKitPolicy.shouldTerminateOrphanedCalls(localStateIsIdle: false, observedCallCount: 1, hasLastCallUUID: true))
 
     XCTAssertFalse(LLMConfig.defaultSystemPrompt.lowercased().contains("moto-cue"))
     XCTAssertFalse(LLMConfig.defaultSystemPrompt.lowercased().contains("motocue"))

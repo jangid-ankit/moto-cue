@@ -1,6 +1,8 @@
 import CoreBluetooth
 import Security
+#if canImport(UIKit)
 import UIKit
+#endif
 
 struct HondaBTUSnapshot: Equatable, Sendable {
   let canRequestMode: Bool
@@ -224,12 +226,14 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
       centralManagerDidUpdateState(central)
       return
     }
+    #if canImport(UIKit)
     NotificationCenter.default.addObserver(
       self, selector: #selector(refreshScan),
       name: UIApplication.didEnterBackgroundNotification, object: nil)
     NotificationCenter.default.addObserver(
       self, selector: #selector(refreshScan),
       name: UIApplication.didBecomeActiveNotification, object: nil)
+    #endif
     central = CBCentralManager(
       delegate: self, queue: .main,
       options: [
@@ -241,8 +245,12 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
     guard enabled, bike == nil, let central, central.state == .poweredOn else { return }
     central.stopScan()
     // Background scans require the advertised service. Foreground also accepts name-only ads.
+    #if canImport(UIKit)
     let foreground = UIApplication.shared.applicationState == .active
     central.scanForPeripherals(withServices: foreground ? nil : [Self.vehicle])
+    #else
+    central.scanForPeripherals(withServices: nil)
+    #endif
     update("Scanning")
   }
 
@@ -490,11 +498,16 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
   // Requesting SAB mode changes the dash. Allow it while backgrounded only
   // during an in-process reconnect where the rider already armed Ride Voice.
   func requestPhoneMode(autoReconnect: Bool = false) {
+    #if canImport(UIKit)
+    let appActive = UIApplication.shared.applicationState == .active
+    #else
+    let appActive = true
+    #endif
     guard let bike,
       Self.canRequestPhoneMode(
         canRequestMode: canRequestMode,
         isConnected: bike.state == .connected,
-        isAppActive: UIApplication.shared.applicationState == .active,
+        isAppActive: appActive,
         autoReconnect: autoReconnect,
         isReconnectingSession: isReconnectingSession,
         rideVoiceArmed: rideVoiceArmed
@@ -548,8 +561,15 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
         rideVoiceArmed: rideVoiceArmed
       ) {
         requestPhoneMode(autoReconnect: true)
-      } else if autoRequestPhoneMode && UIApplication.shared.applicationState == .active {
-        requestPhoneMode(autoReconnect: false)
+      } else if autoRequestPhoneMode {
+        #if canImport(UIKit)
+        let appActive = UIApplication.shared.applicationState == .active
+        #else
+        let appActive = true
+        #endif
+        if appActive {
+          requestPhoneMode(autoReconnect: false)
+        }
       }
       isReconnectingSession = false
     } else if c === channels[.mode], case .requestingMode = phase, bytes.starts(with: [10, 2]) {

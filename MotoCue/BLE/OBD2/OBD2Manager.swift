@@ -1,6 +1,8 @@
 import CoreBluetooth
 import Foundation
+#if canImport(UIKit)
 import UIKit
+#endif
 
 // MARK: - GATT UART discovery
 
@@ -541,6 +543,7 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
   private func ensureCentral() {
     if !observersRegistered {
       observersRegistered = true
+      #if canImport(UIKit)
       NotificationCenter.default.addObserver(
         self,
         selector: #selector(handleDidEnterBackground),
@@ -551,6 +554,7 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         selector: #selector(handleDidBecomeActive),
         name: UIApplication.didBecomeActiveNotification,
         object: nil)
+      #endif
     }
     if central != nil { return }
     central = CBCentralManager(

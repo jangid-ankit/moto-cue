@@ -27,20 +27,23 @@ Use [`scripts/dev.sh`](scripts/dev.sh) (set `MOTOCUE_UDID=<UDID>` if multiple ph
 ```sh
 ./scripts/dev.sh devices    # List connected devices
 ./scripts/dev.sh symbols    # iOS 17+ SF Symbol audit
+./scripts/dev.sh unit       # Pure-Swift XCTests on macOS (~0.25 s cached / ~3 s after test edit; optional Suite[/test])
 ./scripts/dev.sh check      # llama verify + symbols + Debug build-for-testing (generic/platform=iOS, no phone)
-./scripts/dev.sh verify     # symbols + XCTests + signed Release reinstall (unlock iPhone!)
+./scripts/dev.sh verify     # symbols + llama verify + macOS unit tests + signed Release install
 ./scripts/dev.sh release    # Build & install signed Release only (retries once on CoreDevice 1011)
-./scripts/dev.sh test       # XCTests only (leaves Debug installed — avoid before rides/profiling)
+./scripts/dev.sh test       # On-device iPhone XCTests (unlock iPhone; supports -only-testing: & --reinstall-release)
 ```
 
-- **Device note:** Keep iPhone unlocked during `test`/`verify` (`~17–20 s` unlocked vs stalling locked). `xcodebuild test` installs **Debug** (`-Onone`), skewing CPU/power; always finish with `verify` or `release`.
+- **macOS unit tests (`dev.sh unit`):** Compiles the pure-Swift `MotoCue` slice (skipping `MoonshineVoice`, `FluidAudio`, and `llama.xcframework`) plus `MotoCueTests/*.swift` into gitignored `.build/mac-tests/MotoCueTests.xctest` and runs `xcrun xctest` incrementally (`~0.25 s` cached, `~3.3 s` after test edit, optional `Suite[/testMethod]` filter). Keep new pure testable logic in macOS-clean files (no unguarded `UIKit` / `MoonshineVoice` / `FluidAudio` imports); gate iOS-only assertions with `#if canImport(UIKit)` / `#if os(iOS)` so they still run under `dev.sh test`.
+- **Device note:** `verify` runs unit tests on macOS and installs **Release** once (no Debug install, no unlock wait during tests; `~11.5 s` cached / `~39 s` after `MotoCue` Swift edit on Wi-Fi). Use `dev.sh test` only when verifying real-iPhone APIs (BLE/CallKit/Keychain entitlements), and keep the iPhone unlocked (`xcodebuild test` stalls while locked). `xcodebuild test` installs **Debug** (`-Onone`), skewing CPU/power; always finish with `verify` or `release`.
+- **Build timing & caching:** `dev.sh` enables `-showBuildTimingSummary` (set `DEV_TIMING=0` to disable) and passes `-skipPackagePluginValidation -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile` when `Package.resolved` exists. Version/SHA changes stay isolated to `MotoCue` via `Config/BuildVersion.xcconfig`, so `FluidAudio` (`456` files) stays cached (`0.00 s` across commits/dirty flips).
 - **Desk test (no bike):** **Bike & Rides → Mock Ride** (`~5 Hz`, ignored by `Auto-Record Ride CSV`), **Nav → Preset → Simulate**, **Bike & Rides → Diagnostics → Simulate ENT Tap** (bypasses `allowTap`), **Voice & Compute → Developer Lab**.
 - **Profiling:** Signed **Release** over wireless CoreDevice using `xcrun xctrace` (`Power Profiler`, `Time Profiler`, `SwiftUI`, `Audio System Trace`, `Leaks`). Export via track XPath (`/trace-toc/run[@number="1"]/tracks/track[@name="Leaks"]/details/detail[@name="Leaks"]` or `Allocations`/`Statistics`). Save write-ups in `docs/benchmarks/` (no `.trace` files in Git). Baseline: [`docs/benchmarks/2026-12-28-power-profiling.md`](docs/benchmarks/2026-12-28-power-profiling.md).
 
 ### Versioning & Ride Log Traceability
 
 - `MARKETING_VERSION` (`CFBundleShortVersionString`) uses SemVer (`0.9.0` until real-bike `Release` soak passes, then `1.0.0`).
-- `scripts/dev.sh` injects `CURRENT_PROJECT_VERSION` (`git rev-list --count HEAD`) and `GIT_COMMIT_SHA` (`git rev-parse --short HEAD`, `-dirty` when uncommitted) into `Info.plist`.
+- `scripts/dev.sh` writes `CURRENT_PROJECT_VERSION` (`git rev-list --count HEAD`) and `GIT_COMMIT_SHA` (`git rev-parse --short HEAD`, `-dirty` when uncommitted) into gitignored `Config/BuildVersion.xcconfig` (included only by the `MotoCue` target via `Config/Secrets.xcconfig`, which defaults `CURRENT_PROJECT_VERSION = 1` for clean checkouts). This avoids global `xcodebuild` CLI overrides that invalidate `FluidAudio`/`MoonshineVoice` Release caches.
 - `ride_*.jsonl` `session_start` records `app_version`, `build_number`, `git_sha`, and `app_build` (`"0.9.0 (30, f9f4cbd)"`).
 - Tag ride/release commits with annotated `vMAJOR.MINOR.PATCH` tags (e.g., `git tag -a v0.9.0 -m "..."`).
 

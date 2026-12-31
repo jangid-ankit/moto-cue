@@ -207,9 +207,7 @@ final class LLMSession: ObservableObject {
   }
 
   nonisolated static func normalizedComputeTag(from computeLabel: String, fallback: String) -> String {
-    if computeLabel.hasPrefix("CPU") { return "CPU" }
-    if computeLabel.hasPrefix("Metal") { return "Metal GPU" }
-    return fallback
+    LLMComputeTag.normalized(from: computeLabel, fallback: fallback)
   }
 
   var currentConfig: LLMConfig {

@@ -33,7 +33,7 @@ Entrypoint: `LLMSession.handlePipelineTranscript(...)` → `DeterministicIntentR
 
 ## C. TTS Cue Arbitration
 
-Coordinated across `NavigationStore` (`DeferredNavigationCueSlot`, `NavigationCueFreshness`, `NavigationSpeechPolicy`) and `RideVoiceCoordinator` (`activeNavCueToken`, `alwaysOnTurnID`, `onDemandTurnID`; [ADR-008](decisions/008-navigation-cue-interruption.md)).
+Coordinated across `NavigationEngine.swift` (`DeferredNavigationCueSlot`, `NavigationCueFreshness`, `NavigationSpeechPolicy`), `NavigationStore`, and `RideVoiceCoordinator` (`activeNavCueToken`, `alwaysOnTurnID`, `onDemandTurnID`; [ADR-008](decisions/008-navigation-cue-interruption.md)).
 
 | Cue Kind(s) | Priority | Interrupts Assistant? | `maxFreshAgeSec` | `passToleranceM` |
 |---|---:|---|---:|---:|
@@ -57,7 +57,7 @@ Coordinated across `NavigationStore` (`DeferredNavigationCueSlot`, `NavigationCu
 
 ## D. Background GPU/CPU Policy
 
-Governed by `RideVoicePolicy` (`RideVoiceCoordinator.swift`) and coalesced in `LLMSession.swift` ([ADR-003](decisions/003-background-compute.md)).
+Governed by `RideVoicePolicy` (`LLMModels.swift`) and coalesced in `LLMSession.swift` ([ADR-003](decisions/003-background-compute.md)).
 
 | Scenario | Saved `nGpuLayers` | `autoSwitch` | Armed / Rec? | Resulting Action / Runtime |
 |---|---|---|---|---|

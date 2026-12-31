@@ -39,7 +39,8 @@ Read only `AGENTS.md` and [`STATE.md`](STATE.md) at session start (`git status -
 
 - Put testable logic in pure Swift types; add XCTests inside existing `MotoCueTests/*.swift` (no `xcodegen`, avoid unnecessary new files / `project.pbxproj` edits).
 - **UI-only:** `./scripts/dev.sh check` (`generic/platform=iOS`; no simulator builds—`llama.xcframework` has no simulator slice).
-- **Logic/BLE/routing/policy:** `./scripts/dev.sh verify` on unlocked physical iPhone (symbol audit + XCTests + signed **Release** reinstall, since `xcodebuild test` leaves **Debug**).
+- **Fast logic iteration:** `./scripts/dev.sh unit [Suite[/test]]` (pure-Swift XCTests natively on macOS, no phone needed).
+- **Logic/BLE/routing/policy:** `./scripts/dev.sh verify` (symbols + `llama` verify + macOS XCTests + single signed **Release** install). Run `./scripts/dev.sh test --reinstall-release` on unlocked physical iPhone when testing iOS-only hardware/Keychain/BLE/CallKit behavior.
 - **Docs-only:** check links, line budgets, and `git diff` (skip builds).
 - **Auto-Record CSV:** ignores Mock OBD2 and stops on OBD2 disconnect (not nav end).
 - Never invent results; do not commit/push unless asked.

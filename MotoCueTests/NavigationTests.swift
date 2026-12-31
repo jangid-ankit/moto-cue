@@ -450,9 +450,9 @@ final class NavigationTests: XCTestCase {
     XCTAssertTrue(timeAns?.text.hasPrefix("It's ") == true)
 
     // Dynamic nav keyterms remain separate from default 16 bike keyterms
-    XCTAssertFalse(STTSession.bikeKeytermsPreset.contains("ETA"))
-    XCTAssertTrue(STTSession.navigationKeyterms.contains("ETA"))
-    XCTAssertTrue(STTSession.navigationKeyterms.contains("flyover"))
+    XCTAssertFalse(STTKeyterms.bikePreset.contains("ETA"))
+    XCTAssertTrue(STTKeyterms.navigation.contains("ETA"))
+    XCTAssertTrue(STTKeyterms.navigation.contains("flyover"))
   }
 
   // MARK: - Phase 2: Google Places Search Along Route & Classification

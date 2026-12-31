@@ -8,12 +8,7 @@ import Foundation
 /// Never calls `AVAudioSession.setActive(true)` directly — CallKit activates
 /// the audio session and notifies `provider(_:didActivate:)`.
 final class CallKitSessionController: NSObject, CXProviderDelegate {
-  enum State: Equatable {
-    case idle
-    case activating(UUID)
-    case active(UUID)
-    case ending(UUID)
-  }
+  typealias State = CallKitPolicy.State
 
   private let provider: CXProvider
   private let callController: CXCallController
@@ -23,31 +18,28 @@ final class CallKitSessionController: NSObject, CXProviderDelegate {
   private var endWatchdogTimer: DispatchWorkItem?
   private var maxCallTimer: DispatchWorkItem?
   private let activationTimeout: TimeInterval = 5.0
-  static let endTimeout: TimeInterval = 2.0
-  static let maxCallDuration: TimeInterval = 90.0
+  static let endTimeout: TimeInterval = CallKitPolicy.endTimeout
+  static let maxCallDuration: TimeInterval = CallKitPolicy.maxCallDuration
   private var pendingConfigRetry: DispatchWorkItem?
   private var pendingStartRetry: DispatchWorkItem?
 
-  static let cannotInterruptOthersCode = AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue // 560557684 ('!int')
-  static let maximumCallGroupsReachedCode = CXErrorCodeRequestTransactionError.Code.maximumCallGroupsReached.rawValue // 7
+  static let cannotInterruptOthersCode = CallKitPolicy.cannotInterruptOthersCode
+  static let maximumCallGroupsReachedCode = CallKitPolicy.maximumCallGroupsReachedCode
 
   static func isCannotInterruptOthers(_ error: Error) -> Bool {
-    let ns = error as NSError
-    return ns.code == cannotInterruptOthersCode
+    CallKitPolicy.isCannotInterruptOthers(error)
   }
 
   static func isMaximumCallGroupsError(_ error: Error) -> Bool {
-    let ns = error as NSError
-    return ns.domain == CXErrorDomainRequestTransaction && ns.code == maximumCallGroupsReachedCode
+    CallKitPolicy.isMaximumCallGroupsError(error)
   }
 
   static func shouldRetryStartAfterError(_ error: Error, alreadyRetried: Bool) -> Bool {
-    !alreadyRetried && isMaximumCallGroupsError(error)
+    CallKitPolicy.shouldRetryStartAfterError(error, alreadyRetried: alreadyRetried)
   }
 
   static func canRenewMaxCallTimer(state: State) -> Bool {
-    if case .active = state { return true }
-    return false
+    CallKitPolicy.canRenewMaxCallTimer(state: state)
   }
 
   static func shouldTerminateOrphanedCalls(
@@ -55,7 +47,11 @@ final class CallKitSessionController: NSObject, CXProviderDelegate {
     observedCallCount: Int,
     hasLastCallUUID: Bool
   ) -> Bool {
-    localStateIsIdle && (observedCallCount > 0 || hasLastCallUUID)
+    CallKitPolicy.shouldTerminateOrphanedCalls(
+      localStateIsIdle: localStateIsIdle,
+      observedCallCount: observedCallCount,
+      hasLastCallUUID: hasLastCallUUID
+    )
   }
 
   var onDidActivate: ((AVAudioSession) -> Void)?

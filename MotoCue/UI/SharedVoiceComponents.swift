@@ -116,30 +116,6 @@ struct CrispBorderedButtonStyle: ButtonStyle {
   }
 }
 
-enum SystemPromptPreset: Equatable, Sendable {
-  case bikeRoute
-  case telemetry
-  case general
-  case custom
-
-  static let generalAssistantPrompt =
-    "You are an ultra-concise voice assistant. Answer in one short spoken sentence (under 20 words), plain text only, no markdown or bullet points."
-
-  static func matching(_ raw: String) -> SystemPromptPreset {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed == LLMConfig.bikeNavigationSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
-      return .bikeRoute
-    }
-    if trimmed == LLMConfig.defaultSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
-      return .telemetry
-    }
-    if trimmed == generalAssistantPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
-      return .general
-    }
-    return .custom
-  }
-}
-
 struct SystemPromptSheet: View {
   @ObservedObject var llm: LLMSession
   @ObservedObject var stt: STTSession

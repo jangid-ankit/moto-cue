@@ -372,3 +372,274 @@ struct ThinkStreamFilter {
     return tags.contains(where: { $0.hasPrefix(tail) }) ? tail : ""
   }
 }
+
+// MARK: - Pure Voice, Compute & CallKit Policies (macOS-testable)
+
+enum SystemPromptPreset: Equatable, Sendable {
+  case bikeRoute
+  case telemetry
+  case general
+  case custom
+
+  static let generalAssistantPrompt =
+    "You are an ultra-concise voice assistant. Answer in one short spoken sentence (under 20 words), plain text only, no markdown or bullet points."
+
+  static func matching(_ raw: String) -> SystemPromptPreset {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed == LLMConfig.bikeNavigationSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+      return .bikeRoute
+    }
+    if trimmed == LLMConfig.defaultSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+      return .telemetry
+    }
+    if trimmed == generalAssistantPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+      return .general
+    }
+    return .custom
+  }
+}
+
+enum LLMComputeTag {
+  static func normalized(from computeLabel: String, fallback: String) -> String {
+    if computeLabel.hasPrefix("CPU") { return "CPU" }
+    if computeLabel.hasPrefix("Metal") { return "Metal GPU" }
+    return fallback
+  }
+}
+
+enum CallKitPolicy {
+  enum State: Equatable {
+    case idle
+    case activating(UUID)
+    case active(UUID)
+    case ending(UUID)
+  }
+
+  static let endTimeout: TimeInterval = 2.0
+  static let maxCallDuration: TimeInterval = 90.0
+  /// `AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue` (`'!int'`).
+  static let cannotInterruptOthersCode = 560557684
+  /// `CXErrorCodeRequestTransactionError.Code.maximumCallGroupsReached.rawValue`.
+  static let maximumCallGroupsReachedCode = 7
+  /// `CXErrorDomainRequestTransaction`.
+  static let requestTransactionErrorDomain = "com.apple.CallKit.error.requesttransaction"
+
+  static func isCannotInterruptOthers(_ error: Error) -> Bool {
+    (error as NSError).code == cannotInterruptOthersCode
+  }
+
+  static func isMaximumCallGroupsError(_ error: Error) -> Bool {
+    let ns = error as NSError
+    return ns.domain == requestTransactionErrorDomain && ns.code == maximumCallGroupsReachedCode
+  }
+
+  static func shouldRetryStartAfterError(_ error: Error, alreadyRetried: Bool) -> Bool {
+    !alreadyRetried && isMaximumCallGroupsError(error)
+  }
+
+  static func canRenewMaxCallTimer(state: State) -> Bool {
+    if case .active = state { return true }
+    return false
+  }
+
+  static func shouldTerminateOrphanedCalls(
+    localStateIsIdle: Bool,
+    observedCallCount: Int,
+    hasLastCallUUID: Bool
+  ) -> Bool {
+    localStateIsIdle && (observedCallCount > 0 || hasLastCallUUID)
+  }
+}
+
+enum StackComponentAction: Equatable, Sendable {
+  case skip
+  case load
+}
+
+enum LLMStackLoadAction: Equatable, Sendable {
+  case skip
+  case switchGpuLayers(Int32)
+  case load(Int32)
+}
+
+/// Pure selective-loading plan shared by `AppContainer` and `RideVoiceCoordinator`.
+struct StackLoadPlan: Equatable, Sendable {
+  let stt: StackComponentAction
+  let llm: LLMStackLoadAction
+  let tts: StackComponentAction
+
+  var needsAnyAction: Bool {
+    stt != .skip || llm != .skip || tts != .skip
+  }
+
+  static func compute(
+    forceReload: Bool,
+    sttReady: Bool,
+    sttLoadedModel: STTModelOption?,
+    sttSelectedModel: STTModelOption,
+    sttLoadedSingleThreadORT: Bool,
+    sttSingleThreadORT: Bool,
+    llmReady: Bool,
+    llmLoadedBackend: LLMBackendKind?,
+    llmSelectedBackend: LLMBackendKind,
+    llmActiveGpuLayers: Int32,
+    llmTargetGpuLayers: Int32,
+    llmLoadedCpuThreads: Int32?,
+    llmCpuThreads: Int32,
+    ttsReady: Bool,
+    ttsLoadedBackend: TTSBackendKind?,
+    ttsSelectedBackend: TTSBackendKind,
+    ttsLoadedPhononMimiMode: PhononMimiMode?,
+    ttsPhononMimiMode: PhononMimiMode
+  ) -> StackLoadPlan {
+    let sttAction: StackComponentAction = (
+      forceReload
+        || !sttReady
+        || sttLoadedModel != sttSelectedModel
+        || sttLoadedSingleThreadORT != sttSingleThreadORT
+    ) ? .load : .skip
+
+    let llmAction: LLMStackLoadAction
+    if forceReload
+      || !llmReady
+      || llmLoadedBackend != llmSelectedBackend
+      || (llmSelectedBackend.requiresDownload && llmLoadedCpuThreads != llmCpuThreads)
+    {
+      llmAction = .load(llmTargetGpuLayers)
+    } else if llmSelectedBackend.requiresDownload && llmActiveGpuLayers != llmTargetGpuLayers {
+      llmAction = .switchGpuLayers(llmTargetGpuLayers)
+    } else {
+      llmAction = .skip
+    }
+
+    let ttsAction: StackComponentAction = (
+      forceReload
+        || !ttsReady
+        || ttsLoadedBackend != ttsSelectedBackend
+        || (ttsSelectedBackend == .phonon31mANE && ttsLoadedPhononMimiMode != ttsPhononMimiMode)
+    ) ? .load : .skip
+
+    return StackLoadPlan(stt: sttAction, llm: llmAction, tts: ttsAction)
+  }
+}
+
+enum BackgroundLLMAction: Equatable, Sendable {
+  case none
+  case unloadIdle
+  case switchToCPU
+}
+
+struct MetalSwitchPromptState: Equatable, Sendable {
+  let id = UUID()
+  let targetGpuLayers: Int32
+  let durationSec: TimeInterval
+  let expiresAt: Date
+}
+
+/// Pure state & compute transition rules so Ride Voice mode behavior can be unit-tested offline.
+enum RideVoicePolicy {
+  static let maxFollowUpTurns: Int = 10
+
+  /// Computes the safe runtime `nGpuLayers` given the user's saved preference,
+  /// whether Ride Voice is armed, the Auto-Switch setting, and app foreground state.
+  static func effectiveGpuLayers(
+    savedGpuLayers: Int32,
+    isRideArmed: Bool,
+    autoSwitchOnBackground: Bool,
+    isAppActive: Bool
+  ) -> Int32 {
+    guard savedGpuLayers > 0 else { return 0 }
+    if autoSwitchOnBackground {
+      return isAppActive ? savedGpuLayers : 0
+    }
+    if isRideArmed {
+      // Without Auto-Switch, Ride Voice runs CPU-only so locking the phone never crashes Metal.
+      return 0
+    }
+    return isAppActive ? savedGpuLayers : 0
+  }
+
+  /// Decides what to do with a GGUF LLM when the device locks or enters real background.
+  static func backgroundLLMAction(
+    hasOrLoadingGGUF: Bool,
+    activeRuntimeGpuLayers: Int32,
+    savedGpuLayers: Int32,
+    isLoadingOrSwitching: Bool,
+    isRideArmed: Bool,
+    isMicRecording: Bool,
+    autoSwitchOnBackground: Bool
+  ) -> BackgroundLLMAction {
+    guard hasOrLoadingGGUF else { return .none }
+    if isRideArmed || isMicRecording {
+      if activeRuntimeGpuLayers != 0 || isLoadingOrSwitching {
+        return .switchToCPU
+      }
+      return .none
+    }
+    // Always quiesce resident/loading Metal weights when backgrounded, even when Auto-Switch is off,
+    // so iOS never triggers Metal background command errors (Error 6).
+    if activeRuntimeGpuLayers > 0 || (isLoadingOrSwitching && savedGpuLayers > 0) {
+      return .unloadIdle
+    }
+    return .none
+  }
+
+  /// Determines whether unlocking/returning to foreground should display the opt-in Metal prompt.
+  static func shouldOfferMetalSwitchOnUnlock(
+    autoSwitchOnBackground: Bool,
+    savedGpuLayers: Int32,
+    hasLoadedGGUF: Bool,
+    activeRuntimeGpuLayers: Int32,
+    isLoadingOrSwitching: Bool,
+    isGenerating: Bool
+  ) -> Bool {
+    autoSwitchOnBackground
+      && savedGpuLayers > 0
+      && hasLoadedGGUF
+      && activeRuntimeGpuLayers == 0
+      && !isLoadingOrSwitching
+      && !isGenerating
+  }
+
+  /// Determines the next RideVoicePhase when Honda BTU transitions while Ride Voice is armed.
+  static func shouldTrackBikeConnection(hondaSnapshot: HondaBTUSnapshot) -> Bool {
+    hondaSnapshot.isConnected || hondaSnapshot.isReady
+  }
+
+  static func nextPhaseOnHondaTransition(
+    currentPhase: RideVoicePhase,
+    engineMode: VoiceEngineMode,
+    hondaSnapshot: HondaBTUSnapshot,
+    bikeWasConnectedInSession: Bool
+  ) -> RideVoicePhase {
+    guard currentPhase.isArmed else { return .off }
+
+    // If Honda has not actually connected in this session (including enabled-but-absent
+    // desk/phone sessions), ignore idle/scanning/disconnected Honda updates.
+    if !bikeWasConnectedInSession && !hondaSnapshot.isConnected && !hondaSnapshot.isReady {
+      return currentPhase
+    }
+
+    if hondaSnapshot.state == "Off" {
+      return .off
+    }
+
+    // Fatal auth/setup error states contain " · " except transient reconnect / connected notices.
+    let isFatalError = hondaSnapshot.state.contains(" · ")
+      && !hondaSnapshot.state.hasPrefix("Disconnected")
+      && !hondaSnapshot.state.hasPrefix("Connected")
+    if isFatalError {
+      return .off
+    }
+
+    if hondaSnapshot.isReady {
+      if currentPhase == .waitingBikeReconnect {
+        return engineMode == .alwaysOnGated ? .listeningGated : .entReady
+      }
+      return currentPhase
+    }
+
+    // Transient disconnect, brownout reconnect, or mode flip back to bike mode (0x0A).
+    return .waitingBikeReconnect
+  }
+}

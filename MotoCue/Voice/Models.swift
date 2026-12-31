@@ -1,6 +1,20 @@
 import Darwin
 import Foundation
+#if canImport(MoonshineVoice)
 import MoonshineVoice
+#endif
+
+enum STTKeyterms {
+  static let bikePreset =
+    "RPM, speed, throttle, throttle position, oil temperature, engine, running, distance, current ride, summarize, fuel economy, range, last ride, toll, BP, HP, petrol, mechanic"
+
+  /// Appended dynamically via `setKeyterms` ONLY while navigation is active.
+  static let navigation: [String] = [
+    "ETA", "flyover", "reroute", "traffic", "destination",
+    "mute nav", "avoid tolls", "avoid highways",
+    "petrol", "fuel station", "hospital", "cafe",
+  ]
+}
 
 enum STTModelOption: String, CaseIterable, Identifiable, Sendable {
   case tinyStreaming
@@ -11,6 +25,7 @@ enum STTModelOption: String, CaseIterable, Identifiable, Sendable {
 
   var id: String { rawValue }
 
+  #if canImport(MoonshineVoice)
   var arch: ModelArch {
     switch self {
     case .tinyStreaming: return .tinyStreaming
@@ -20,6 +35,7 @@ enum STTModelOption: String, CaseIterable, Identifiable, Sendable {
     case .base: return .base
     }
   }
+  #endif
 
   var modelName: String {
     switch self {
@@ -80,9 +96,11 @@ enum STTModelOption: String, CaseIterable, Identifiable, Sendable {
     }
   }
 
+  #if canImport(MoonshineVoice)
   var spec: ModelSpec {
     .stt(language: "en", modelArch: arch)
   }
+  #endif
 
   static var streamingCases: [STTModelOption] {
     allCases.filter(\.isStreaming)
@@ -139,6 +157,43 @@ enum MemorySampler {
     guard kerr == KERN_SUCCESS else { return 0 }
     return Double(info.phys_footprint) / (1024.0 * 1024.0)
   }
+}
+
+enum VoiceAudioMode: String, CaseIterable, Identifiable, Sendable {
+  case automatic
+  case callKitHFP
+  case directDocked
+
+  var id: String { rawValue }
+
+  var label: String {
+    switch self {
+    case .automatic: return "Automatic"
+    case .callKitHFP: return "CallKit HFP"
+    case .directDocked: return "Direct"
+    }
+  }
+
+  /// Resolves the concrete pipeline ONCE at trigger time so the turn never
+  /// switches mid-interaction if the screen locks or unlocks.
+  static func resolve(
+    mode: VoiceAudioMode,
+    isAppActive: Bool
+  ) -> ResolvedAudioPipeline {
+    switch mode {
+    case .callKitHFP:
+      return .callKitHFP
+    case .directDocked:
+      return .directDocked
+    case .automatic:
+      return isAppActive ? .directDocked : .callKitHFP
+    }
+  }
+}
+
+enum ResolvedAudioPipeline: String, Sendable {
+  case callKitHFP
+  case directDocked
 }
 
 enum VoiceEngineMode: String, CaseIterable, Identifiable, Sendable {

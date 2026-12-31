@@ -290,3 +290,194 @@ struct LiveContextSnapshot: Equatable, Sendable {
     return Int((usableL * avgKmpl * safetyFactor).rounded())
   }
 }
+
+// MARK: - Trip Stats & Pure Cluster Math (macOS-testable)
+
+struct TripStatsDisplay: Equatable, Sendable {
+  let distanceKm: Double
+  let fuelUsedL: Double
+  let avgKmpl: Double?
+  let avgSpeedKmh: Int?
+  let avgRpm: Int?
+
+  static let zero = TripStatsDisplay(
+    distanceKm: 0,
+    fuelUsedL: 0,
+    avgKmpl: nil,
+    avgSpeedKmh: nil,
+    avgRpm: nil
+  )
+}
+
+/// Lightweight additive trip counters separate from CSV ride logging.
+struct TripStatsAccumulator: Equatable, Sendable {
+  private(set) var distanceKm: Double = 0
+  private(set) var fuelUsedL: Double = 0
+  private(set) var durationMs: Int64 = 0
+  private(set) var rpmSum: Double = 0
+  private(set) var rpmCount: Int = 0
+
+  mutating func record(
+    deltaMs: Int64,
+    distanceKm distDelta: Double,
+    fuelUsedL fuelDelta: Double,
+    rpm: Double?
+  ) {
+    guard deltaMs > 0, deltaMs <= OBDFuelEstimator.maxIntegrationDtMs else { return }
+    distanceKm += max(0, distDelta)
+    fuelUsedL += max(0, fuelDelta)
+    durationMs += deltaMs
+    if let rpm {
+      rpmSum += rpm
+      rpmCount += 1
+    }
+  }
+
+  mutating func reset() {
+    self = TripStatsAccumulator()
+  }
+
+  var display: TripStatsDisplay {
+    let avgKmpl: Double? = (fuelUsedL > 0.005 && distanceKm > 0.01)
+      ? ((distanceKm / fuelUsedL) * 10.0).rounded() / 10.0
+      : nil
+    let avgSpeedKmh: Int?
+    if durationMs >= 2_000 {
+      let durationHours = Double(durationMs) / 3_600_000.0
+      avgSpeedKmh = Int((distanceKm / durationHours).rounded())
+    } else {
+      avgSpeedKmh = nil
+    }
+    let avgRpm: Int? = rpmCount > 0 ? Int((rpmSum / Double(rpmCount)).rounded()) : nil
+    return TripStatsDisplay(
+      distanceKm: distanceKm,
+      fuelUsedL: fuelUsedL,
+      avgKmpl: avgKmpl,
+      avgSpeedKmh: avgSpeedKmh,
+      avgRpm: avgRpm
+    )
+  }
+}
+
+enum ConsoleFuelRiskLevel: Equatable, Sendable {
+  case none
+  case ok
+  case warning
+  case critical
+}
+
+struct ConsoleSpeedReading: Equatable, Sendable {
+  let valueText: String
+  let sourceTag: String?
+}
+
+enum ConsoleClusterMath {
+  static let rpmBarCount = 24
+  static let rpmMax = 6500.0
+  static let rpmRedline = 6000.0
+  static let oilColdThresholdC = 60.0
+  static let oilHotThresholdC = 115.0
+
+  static func litRpmBars(for rpm: Double?) -> Int {
+    guard let rpm, rpm > 0 else { return 0 }
+    return min(rpmBarCount, Int(ceil((rpm / rpmMax) * Double(rpmBarCount))))
+  }
+
+  static func oilStatus(for oilTempC: Double?) -> String {
+    guard let oilTempC else { return "Oil" }
+    if oilTempC < oilColdThresholdC { return "Oil, cold" }
+    if oilTempC > oilHotThresholdC { return "Oil, hot" }
+    return "Oil, ok"
+  }
+
+  static func isOilHot(_ oilTempC: Double?) -> Bool {
+    guard let oilTempC else { return false }
+    return oilTempC > oilHotThresholdC
+  }
+
+  static func fuelRiskLevel(
+    estRangeKm: Int?,
+    remainingDistanceM: Double,
+    isNavigating: Bool
+  ) -> ConsoleFuelRiskLevel {
+    guard isNavigating, let estRangeKm, remainingDistanceM > 0 else { return .none }
+    let remKm = remainingDistanceM / 1000.0
+    if Double(estRangeKm) < remKm {
+      return .critical
+    }
+    if Double(estRangeKm) < remKm * 1.15 {
+      return .warning
+    }
+    return .ok
+  }
+
+  static func resolveSpeed(
+    ecuConnected: Bool,
+    ecuSpeedKmh: Double?,
+    isNavigating: Bool,
+    navSpeedKmh: Double,
+    navSpeedSource: SpeedSource
+  ) -> ConsoleSpeedReading {
+    if ecuConnected, let ecuSpeedKmh {
+      return ConsoleSpeedReading(valueText: "\(Int(ecuSpeedKmh.rounded()))", sourceTag: "ECU")
+    }
+    if isNavigating, navSpeedSource != .none {
+      let tag: String
+      switch navSpeedSource {
+      case .ecu: tag = "ECU"
+      case .gps: tag = "GPS"
+      case .simulated: tag = "SIM"
+      case .none: tag = ""
+      }
+      return ConsoleSpeedReading(
+        valueText: "\(Int(navSpeedKmh.rounded()))",
+        sourceTag: tag.isEmpty ? nil : tag
+      )
+    }
+    return ConsoleSpeedReading(valueText: "--", sourceTag: nil)
+  }
+
+  static func formatDurationMinutes(_ minutes: Int) -> String {
+    let clamped = max(0, minutes)
+    if clamped >= 60 {
+      return "\(clamped / 60)h \(clamped % 60)m"
+    }
+    return "\(clamped)m"
+  }
+
+  static func formatDistanceMeters(_ meters: Double) -> String {
+    let clamped = max(0, meters)
+    if clamped >= 1000 {
+      return String(format: "%.1f km", clamped / 1000.0)
+    }
+    return "\(Int(clamped.rounded())) m"
+  }
+}
+
+enum ConsoleNavManeuverIcon {
+  static func symbolName(for maneuverLabel: String) -> String {
+    let lower = maneuverLabel.lowercased()
+    if lower.contains("u-turn") || lower.contains("uturn") {
+      return lower.contains("right") ? "arrow.uturn.right" : "arrow.uturn.left"
+    }
+    if lower.contains("roundabout") {
+      return "arrow.triangle.2.circlepath"
+    }
+    if lower.contains("merge") {
+      return "arrow.triangle.merge"
+    }
+    if lower.contains("fork") || lower.contains("ramp") || lower.contains("slight") {
+      return lower.contains("right") ? "arrow.up.right" : "arrow.up.left"
+    }
+    if lower.contains("sharp") || lower.contains("turn") {
+      return lower.contains("right") ? "arrow.turn.up.right" : "arrow.turn.up.left"
+    }
+    if lower.contains("left") {
+      return "arrow.turn.up.left"
+    }
+    if lower.contains("right") {
+      return "arrow.turn.up.right"
+    }
+    return "arrow.up"
+  }
+}

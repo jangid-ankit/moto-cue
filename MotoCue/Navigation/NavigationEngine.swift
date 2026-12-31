@@ -717,3 +717,173 @@ struct SimulatedGPSDriver: Sendable {
     )
   }
 }
+
+// MARK: - Cue Deferral, Freshness & Speech Arbitration (pure policies)
+
+/// Holds at most one non-critical deferred navigation cue with a short TTL so stale
+/// announcements never blurt out long after a voice turn or Ride Voice stop.
+struct DeferredNavigationCueSlot: Equatable, Sendable {
+  static let defaultTTLSec: TimeInterval = 20.0
+
+  private(set) var cue: NavigationCue?
+  private(set) var expiresAt: Date?
+
+  mutating func enqueueIfEligible(
+    _ cue: NavigationCue,
+    now: Date = Date(),
+    ttlSec: TimeInterval = defaultTTLSec
+  ) {
+    guard !cue.isTimeCritical else { return }
+    self.cue = cue
+    self.expiresAt = now.addingTimeInterval(ttlSec)
+  }
+
+  mutating func clear() {
+    cue = nil
+    expiresAt = nil
+  }
+
+  mutating func pruneIfExpired(now: Date = Date()) {
+    guard let expiresAt, now >= expiresAt else { return }
+    clear()
+  }
+
+  mutating func dequeueIfValid(now: Date = Date()) -> NavigationCue? {
+    guard let cue, let expiresAt else { return nil }
+    clear()
+    return now < expiresAt ? cue : nil
+  }
+}
+
+/// Pure staleness gate preventing late or post-maneuver navigation cues from playing.
+enum NavigationCueFreshness {
+  static func staleReason(
+    for cue: NavigationCue,
+    isNavigating: Bool,
+    activeRouteID: UUID?,
+    currentStepIndex: Int,
+    currentAlongM: Double,
+    now: Date = Date()
+  ) -> String? {
+    if cue.kind == .commandAck {
+      return now.timeIntervalSince(cue.timestamp) < cue.kind.maxFreshAgeSec ? nil : "age_expired"
+    }
+    guard isNavigating else { return "not_navigating" }
+    if let cueRouteID = cue.routeID, cueRouteID != activeRouteID {
+      return "route_mismatch"
+    }
+    if now.timeIntervalSince(cue.timestamp) >= cue.kind.maxFreshAgeSec {
+      return "age_expired"
+    }
+    if let targetStep = cue.targetStepIndex, currentStepIndex >= targetStep {
+      return "step_passed"
+    }
+    if let targetAlongM = cue.targetAlongM,
+       cue.kind.passToleranceM.isFinite,
+       currentAlongM > targetAlongM + cue.kind.passToleranceM
+    {
+      return "overshoot_m"
+    }
+    return nil
+  }
+
+  static func isFresh(
+    _ cue: NavigationCue,
+    isNavigating: Bool,
+    activeRouteID: UUID?,
+    currentStepIndex: Int,
+    currentAlongM: Double,
+    now: Date = Date()
+  ) -> Bool {
+    staleReason(
+      for: cue,
+      isNavigating: isNavigating,
+      activeRouteID: activeRouteID,
+      currentStepIndex: currentStepIndex,
+      currentAlongM: currentAlongM,
+      now: now
+    ) == nil
+  }
+}
+
+enum NavigationSpeechDecision: Equatable, Sendable {
+  case speakNow
+  case interruptAssistantAndSpeak
+  case preemptActiveNavCue
+  case deferNonCritical
+  case dropStale
+  case drop
+}
+
+/// Pure gating rule determining whether proactive navigation TTS may acquire or interrupt the shared audio line.
+enum NavigationSpeechPolicy {
+  static func canSpeakProactiveCue(
+    isNavMuted: Bool,
+    isUserSpeaking: Bool,
+    isLLMGenerating: Bool,
+    isTTSSpeaking: Bool,
+    isTTSSweeping: Bool,
+    ridePhase: RideVoicePhase,
+    hasActiveNavCue: Bool
+  ) -> Bool {
+    guard !isNavMuted,
+          !isUserSpeaking,
+          !isLLMGenerating,
+          !isTTSSpeaking,
+          !isTTSSweeping,
+          !ridePhase.isInteractiveVoiceActive,
+          !hasActiveNavCue
+    else { return false }
+    return true
+  }
+
+  static func decision(
+    for cue: NavigationCue,
+    isFresh: Bool,
+    isNavMuted: Bool,
+    isTTSReady: Bool,
+    isUserSpeaking: Bool,
+    isLLMGenerating: Bool,
+    isTTSSpeaking: Bool,
+    isTTSSweeping: Bool,
+    ridePhase: RideVoicePhase,
+    activeNavCuePriority: Int?
+  ) -> NavigationSpeechDecision {
+    guard isFresh else { return .dropStale }
+    if isNavMuted && cue.kind != .commandAck { return .drop }
+    guard isTTSReady, !isTTSSweeping else { return .drop }
+
+    let riderHoldingFloor = isUserSpeaking || {
+      switch ridePhase {
+      case .activatingAudio, .listeningTurn, .listeningFollowUp:
+        return true
+      case .off, .arming, .listeningGated, .entReady, .thinking, .speaking, .waitingBikeReconnect:
+        return false
+      }
+    }()
+
+    if let activePriority = activeNavCuePriority {
+      if cue.kind.speechPriority > activePriority && !riderHoldingFloor {
+        return .preemptActiveNavCue
+      }
+      return cue.isTimeCritical ? .drop : .deferNonCritical
+    }
+
+    if riderHoldingFloor {
+      return cue.isTimeCritical ? .drop : .deferNonCritical
+    }
+
+    let assistantResponding = isLLMGenerating
+      || isTTSSpeaking
+      || ridePhase == .thinking
+      || ridePhase == .speaking
+    if assistantResponding {
+      if cue.kind.canInterruptAssistant {
+        return .interruptAssistantAndSpeak
+      }
+      return cue.isTimeCritical ? .drop : .deferNonCritical
+    }
+
+    return .speakNow
+  }
+}

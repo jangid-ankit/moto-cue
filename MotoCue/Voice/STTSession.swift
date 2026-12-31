@@ -90,15 +90,10 @@ final class STTSession: ObservableObject {
   private static let legacyBikeKeytermsPreset =
     "RPM, oil temperature, coolant, fuel economy, range, last ride, toll, BP, HP, BPCL, Highway Dhaba, Nandi Hills, Sadahalli, mechanic, Starbucks, Rani Cross"
 
-  static let bikeKeytermsPreset =
-    "RPM, speed, throttle, throttle position, oil temperature, engine, running, distance, current ride, summarize, fuel economy, range, last ride, toll, BP, HP, petrol, mechanic"
+  static let bikeKeytermsPreset = STTKeyterms.bikePreset
 
   /// Appended dynamically via `setKeyterms` ONLY while navigation is active.
-  static let navigationKeyterms: [String] = [
-    "ETA", "flyover", "reroute", "traffic", "destination",
-    "mute nav", "avoid tolls", "avoid highways",
-    "petrol", "fuel station", "hospital", "cafe",
-  ]
+  static let navigationKeyterms: [String] = STTKeyterms.navigation
 
   @Published private(set) var loadedSingleThreadORT: Bool = false
   @Published private(set) var loadedKeytermCount: Int = 0
