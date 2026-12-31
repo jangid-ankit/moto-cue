@@ -283,6 +283,7 @@ enum BikePromptFormatter {
     recentRides: [RideSummary],
     navSnapshot: NavigationSnapshot? = nil,
     poiContext: String? = nil,
+    spotifyNowPlaying: SpotifyPlaybackState? = nil,
     priorQueries: [String] = [],
     nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
   ) -> String? {
@@ -292,6 +293,9 @@ enum BikePromptFormatter {
       || priorQueries.contains(where: { DeterministicIntentRouter.isBikeTelemetryQuery($0) })
     let isNavQuery = DeterministicIntentRouter.isNavigationQuery(query)
       || priorQueries.contains(where: { DeterministicIntentRouter.isNavigationQuery($0) })
+    let isSpotifyQuery = DeterministicIntentRouter.isSpotifyQuery(query)
+      || priorQueries.contains(where: { DeterministicIntentRouter.isSpotifyQuery($0) })
+    let spotifyLine = isSpotifyQuery ? spotifyNowPlaying?.promptLine() : nil
     let hasNav = navSnapshot?.active == true
     let hasLiveOrRides = snap.connected || snap.riding || !recentRides.isEmpty
 
@@ -299,12 +303,13 @@ enum BikePromptFormatter {
       || (hasNav && (isNavQuery || isBikeQuery))
       || (!hasNav && isNavQuery)
       || (poiContext?.isEmpty == false && isNavQuery)
+      || spotifyLine != nil
     else {
       return nil
     }
 
     var blocks: [String] = []
-    let wantsBikeBlock = isBikeQuery || windowSec != nil || (!hasNav && snap.connected)
+    let wantsBikeBlock = isBikeQuery || windowSec != nil || (!hasNav && snap.connected && !isSpotifyQuery)
     if hasLiveOrRides && wantsBikeBlock {
       blocks.append(formatLiveSnapshotForPrompt(snap))
       if isBikeQuery {
@@ -320,6 +325,9 @@ enum BikePromptFormatter {
     }
     if let poiContext, !poiContext.isEmpty, (isNavQuery || isBikeQuery) {
       blocks.append(poiContext)
+    }
+    if let spotifyLine {
+      blocks.append(spotifyLine)
     }
     if let windowSec {
       let stats = ringBuffer.computeWindowStats(windowSeconds: windowSec, nowMs: nowMs)

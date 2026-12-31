@@ -10,10 +10,26 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
       SpotifyKeychain.saveClientID(trimmed)
     }
   }
-  @Published private(set) var isConnected: Bool = false
+  @Published private(set) var isConnected: Bool = false {
+    didSet {
+      if oldValue != isConnected {
+        onKeytermsContextChanged?()
+      }
+    }
+  }
   @Published private(set) var isAuthenticating: Bool = false
   @Published private(set) var statusMessage: String = "Not connected"
   @Published private(set) var lastPlaybackState: SpotifyPlaybackState?
+  @Published private(set) var playlists: [SpotifyPlaylist] = [] {
+    didSet {
+      if oldValue != playlists {
+        onKeytermsContextChanged?()
+      }
+    }
+  }
+
+  /// Fired when connection state or loaded playlists change so STT keyterms stay in sync.
+  var onKeytermsContextChanged: (() -> Void)?
 
   private let client: SpotifyClient
   private var tokens: SpotifyTokens?
@@ -28,6 +44,9 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
       self.tokens = saved
       self.isConnected = true
       self.statusMessage = "Connected"
+      Task { [weak self] in
+        await self?.refreshPlaylists()
+      }
     }
   }
 
@@ -83,6 +102,7 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
       )
       saveTokens(newTokens)
       statusMessage = "Connected"
+      await refreshPlaylists()
     } catch let err as SpotifyError {
       statusMessage = err.localizedDescription
     } catch {
@@ -104,22 +124,63 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
     inFlightRefresh = nil
     tokens = nil
     lastPlaybackState = nil
+    playlists = []
     isConnected = false
     SpotifyKeychain.clearTokens()
     statusMessage = "Disconnected"
   }
 
-  /// Executes a Spotify voice command with automatic token refresh (and a single retry on 401).
-  func execute(_ command: SpotifyVoiceCommand) async -> Result<SpotifyPlaybackState?, SpotifyError> {
+  @discardableResult
+  func refreshPlaylists() async -> String? {
+    guard isConnected else { return SpotifyError.missingClientID.localizedDescription }
+    do {
+      let fetched = try await withValidToken { token in
+        try await self.client.fetchPlaylists(accessToken: token)
+      }
+      playlists = fetched
+      return nil
+    } catch let err as SpotifyError {
+      statusMessage = err.localizedDescription
+      if err == .needsReconnect || err == .unauthorized {
+        clearExpiredAuth()
+      }
+      return err.localizedDescription
+    } catch {
+      statusMessage = error.localizedDescription
+      return error.localizedDescription
+    }
+  }
+
+  func playPlaylist(_ playlist: SpotifyPlaylist) async -> Result<SpotifyCommandResult, SpotifyError> {
     guard isConnected else { return .failure(.missingClientID) }
     do {
-      let state = try await withValidToken { token in
+      try await withValidToken { token in
+        try await self.client.playPlaylist(uri: playlist.uri, accessToken: token)
+      }
+      return .success(SpotifyCommandResult(spokenMessage: "Playing \(playlist.name)."))
+    } catch let err as SpotifyError {
+      statusMessage = err.localizedDescription
+      if err == .needsReconnect || err == .unauthorized {
+        clearExpiredAuth()
+      }
+      return .failure(err)
+    } catch {
+      statusMessage = error.localizedDescription
+      return .failure(.httpError(statusCode: 0, message: error.localizedDescription))
+    }
+  }
+
+  /// Executes a Spotify voice command with automatic token refresh (and a single retry on 401).
+  func execute(_ command: SpotifyVoiceCommand) async -> Result<SpotifyCommandResult, SpotifyError> {
+    guard isConnected else { return .failure(.missingClientID) }
+    do {
+      let outcome = try await withValidToken { token in
         try await self.perform(command, accessToken: token)
       }
-      if let state {
+      if let state = outcome.playbackState {
         lastPlaybackState = state
       }
-      return .success(state)
+      return .success(outcome)
     } catch let err as SpotifyError {
       statusMessage = err.localizedDescription
       if err == .needsReconnect || err == .unauthorized {
@@ -137,25 +198,29 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
   private func perform(
     _ command: SpotifyVoiceCommand,
     accessToken: String
-  ) async throws -> SpotifyPlaybackState? {
+  ) async throws -> SpotifyCommandResult {
     switch command {
     case .pause:
       try await client.pause(accessToken: accessToken)
-      return nil
+      return SpotifyCommandResult()
     case .resume:
       try await client.resume(accessToken: accessToken)
-      return nil
+      return SpotifyCommandResult()
     case .next:
       try await client.next(accessToken: accessToken)
-      return nil
+      return SpotifyCommandResult()
     case .previous:
       try await client.previous(accessToken: accessToken)
-      return nil
+      return SpotifyCommandResult()
     case .nowPlaying:
-      return try await client.fetchPlaybackState(accessToken: accessToken)
+      let state = try await client.fetchPlaybackState(accessToken: accessToken)
+      return SpotifyCommandResult(
+        playbackState: state,
+        spokenMessage: state?.spokenSummary() ?? "Nothing is playing on Spotify."
+      )
     case .setVolume(let percent):
       try await client.setVolume(percent: percent, accessToken: accessToken)
-      return nil
+      return SpotifyCommandResult()
     case .volumeUp(let step):
       guard let state = try await client.fetchPlaybackState(accessToken: accessToken) else {
         throw SpotifyError.noActiveDevice
@@ -165,7 +230,7 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
       }
       let current = state.volumePercent ?? 50
       try await client.setVolume(percent: min(100, current + step), accessToken: accessToken)
-      return nil
+      return SpotifyCommandResult()
     case .volumeDown(let step):
       guard let state = try await client.fetchPlaybackState(accessToken: accessToken) else {
         throw SpotifyError.noActiveDevice
@@ -175,7 +240,58 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
       }
       let current = state.volumePercent ?? 50
       try await client.setVolume(percent: max(0, current - step), accessToken: accessToken)
-      return nil
+      return SpotifyCommandResult()
+    case .playPlaylist(let query):
+      var matched = SpotifyPlaylistMatcher.bestMatch(query: query, in: playlists)
+      if matched == nil {
+        let fetched = try await client.fetchPlaylists(accessToken: accessToken)
+        playlists = fetched
+        matched = SpotifyPlaylistMatcher.bestMatch(query: query, in: fetched)
+      }
+      guard let playlist = matched else {
+        throw SpotifyError.playlistNotFound(query: query)
+      }
+      try await client.playPlaylist(uri: playlist.uri, accessToken: accessToken)
+      return SpotifyCommandResult(
+        playbackState: nil,
+        spokenMessage: "Playing \(playlist.name)."
+      )
+    case .setShuffle(let enabled):
+      try await client.setShuffle(enabled: enabled, accessToken: accessToken)
+      if let prev = lastPlaybackState {
+        lastPlaybackState = SpotifyPlaybackState(
+          isPlaying: prev.isPlaying,
+          trackName: prev.trackName,
+          artistName: prev.artistName,
+          albumName: prev.albumName,
+          deviceName: prev.deviceName,
+          volumePercent: prev.volumePercent,
+          supportsVolume: prev.supportsVolume,
+          progressMs: prev.progressMs,
+          durationMs: prev.durationMs,
+          shuffleState: enabled,
+          repeatState: prev.repeatState
+        )
+      }
+      return SpotifyCommandResult()
+    case .setRepeat(let mode):
+      try await client.setRepeat(mode: mode, accessToken: accessToken)
+      if let prev = lastPlaybackState {
+        lastPlaybackState = SpotifyPlaybackState(
+          isPlaying: prev.isPlaying,
+          trackName: prev.trackName,
+          artistName: prev.artistName,
+          albumName: prev.albumName,
+          deviceName: prev.deviceName,
+          volumePercent: prev.volumePercent,
+          supportsVolume: prev.supportsVolume,
+          progressMs: prev.progressMs,
+          durationMs: prev.durationMs,
+          shuffleState: prev.shuffleState,
+          repeatState: mode
+        )
+      }
+      return SpotifyCommandResult()
     }
   }
 
@@ -226,6 +342,7 @@ final class SpotifyStore: NSObject, ObservableObject, ASWebAuthenticationPresent
   private func clearExpiredAuth() {
     tokens = nil
     lastPlaybackState = nil
+    playlists = []
     isConnected = false
     SpotifyKeychain.clearTokens()
   }

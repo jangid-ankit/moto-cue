@@ -437,7 +437,7 @@ private struct SpotifySettingsSection: View {
         SpotifyTestControlsRow(spotify: spotify, theme: theme)
       }
 
-      Text("Redirect URI: motocue://spotify-callback. Transport commands (pause, resume, skip, previous) run silently and close the turn immediately so music resumes. iPhone doesn't support remote Spotify volume.")
+      Text("Redirect URI: motocue://spotify-callback. Transport and mode commands (pause, resume, skip, previous, shuffle, repeat) run silently and close the turn immediately. Say \"switch to <name> playlist\" or \"what's playing\". Reconnect once to grant playlist access. iPhone blocks remote Spotify volume.")
         .font(.caption2)
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -454,6 +454,22 @@ private struct SpotifyTestControlsRow: View {
 
   private var isPlaying: Bool {
     isPlayingOverride ?? (spotify.lastPlaybackState?.isPlaying == true)
+  }
+
+  private var isShuffleOn: Bool {
+    spotify.lastPlaybackState?.shuffleState == true
+  }
+
+  private var repeatMode: SpotifyRepeatMode {
+    spotify.lastPlaybackState?.repeatState ?? .off
+  }
+
+  private var nextRepeatMode: SpotifyRepeatMode {
+    switch repeatMode {
+    case .off: return .context
+    case .context: return .track
+    case .track: return .off
+    }
   }
 
   var body: some View {
@@ -495,11 +511,114 @@ private struct SpotifyTestControlsRow: View {
       .buttonStyle(.bordered)
       .disabled(isBusy)
 
+      HStack(spacing: 8) {
+        Button {
+          let target = !isShuffleOn
+          run(.setShuffle(enabled: target), label: target ? "Shuffle on" : "Shuffle off")
+        } label: {
+          Label(isShuffleOn ? "Shuffle On" : "Shuffle", systemImage: "shuffle")
+            .font(.caption)
+            .frame(maxWidth: .infinity, minHeight: 28)
+        }
+        .tint(isShuffleOn ? theme.success : nil)
+        .accessibilityLabel(isShuffleOn ? "Disable shuffle" : "Enable shuffle")
+
+        Button {
+          let next = nextRepeatMode
+          run(.setRepeat(mode: next), label: next.spokenLabel)
+        } label: {
+          Label(
+            repeatMode.spokenLabel,
+            systemImage: repeatMode == .track ? "repeat.1" : "repeat"
+          )
+          .font(.caption)
+          .frame(maxWidth: .infinity, minHeight: 28)
+        }
+        .tint(repeatMode != .off ? theme.success : nil)
+        .accessibilityLabel("Cycle repeat mode")
+      }
+      .buttonStyle(.bordered)
+      .disabled(isBusy)
+
+      HStack(spacing: 8) {
+        if spotify.playlists.isEmpty {
+          Button {
+            loadPlaylists()
+          } label: {
+            Label("Load Playlists", systemImage: "music.note.list")
+              .font(.caption)
+              .frame(maxWidth: .infinity, minHeight: 28)
+          }
+          .buttonStyle(.bordered)
+          .disabled(isBusy)
+        } else {
+          Menu {
+            ForEach(spotify.playlists) { playlist in
+              Button(playlist.name) {
+                playPlaylist(playlist)
+              }
+            }
+          } label: {
+            Label("Playlists (\(spotify.playlists.count))", systemImage: "music.note.list")
+              .font(.caption)
+              .frame(maxWidth: .infinity, minHeight: 28)
+          }
+          .buttonStyle(.bordered)
+          .disabled(isBusy)
+        }
+
+        Button {
+          loadPlaylists()
+        } label: {
+          Image(systemName: "arrow.clockwise")
+            .frame(minWidth: 32, minHeight: 28)
+        }
+        .buttonStyle(.bordered)
+        .disabled(isBusy)
+        .accessibilityLabel("Refresh playlists")
+      }
+
       if let text = feedback ?? spotify.lastPlaybackState?.spokenSummary() {
         Text(text)
           .font(.caption2)
           .foregroundStyle(theme.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .task {
+      if spotify.isConnected && spotify.playlists.isEmpty {
+        if let errorMessage = await spotify.refreshPlaylists() {
+          feedback = errorMessage
+        }
+      }
+    }
+  }
+
+  private func loadPlaylists() {
+    isBusy = true
+    Task {
+      defer { isBusy = false }
+      if let errorMessage = await spotify.refreshPlaylists() {
+        feedback = errorMessage
+      } else if spotify.playlists.isEmpty {
+        feedback = "No playlists returned by Spotify."
+      } else {
+        feedback = "Loaded \(spotify.playlists.count) playlists."
+      }
+    }
+  }
+
+  private func playPlaylist(_ playlist: SpotifyPlaylist) {
+    isBusy = true
+    Task {
+      defer { isBusy = false }
+      let result = await spotify.playPlaylist(playlist)
+      switch result {
+      case .success(let outcome):
+        isPlayingOverride = true
+        feedback = outcome.spokenMessage ?? "Playing \(playlist.name)."
+      case .failure(let error):
+        feedback = error.localizedDescription
       }
     }
   }
@@ -510,10 +629,12 @@ private struct SpotifyTestControlsRow: View {
       defer { isBusy = false }
       let result = await spotify.execute(command)
       switch result {
-      case .success(let state):
-        if let state {
+      case .success(let outcome):
+        if let state = outcome.playbackState {
           isPlayingOverride = state.isPlaying
-          feedback = state.spokenSummary()
+          feedback = outcome.spokenMessage ?? state.spokenSummary()
+        } else if let msg = outcome.spokenMessage {
+          feedback = msg
         } else {
           if command == .pause { isPlayingOverride = false }
           if command == .resume { isPlayingOverride = true }

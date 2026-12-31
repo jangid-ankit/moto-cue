@@ -18,7 +18,7 @@ enum STTKeyterms {
   /// Appended dynamically via `setKeyterms` ONLY while Spotify is connected.
   static let spotify: [String] = [
     "Spotify", "pause", "resume", "next track", "previous track",
-    "skip song", "volume up", "volume down", "what's playing",
+    "skip song", "playlist", "shuffle", "repeat", "what's playing",
   ]
 }
 

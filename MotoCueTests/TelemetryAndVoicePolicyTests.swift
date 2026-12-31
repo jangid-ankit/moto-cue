@@ -1314,4 +1314,189 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
       XCTAssertEqual(err, .needsReconnect)
     }
   }
+
+  func testSpotifyPhase2IntentRouting() {
+    // Silent mode toggles auto-close; playlist switch confirms verbally.
+    XCTAssertTrue(SpotifyVoiceCommand.setShuffle(enabled: true).isSilentExecute)
+    XCTAssertTrue(SpotifyVoiceCommand.setShuffle(enabled: true).shouldAutoCloseTurn)
+    XCTAssertTrue(SpotifyVoiceCommand.setRepeat(mode: .track).isSilentExecute)
+    XCTAssertTrue(SpotifyVoiceCommand.setRepeat(mode: .track).shouldAutoCloseTurn)
+    XCTAssertFalse(SpotifyVoiceCommand.playPlaylist(query: "road trip").isSilentExecute)
+    XCTAssertFalse(SpotifyVoiceCommand.playPlaylist(query: "road trip").shouldAutoCloseTurn)
+
+    // Shuffle & repeat commands.
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "shuffle")?.command, .setShuffle(enabled: true))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "turn on shuffle")?.command, .setShuffle(enabled: true))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "shuffle off")?.command, .setShuffle(enabled: false))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "disable shuffle")?.command, .setShuffle(enabled: false))
+
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "repeat off")?.command, .setRepeat(mode: .off))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "repeat song")?.command, .setRepeat(mode: .track))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "repeat this track")?.command, .setRepeat(mode: .track))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "repeat one")?.command, .setRepeat(mode: .track))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "repeat all")?.command, .setRepeat(mode: .context))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "repeat playlist")?.command, .setRepeat(mode: .context))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "turn on repeat")?.command, .setRepeat(mode: .context))
+
+    // Bare "repeat" / nav repeat MUST NOT be hijacked by Spotify.
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "repeat"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "repeat that"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "repeat the turn"))
+
+    // Playlist switch commands.
+    XCTAssertEqual(
+      DeterministicIntentRouter.trySpotifyIntent(query: "switch playlist to road trip")?.command,
+      .playPlaylist(query: "road trip")
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.trySpotifyIntent(query: "change playlist to chill")?.command,
+      .playPlaylist(query: "chill")
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.trySpotifyIntent(query: "play my workout playlist")?.command,
+      .playPlaylist(query: "workout")
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.trySpotifyIntent(query: "play playlist highway mix on spotify")?.command,
+      .playPlaylist(query: "highway mix")
+    )
+    XCTAssertEqual(
+      DeterministicIntentRouter.trySpotifyIntent(query: "switch to chill playlist", isConnected: false)?.command,
+      .playPlaylist(query: "chill")
+    )
+
+    // Free-form song search & queue intentionally removed (lean control).
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "play nightcall"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "queue midnight city"))
+
+    // Reserved words & negations stay guarded.
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "play")?.command, .resume)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "play music")?.command, .resume)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "play previous")?.command, .previous)
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "play next"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "don't play workout playlist"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "change playlist"))
+
+    // Scopes include playlist read access.
+    XCTAssertTrue(SpotifyPKCE.scopes.contains("playlist-read-private"))
+  }
+
+  func testSpotifyPhase2ClientEndpointsAndModes() async throws {
+    @Sendable func makeResponse(_ url: URL, status: Int, body: String = "") -> (Data, URLResponse) {
+      let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+      return (Data(body.utf8), http)
+    }
+
+    final class RequestLog: @unchecked Sendable {
+      var method: String = ""
+      var url: String = ""
+      var body: String = ""
+    }
+    let log = RequestLog()
+
+    // Playback state decodes shuffle_state and repeat_state.
+    let stateJSON = """
+      {"is_playing":true,"shuffle_state":true,"repeat_state":"track","device":{"name":"iPhone","supports_volume":false},"item":{"name":"Nightcall","artists":[{"name":"Kavinsky"}],"album":{"name":"OutRun"}}}
+      """
+    let state = try SpotifyClient.decodePlaybackState(data: Data(stateJSON.utf8))
+    XCTAssertEqual(state.shuffleState, true)
+    XCTAssertEqual(state.repeatState, .track)
+    XCTAssertEqual(state.promptLine(), "NOW PLAYING: Nightcall by Kavinsky — OutRun (playing)")
+
+    // fetchPlaylists decodes playlists and matcher fuzzy-matches spoken names.
+    let playlistsJSON = """
+      {"items":[{"id":"p1","uri":"spotify:playlist:p1","name":"Road Trip Vibes","tracks":{"total":42}},{"id":"p2","uri":"spotify:playlist:p2","name":"Chill Mix","tracks":{"total":30}}]}
+      """
+    let playlistClient = SpotifyClient(dataLoader: { req in
+      log.method = req.httpMethod ?? ""
+      log.url = req.url?.absoluteString ?? ""
+      return makeResponse(req.url!, status: 200, body: playlistsJSON)
+    })
+    let playlists = try await playlistClient.fetchPlaylists(accessToken: "tok")
+    XCTAssertEqual(playlists.count, 2)
+    XCTAssertEqual(log.method, "GET")
+    XCTAssertTrue(log.url.contains("/v1/me/playlists"))
+    XCTAssertEqual(SpotifyPlaylistMatcher.bestMatch(query: "road trip", in: playlists)?.id, "p1")
+    XCTAssertEqual(SpotifyPlaylistMatcher.bestMatch(query: "chill", in: playlists)?.id, "p2")
+    XCTAssertEqual(SpotifyPlaylistMatcher.bestMatch(query: "chill mix", in: playlists)?.id, "p2")
+    XCTAssertNil(SpotifyPlaylistMatcher.bestMatch(query: "metalcore", in: playlists))
+
+    // playPlaylist sends JSON {"context_uri":...}.
+    let actionClient = SpotifyClient(dataLoader: { req in
+      log.method = req.httpMethod ?? ""
+      log.url = req.url?.absoluteString ?? ""
+      log.body = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+      return makeResponse(req.url!, status: 204)
+    })
+    try await actionClient.playPlaylist(uri: "spotify:playlist:p1", accessToken: "tok")
+    XCTAssertEqual(log.method, "PUT")
+    XCTAssertTrue(log.url.contains("/v1/me/player/play"))
+    XCTAssertTrue(log.body.contains("spotify:playlist:p1"))
+
+    try await actionClient.setShuffle(enabled: true, accessToken: "tok")
+    XCTAssertEqual(log.method, "PUT")
+    XCTAssertTrue(log.url.contains("/v1/me/player/shuffle"))
+    XCTAssertTrue(log.url.contains("state=true"))
+
+    try await actionClient.setRepeat(mode: .context, accessToken: "tok")
+    XCTAssertEqual(log.method, "PUT")
+    XCTAssertTrue(log.url.contains("/v1/me/player/repeat"))
+    XCTAssertTrue(log.url.contains("state=context"))
+  }
+
+  func testEphemeralNowPlayingContextScoping() {
+    let snap = LiveContextSnapshot(
+      connected: true, riding: false, fuelModel: .ols, latest: nil,
+      remainingFuelL: 10.0, tankCapacityL: 15.0, estRangeKm: 300,
+      rideDistanceKm: 0, rideFuelUsedL: 0, rideDurationSec: 0,
+      rideAvgKmpl: nil, rideAvgRpm: nil, milOn: false, dtcCount: 0, milDistanceKm: 0, sweepHz: 0
+    )
+    let playing = SpotifyPlaybackState(
+      isPlaying: true,
+      trackName: "Nightcall",
+      artistName: "Kavinsky",
+      albumName: "OutRun",
+      deviceName: "iPhone",
+      volumePercent: nil,
+      supportsVolume: false,
+      progressMs: 12000,
+      durationMs: 258000,
+      shuffleState: true,
+      repeatState: .off
+    )
+
+    // Included for open-ended music queries (without dumping live OBD2 telemetry).
+    let musicCtx = BikePromptFormatter.buildEphemeralTurnContext(
+      query: "what album is this song from",
+      snap: snap,
+      ringBuffer: TelemetryRingBuffer(),
+      recentRides: [],
+      spotifyNowPlaying: playing
+    )
+    XCTAssertNotNil(musicCtx)
+    XCTAssertTrue(musicCtx?.contains("NOW PLAYING: Nightcall by Kavinsky — OutRun (playing)") == true)
+    XCTAssertFalse(musicCtx?.contains("BIKE SPEC:") == true)
+
+    // Included for follow-ups after a Spotify turn.
+    let followUpCtx = BikePromptFormatter.buildEphemeralTurnContext(
+      query: "when did it come out",
+      snap: snap,
+      ringBuffer: TelemetryRingBuffer(),
+      recentRides: [],
+      spotifyNowPlaying: playing,
+      priorQueries: ["what's playing"]
+    )
+    XCTAssertTrue(followUpCtx?.contains("NOW PLAYING: Nightcall") == true)
+
+    // Omitted for pure bike telemetry queries.
+    let bikeCtx = BikePromptFormatter.buildEphemeralTurnContext(
+      query: "is my oil temp normal",
+      snap: snap,
+      ringBuffer: TelemetryRingBuffer(),
+      recentRides: [],
+      spotifyNowPlaying: playing
+    )
+    XCTAssertFalse(bikeCtx?.contains("NOW PLAYING:") == true)
+    XCTAssertTrue(bikeCtx?.contains("BIKE SPEC:") == true)
+  }
 }

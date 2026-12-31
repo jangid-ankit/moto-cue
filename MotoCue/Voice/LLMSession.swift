@@ -642,7 +642,7 @@ final class LLMSession: ObservableObject {
       }
       let result = await spotify.execute(cmd)
       switch result {
-      case .success(let playbackState):
+      case .success(let outcome):
         if cmd.isSilentExecute {
           let memMB = MemorySampler.currentFootprintMB()
           let thermal = ThermalHelper.label()
@@ -700,7 +700,7 @@ final class LLMSession: ObservableObject {
         } else {
           spotifyDeterministic = DeterministicAnswer(
             intent: cmd.intentName,
-            text: playbackState?.spokenSummary() ?? "Nothing is playing on Spotify."
+            text: outcome.spokenMessage ?? outcome.playbackState?.spokenSummary() ?? "Done."
           )
         }
       case .failure(let error):
@@ -910,6 +910,7 @@ final class LLMSession: ObservableObject {
       recentRides: telemetry?.rides ?? [],
       navSnapshot: navigation?.currentSnapshot,
       poiContext: dynamicPOIContext ?? navigation?.currentPOIPromptBlock(),
+      spotifyNowPlaying: spotify?.isConnected == true ? spotify?.lastPlaybackState : nil,
       priorQueries: conversationHistory.map(\.user))
 
     let chunkerBox = PhraseChunkerBox()

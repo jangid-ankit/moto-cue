@@ -796,6 +796,10 @@ final class RideVoiceCoordinator: ObservableObject {
     navigation?.onNavigationActiveChanged = { [weak self] active in
       self?.syncDynamicKeyterms(navigationActive: active)
     }
+    spotify?.onKeytermsContextChanged = { [weak self] in
+      guard let self else { return }
+      self.syncDynamicKeyterms(navigationActive: self.navigation?.isNavigating ?? false)
+    }
   }
 
   private func syncDynamicKeyterms(navigationActive: Bool) {
@@ -808,7 +812,11 @@ final class RideVoiceCoordinator: ObservableObject {
       terms += STTSession.navigationKeyterms + routeTerms
     }
     if spotify?.isConnected == true {
-      terms += STTKeyterms.spotify
+      let playlistTerms = (spotify?.playlists ?? [])
+        .map(\.name)
+        .filter { !$0.isEmpty && $0.count <= 32 }
+        .prefix(12)
+      terms += STTKeyterms.spotify + playlistTerms
     }
     stt.applyDynamicKeyterms(terms)
   }

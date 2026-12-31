@@ -4,6 +4,88 @@ import Security
 
 // MARK: - Models
 
+enum SpotifyRepeatMode: String, Equatable, Sendable {
+  case off
+  case context
+  case track
+
+  var spokenLabel: String {
+    switch self {
+    case .off: return "Repeat off"
+    case .context: return "Repeat all"
+    case .track: return "Repeat track"
+    }
+  }
+}
+
+struct SpotifyPlaylist: Equatable, Identifiable, Sendable {
+  let id: String
+  let uri: String
+  let name: String
+  let trackCount: Int?
+}
+
+enum SpotifyPlaylistMatcher {
+  static func normalize(_ raw: String) -> String {
+    raw
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+      .replacingOccurrences(of: "[?.!,;:_\\-/]+", with: " ", options: .regularExpression)
+      .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// Fuzzy-matches a spoken playlist query against the rider's own Spotify playlists.
+  /// Exact match wins; otherwise scores prefix, substring, and token overlap.
+  static func bestMatch(query: String, in playlists: [SpotifyPlaylist]) -> SpotifyPlaylist? {
+    let q = normalize(query)
+    guard !q.isEmpty, !playlists.isEmpty else { return nil }
+    let qTokens = Set(q.split(separator: " ").map(String.init))
+
+    if let exact = playlists.first(where: { normalize($0.name) == q }) {
+      return exact
+    }
+
+    var best: (playlist: SpotifyPlaylist, score: Double)?
+    for playlist in playlists {
+      let name = normalize(playlist.name)
+      guard !name.isEmpty else { continue }
+      let pTokens = Set(name.split(separator: " ").map(String.init))
+
+      var score = 0.0
+      if name.hasPrefix(q) {
+        score = 0.90 + (0.05 * Double(q.count) / Double(max(name.count, 1)))
+      } else if name.contains(q) {
+        score = 0.78 + (0.10 * Double(q.count) / Double(max(name.count, 1)))
+      } else if q.contains(name) && name.count >= 3 {
+        score = 0.72 + (0.10 * Double(name.count) / Double(max(q.count, 1)))
+      } else if !qTokens.isEmpty && !pTokens.isEmpty {
+        let overlap = qTokens.intersection(pTokens).count
+        if overlap > 0 {
+          let recall = Double(overlap) / Double(qTokens.count)
+          let precision = Double(overlap) / Double(pTokens.count)
+          score = (0.65 * recall) + (0.20 * precision)
+        }
+      }
+
+      if score >= 0.60, (best == nil || score > best!.score) {
+        best = (playlist, score)
+      }
+    }
+    return best?.playlist
+  }
+}
+
+struct SpotifyCommandResult: Equatable, Sendable {
+  let playbackState: SpotifyPlaybackState?
+  let spokenMessage: String?
+
+  init(playbackState: SpotifyPlaybackState? = nil, spokenMessage: String? = nil) {
+    self.playbackState = playbackState
+    self.spokenMessage = spokenMessage
+  }
+}
+
 enum SpotifyVoiceCommand: Equatable, Sendable {
   case pause
   case resume
@@ -13,6 +95,9 @@ enum SpotifyVoiceCommand: Equatable, Sendable {
   case volumeUp(step: Int = 15)
   case volumeDown(step: Int = 15)
   case setVolume(percent: Int)
+  case playPlaylist(query: String)
+  case setShuffle(enabled: Bool)
+  case setRepeat(mode: SpotifyRepeatMode)
 
   var intentName: String {
     switch self {
@@ -24,15 +109,18 @@ enum SpotifyVoiceCommand: Equatable, Sendable {
     case .volumeUp: return "spotify_volume_up"
     case .volumeDown: return "spotify_volume_down"
     case .setVolume: return "spotify_volume_set"
+    case .playPlaylist: return "spotify_play_playlist"
+    case .setShuffle(let enabled): return enabled ? "spotify_shuffle_on" : "spotify_shuffle_off"
+    case .setRepeat(let mode): return "spotify_repeat_\(mode.rawValue)"
     }
   }
 
-  /// Silent transport commands execute immediately with no spoken confirmation on success.
+  /// Silent transport/mode commands execute immediately with no spoken confirmation on success.
   var isSilentExecute: Bool {
     switch self {
-    case .nowPlaying:
+    case .nowPlaying, .playPlaylist:
       return false
-    case .pause, .resume, .next, .previous, .volumeUp, .volumeDown, .setVolume:
+    case .pause, .resume, .next, .previous, .volumeUp, .volumeDown, .setVolume, .setShuffle, .setRepeat:
       return true
     }
   }
@@ -40,9 +128,9 @@ enum SpotifyVoiceCommand: Equatable, Sendable {
   /// Close the ENT On-Demand turn immediately so A2DP music resumes without the 8s wait.
   var shouldAutoCloseTurn: Bool {
     switch self {
-    case .pause, .resume, .next, .previous, .volumeUp, .volumeDown, .setVolume:
+    case .pause, .resume, .next, .previous, .volumeUp, .volumeDown, .setVolume, .setShuffle, .setRepeat:
       return true
-    case .nowPlaying:
+    case .nowPlaying, .playPlaylist:
       return false
     }
   }
@@ -68,6 +156,34 @@ struct SpotifyPlaybackState: Equatable, Sendable {
   let supportsVolume: Bool
   let progressMs: Int?
   let durationMs: Int?
+  let shuffleState: Bool?
+  let repeatState: SpotifyRepeatMode?
+
+  init(
+    isPlaying: Bool,
+    trackName: String?,
+    artistName: String?,
+    albumName: String?,
+    deviceName: String?,
+    volumePercent: Int?,
+    supportsVolume: Bool,
+    progressMs: Int?,
+    durationMs: Int?,
+    shuffleState: Bool? = nil,
+    repeatState: SpotifyRepeatMode? = nil
+  ) {
+    self.isPlaying = isPlaying
+    self.trackName = trackName
+    self.artistName = artistName
+    self.albumName = albumName
+    self.deviceName = deviceName
+    self.volumePercent = volumePercent
+    self.supportsVolume = supportsVolume
+    self.progressMs = progressMs
+    self.durationMs = durationMs
+    self.shuffleState = shuffleState
+    self.repeatState = repeatState
+  }
 
   func spokenSummary() -> String {
     guard let track = trackName?.trimmingCharacters(in: .whitespacesAndNewlines), !track.isEmpty else {
@@ -83,6 +199,27 @@ struct SpotifyPlaybackState: Equatable, Sendable {
       ? "Playing \(track)\(artistPart)."
       : "Spotify is paused on \(track)\(artistPart)."
   }
+
+  /// Compact one-line summary for ephemeral LLM turn context (`NOW PLAYING: ...`).
+  func promptLine() -> String? {
+    guard let track = trackName?.trimmingCharacters(in: .whitespacesAndNewlines), !track.isEmpty else {
+      return nil
+    }
+    let artistPart: String
+    if let artist = artistName?.trimmingCharacters(in: .whitespacesAndNewlines), !artist.isEmpty {
+      artistPart = " by \(artist)"
+    } else {
+      artistPart = ""
+    }
+    let albumPart: String
+    if let album = albumName?.trimmingCharacters(in: .whitespacesAndNewlines), !album.isEmpty {
+      albumPart = " — \(album)"
+    } else {
+      albumPart = ""
+    }
+    let status = isPlaying ? "playing" : "paused"
+    return "NOW PLAYING: \(track)\(artistPart)\(albumPart) (\(status))"
+  }
 }
 
 enum SpotifyError: LocalizedError, Equatable, Sendable {
@@ -91,6 +228,7 @@ enum SpotifyError: LocalizedError, Equatable, Sendable {
   case noActiveDevice
   case premiumRequired
   case volumeUnsupported
+  case playlistNotFound(query: String)
   case rateLimited
   case unauthorized
   case invalidURL
@@ -112,6 +250,8 @@ enum SpotifyError: LocalizedError, Equatable, Sendable {
       return "Spotify Premium is required for playback control."
     case .volumeUnsupported:
       return "This Spotify device doesn't support remote volume."
+    case .playlistNotFound(let query):
+      return "No Spotify playlist matched \"\(query)\"."
     case .rateLimited:
       return "Spotify is busy right now. Try again shortly."
     case .unauthorized:
@@ -144,6 +284,8 @@ enum SpotifyError: LocalizedError, Equatable, Sendable {
       return "Spotify Premium is required for playback control."
     case .volumeUnsupported:
       return "Spotify can't change volume on this device."
+    case .playlistNotFound(let query):
+      return "Couldn't find playlist \(query)."
     case .rateLimited:
       return "Spotify is busy right now."
     case .authCancelled, .authStateMismatch, .authDenied, .invalidURL, .httpError, .decodingFailed:
@@ -241,6 +383,8 @@ enum SpotifyPKCE {
     "user-read-playback-state",
     "user-modify-playback-state",
     "user-read-currently-playing",
+    "playlist-read-private",
+    "playlist-read-collaborative",
   ]
   static let accountsBaseURL = URL(string: "https://accounts.spotify.com")!
   static let apiBaseURL = URL(string: "https://api.spotify.com/v1")!
@@ -426,6 +570,51 @@ final class SpotifyClient: @unchecked Sendable {
     try await sendEmptyCommand(req)
   }
 
+  func fetchPlaylists(limit: Int = 50, accessToken: String) async throws -> [SpotifyPlaylist] {
+    let clampedLimit = max(1, min(50, limit))
+    let req = makeAPIRequest(
+      path: "me/playlists",
+      method: "GET",
+      accessToken: accessToken,
+      queryItems: [URLQueryItem(name: "limit", value: String(clampedLimit))]
+    )
+    let (data, response) = try await dataLoader(req)
+    guard let http = response as? HTTPURLResponse else {
+      throw SpotifyError.decodingFailed("Non-HTTP response")
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      throw mapAPIError(statusCode: http.statusCode, data: data)
+    }
+    return try Self.decodePlaylists(data: data)
+  }
+
+  func playPlaylist(uri: String, accessToken: String) async throws {
+    var req = makeAPIRequest(path: "me/player/play", method: "PUT", accessToken: accessToken)
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try JSONEncoder().encode(PlayContextBody(context_uri: uri))
+    try await sendEmptyCommand(req)
+  }
+
+  func setShuffle(enabled: Bool, accessToken: String) async throws {
+    let req = makeAPIRequest(
+      path: "me/player/shuffle",
+      method: "PUT",
+      accessToken: accessToken,
+      queryItems: [URLQueryItem(name: "state", value: enabled ? "true" : "false")]
+    )
+    try await sendEmptyCommand(req)
+  }
+
+  func setRepeat(mode: SpotifyRepeatMode, accessToken: String) async throws {
+    let req = makeAPIRequest(
+      path: "me/player/repeat",
+      method: "PUT",
+      accessToken: accessToken,
+      queryItems: [URLQueryItem(name: "state", value: mode.rawValue)]
+    )
+    try await sendEmptyCommand(req)
+  }
+
   // MARK: - Helpers
 
   private func makeAPIRequest(
@@ -536,12 +725,46 @@ final class SpotifyClient: @unchecked Sendable {
       volumePercent: dto.device?.volume_percent,
       supportsVolume: dto.device?.supports_volume ?? true,
       progressMs: dto.progress_ms,
-      durationMs: dto.item?.duration_ms
+      durationMs: dto.item?.duration_ms,
+      shuffleState: dto.shuffle_state,
+      repeatState: dto.repeat_state.flatMap { SpotifyRepeatMode(rawValue: $0) }
     )
+  }
+
+  static func decodePlaylists(data: Data) throws -> [SpotifyPlaylist] {
+    let dto: PlaylistsResponseDTO
+    do {
+      dto = try JSONDecoder().decode(PlaylistsResponseDTO.self, from: data)
+    } catch {
+      throw SpotifyError.decodingFailed(error.localizedDescription)
+    }
+    return (dto.items ?? []).compactMap { item in
+      guard let id = item.id, let uri = item.uri, let name = item.name else { return nil }
+      let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return nil }
+      return SpotifyPlaylist(id: id, uri: uri, name: trimmed, trackCount: item.tracks?.total)
+    }
   }
 }
 
 // MARK: - DTOs
+
+private struct PlayContextBody: Encodable {
+  let context_uri: String
+}
+
+private struct PlaylistsResponseDTO: Decodable {
+  struct TracksRef: Decodable {
+    let total: Int?
+  }
+  struct PlaylistItem: Decodable {
+    let id: String?
+    let uri: String?
+    let name: String?
+    let tracks: TracksRef?
+  }
+  let items: [PlaylistItem]?
+}
 
 private struct TokenResponseDTO: Decodable {
   let access_token: String
@@ -583,6 +806,8 @@ private struct PlaybackStateDTO: Decodable {
   }
   let is_playing: Bool?
   let progress_ms: Int?
+  let shuffle_state: Bool?
+  let repeat_state: String?
   let device: Device?
   let item: Item?
 }

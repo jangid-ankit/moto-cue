@@ -48,7 +48,7 @@ enum DeterministicIntentRouter {
   )
 
   private static let spotifyQueryRegex = try! NSRegularExpression(
-    pattern: "\\b(spotify|pause|unpause|resume|skip|previous|prev|louder|quieter|softer|volume|what'?s playing|what is playing|what song|current song|current track|next song|next track|last song|last track|stop music|stop playing|play music|who sings)\\b"
+    pattern: "\\b(spotify|pause|unpause|resume|skip|previous|prev|louder|quieter|softer|volume|shuffle|playlist|repeat\\s+(?:song|track|this\\s+song|this\\s+track|one|all|playlist|album|on|off)|what'?s playing|what is playing|what song|what track|this song|this track|current song|current track|next song|next track|last song|last track|stop music|stop playing|play music|who sings|what album)\\b"
   )
 
   private static let fillerTokens: Set<String> = [
@@ -122,12 +122,20 @@ enum DeterministicIntentRouter {
     isConnected: Bool = true
   ) -> SpotifyIntentResult? {
     let q = normalizeQuery(query)
-    guard !q.isEmpty, q.count <= 72 else { return nil }
+    guard !q.isEmpty, q.count <= 96 else { return nil }
     let words = q.split(separator: " ").count
-    guard words <= 8 else { return nil }
+    guard words <= 12 else { return nil }
 
     let hasNegation = matches("\\b(don'?t|do not|never)\\b", in: q)
     guard !hasNegation else { return nil }
+
+    // Switch playlist: "change/switch playlist to <name>", "play playlist <name>", "play my <name> playlist".
+    // Checked before the generic bike/nav keyword guard so playlist names like "Road Trip" or "Highway Mix" match cleanly.
+    if !matches("\\b(nav|navigation|alerts?|cues?|tolls?|reroute|obd)\\b", in: q),
+       let playlistQuery = extractPlaylistQuery(from: q)
+    {
+      return SpotifyIntentResult(command: .playPlaylist(query: playlistQuery))
+    }
 
     // Explicit collision guards against navigation and ride telemetry phrases.
     if matches("\\b(nav|navigation|alerts?|cues?|tolls?|highways?|route|reroute|ride|recording|csv|obd|trip|engine|speed|rpm|fuel)\\b", in: q)
@@ -136,10 +144,29 @@ enum DeterministicIntentRouter {
       return nil
     }
 
-    let isExplicitMedia = matches("\\b(spotify|music|song|track|audio|playback|volume)\\b", in: q)
+    let isExplicitMedia = matches("\\b(spotify|music|song|track|audio|playback|volume|playlist|shuffle)\\b", in: q)
     // When disconnected, only match explicit media/Spotify queries so bare words
     // like "pause" or "next" don't hijack non-music prompts.
     guard isConnected || isExplicitMedia else { return nil }
+
+    // Shuffle on / off.
+    if words <= 6, matches("^(?:please\\s+)?(?:turn\\s+off|disable|stop)\\s+shuffle$|^shuffle\\s+off$", in: q) {
+      return SpotifyIntentResult(command: .setShuffle(enabled: false))
+    }
+    if words <= 6, matches("^(?:please\\s+)?(?:turn\\s+on|enable)\\s+shuffle$|^shuffle(?:\\s+on)?$", in: q) {
+      return SpotifyIntentResult(command: .setShuffle(enabled: true))
+    }
+
+    // Repeat mode (never steal bare "repeat" / "repeat that" / "repeat the turn" from nav).
+    if words <= 6, matches("^(?:please\\s+)?(?:turn\\s+off|disable|no)\\s+repeat$|^repeat\\s+off$", in: q) {
+      return SpotifyIntentResult(command: .setRepeat(mode: .off))
+    }
+    if words <= 6, matches("^repeat\\s+(?:this\\s+)?(?:song|track|one)$", in: q) {
+      return SpotifyIntentResult(command: .setRepeat(mode: .track))
+    }
+    if words <= 6, matches("^(?:please\\s+)?(?:turn\\s+on|enable)\\s+repeat$|^repeat\\s+(?:on|all|playlist|album)$", in: q) {
+      return SpotifyIntentResult(command: .setRepeat(mode: .context))
+    }
 
     // Volume set to explicit percentage: "set volume to 60", "volume 45 percent", "volume 70".
     if matches("\\bvolume\\b", in: q) {
@@ -194,6 +221,29 @@ enum DeterministicIntentRouter {
       return SpotifyIntentResult(command: .previous)
     }
 
+    return nil
+  }
+
+  private static func extractPlaylistQuery(from q: String) -> String? {
+    let ns = q as NSString
+    let patterns = [
+      "^(?:please\\s+)?(?:change|switch)(?:\\s+(?:the|my))?\\s+playlist\\s+to\\s+(.+?)(?:\\s+on\\s+spotify)?$",
+      "^(?:please\\s+)?(?:change|switch|put\\s+on|play)\\s+(?:to\\s+)?(?:the\\s+|my\\s+)?playlist\\s+(.+?)(?:\\s+on\\s+spotify)?$",
+      "^(?:please\\s+)?(?:change|switch|put\\s+on|play)\\s+(?:to\\s+)?(?:the\\s+|my\\s+)?(.+?)\\s+playlist(?:\\s+on\\s+spotify)?$",
+    ]
+    for pattern in patterns {
+      guard let regex = try? NSRegularExpression(pattern: pattern),
+            let match = regex.firstMatch(in: q, range: NSRange(location: 0, length: ns.length)),
+            match.numberOfRanges >= 2
+      else { continue }
+      let cleaned = ns.substring(with: match.range(at: 1))
+        .replacingOccurrences(of: "\\s+on\\s+spotify$", with: "", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let reserved: Set<String> = ["to", "the", "my", "a", "next", "previous", "prev", "this", "that", "it"]
+      if cleaned.count >= 2 && !reserved.contains(cleaned) {
+        return cleaned
+      }
+    }
     return nil
   }
 
