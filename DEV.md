@@ -18,7 +18,10 @@ Setup, signing, commands, profiling, and troubleshooting. Agent rules/invariants
    - Recommended: **Nav → key icon** → Keychain `MotoCue.Navigation`.
    - Optional: `cp Config/Local.xcconfig.example Config/Local.xcconfig` and set `GOOGLE_ROUTES_API_KEY = <KEY>` (never commit).
    - Autocomplete defaults to `languageCode: "en-IN"` and `includedRegionCodes: ["IN"]`.
-4. **Permissions (`Info.plist`):** Bluetooth (`Always`/`Peripheral`), Location (`When In Use`/`Always`), Mic; background modes `bluetooth-central`, `audio`, `voip`, `location`; `UIFileSharingEnabled = YES`.
+4. **Spotify Web API (optional, Premium required for playback control):**
+   - Create an app in the Spotify Developer Dashboard (Web API only, Personal tier allows your account + up to 5 test users), add Redirect URI `motocue://spotify-callback`, and paste the **Client ID** under **Voice & Compute → Spotify Voice Control** (stored in Keychain `MotoCue.Spotify`; OAuth PKCE needs no Client Secret).
+   - iPhone does not support remote Spotify volume (`supports_volume: false`). Start playback in Spotify once before invoking commands so an active device exists.
+5. **Permissions (`Info.plist`):** Bluetooth (`Always`/`Peripheral`), Location (`When In Use`/`Always`), Mic; background modes `bluetooth-central`, `audio`, `voip`, `location`; `UIFileSharingEnabled = YES`.
 
 ## 3. Build, Test & Profile Commands
 

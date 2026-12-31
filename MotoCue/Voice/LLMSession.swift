@@ -599,9 +599,11 @@ final class LLMSession: ObservableObject {
     tts: TTSSession? = nil,
     telemetry: TelemetryStore? = nil,
     navigation: NavigationStore? = nil,
+    spotify: SpotifyStore? = nil,
     conversationHistory: [ConversationTurn] = [],
     configureAudioSessionForTTS: Bool = true,
     onBeforeTTSSpeak: (() async -> Void)? = nil,
+    onAutoCloseTurn: (() -> Void)? = nil,
     muteMic: ((Bool) -> Void)? = nil
   ) async -> ConversationTurn? {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -624,12 +626,93 @@ final class LLMSession: ObservableObject {
         etaDate: nav.etaDate,
         lastSpokenCue: nav.lastSpokenCue?.text)
     } : nil
+    let spotifyIntent = (utilityAnswer == nil && navIntent == nil) ? spotify.flatMap { store in
+      DeterministicIntentRouter.trySpotifyIntent(query: trimmed, isConnected: store.isConnected)
+    } : nil
     let snap = telemetry?.liveSnapshot
     let rides = telemetry?.rides ?? []
+    var spotifyDeterministic: DeterministicAnswer?
     var poiDeterministic: DeterministicAnswer?
     var dynamicPOIContext: String?
 
-    if utilityAnswer == nil && navIntent == nil,
+    if let spotifyIntent, let spotify {
+      let cmd = spotifyIntent.command
+      if cmd.shouldAutoCloseTurn {
+        onAutoCloseTurn?()
+      }
+      let result = await spotify.execute(cmd)
+      switch result {
+      case .success(let playbackState):
+        if cmd.isSilentExecute {
+          let memMB = MemorySampler.currentFootprintMB()
+          let thermal = ThermalHelper.label()
+          let route = "Fast-Path (\(cmd.intentName))"
+          let record = PipelineTurnRecord(
+            query: trimmed,
+            responseText: "[silent]",
+            sttLatencyMs: sttLatencyMs,
+            llmTTFTMs: 0,
+            llmFirstSentenceMs: 0,
+            llmTotalMs: 0,
+            ttsTTFAMs: nil,
+            ttsAudioSec: nil,
+            tokPerSec: 0,
+            combinedMemoryMB: memMB,
+            thermalState: thermal,
+            computeTag: route,
+            usedFastPath: true
+          )
+          pipelineTurns.append(record)
+          rideLogger?.recordVoiceTurn(RideVoiceTurnPayload(
+            query: trimmed,
+            reply: "[silent]",
+            route: route,
+            usedFastPath: true,
+            cancelled: false,
+            sttMs: sttLatencyMs,
+            llmTtftMs: 0,
+            llmFirstSentMs: 0,
+            llmTotalMs: 0,
+            ttsTtfaMs: nil,
+            ttsAudioSec: nil,
+            tokPerSec: 0,
+            memFootprintMB: (memMB * 10.0).rounded() / 10.0,
+            thermalState: thermal,
+            telemetrySnapshot: telemetry?.eventLogSnapshot,
+            navSnapshot: navigation.map { nav in
+              let s = nav.currentSnapshot
+              return RideNavSnapshotPayload(
+                active: s.active,
+                dest: s.active ? s.dest : nil,
+                etaMin: s.active ? s.etaMin : nil,
+                remKm: s.active ? s.remKm : nil,
+                nextDistM: s.active ? s.nextDistM : nil,
+                jamAheadKm: s.active ? s.jamAheadKm : nil,
+                onFlyover: s.active ? s.onFlyover : nil
+              )
+            },
+            historyTurns: conversationHistory.count
+          ))
+          if isAppActive {
+            status = String(format: "Fast-Path (silent): %.0f ms (%@)", sttLatencyMs, cmd.intentName)
+          }
+          return nil
+        } else {
+          spotifyDeterministic = DeterministicAnswer(
+            intent: cmd.intentName,
+            text: playbackState?.spokenSummary() ?? "Nothing is playing on Spotify."
+          )
+        }
+      case .failure(let error):
+        rideLogger?.recordError(subsystem: "spotify", message: error.localizedDescription, recoverable: true)
+        spotifyDeterministic = DeterministicAnswer(
+          intent: "spotify_error",
+          text: error.spokenMessage
+        )
+      }
+    }
+
+    if utilityAnswer == nil && navIntent == nil && spotifyDeterministic == nil,
        let navigation, navigation.isNavigating,
        let poiIntent = DeterministicIntentRouter.parsePOISearchIntent(trimmed)
     {
@@ -655,7 +738,7 @@ final class LLMSession: ObservableObject {
       }
     }
 
-    let deterministic = utilityAnswer ?? navIntent?.answer ?? poiDeterministic ?? snap.flatMap {
+    let deterministic = utilityAnswer ?? navIntent?.answer ?? spotifyDeterministic ?? poiDeterministic ?? snap.flatMap {
       DeterministicIntentRouter.tryDeterministicAnswer(
         query: trimmed,
         snap: $0,

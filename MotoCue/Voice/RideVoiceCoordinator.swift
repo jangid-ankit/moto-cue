@@ -55,6 +55,7 @@ final class RideVoiceCoordinator: ObservableObject {
   let honda: HondaBTUStore
   let telemetry: TelemetryStore
   let navigation: NavigationStore?
+  let spotify: SpotifyStore?
 
   private let sessionCoordinator = VoiceSessionCoordinator.shared
   private weak var rideLogger: RideSessionLogger?
@@ -105,7 +106,8 @@ final class RideVoiceCoordinator: ObservableObject {
     tts: TTSSession,
     honda: HondaBTUStore,
     telemetry: TelemetryStore,
-    navigation: NavigationStore? = nil
+    navigation: NavigationStore? = nil,
+    spotify: SpotifyStore? = nil
   ) {
     self.stt = stt
     self.llm = llm
@@ -113,6 +115,7 @@ final class RideVoiceCoordinator: ObservableObject {
     self.honda = honda
     self.telemetry = telemetry
     self.navigation = navigation
+    self.spotify = spotify
 
     let d = UserDefaults.standard
     if let rawMode = d.string(forKey: Self.keyAudioEngineMode),
@@ -229,6 +232,7 @@ final class RideVoiceCoordinator: ObservableObject {
     }
 
     startEngineNoiseMonitor()
+    syncDynamicKeyterms(navigationActive: navigation?.isNavigating ?? false)
     rideLogger?.beginTrigger(.rideVoice)
 
     switch audioEngineMode {
@@ -428,6 +432,7 @@ final class RideVoiceCoordinator: ObservableObject {
           tts: self.tts,
           telemetry: self.telemetry,
           navigation: self.navigation,
+          spotify: self.spotify,
           configureAudioSessionForTTS: true,
           muteMic: { muted in self.stt.setMuted(muted) }
         )
@@ -531,12 +536,14 @@ final class RideVoiceCoordinator: ObservableObject {
       await ensureCpuIfLockedBeforeTurn(reason: "Locked safety guard")
       guard onDemandTurnID == turnID, !Task.isCancelled, isRideVoiceArmed else { break }
 
+      var shouldAutoCloseTurn = false
       if let completed = await llm.handlePipelineTranscript(
         line.text,
         sttLatencyMs: Double(line.latencyMs),
         tts: tts,
         telemetry: telemetry,
         navigation: navigation,
+        spotify: spotify,
         conversationHistory: sessionHistory.turns,
         configureAudioSessionForTTS: false,
         onBeforeTTSSpeak: { [weak self] in
@@ -546,9 +553,17 @@ final class RideVoiceCoordinator: ObservableObject {
             self.statusBanner = "Speaking…"
           }
           await self?.sessionCoordinator.prepareForTTSAsync()
+        },
+        onAutoCloseTurn: {
+          shouldAutoCloseTurn = true
         }
       ), onDemandTurnID == turnID, !Task.isCancelled {
         sessionHistory.append(completed)
+      }
+
+      if shouldAutoCloseTurn {
+        endReason = "spotify_one_shot"
+        break
       }
 
       guard onDemandTurnID == turnID,
@@ -784,16 +799,18 @@ final class RideVoiceCoordinator: ObservableObject {
   }
 
   private func syncDynamicKeyterms(navigationActive: Bool) {
-    let base = stt.parsedKeyterms
+    var terms = stt.parsedKeyterms
     if navigationActive {
       let routeTerms = (navigation?.destinationLabel ?? "")
         .components(separatedBy: CharacterSet.letters.inverted)
         .filter { $0.count >= 4 }
         .prefix(4)
-      stt.applyDynamicKeyterms(base + STTSession.navigationKeyterms + routeTerms)
-    } else {
-      stt.applyDynamicKeyterms(base)
+      terms += STTSession.navigationKeyterms + routeTerms
     }
+    if spotify?.isConnected == true {
+      terms += STTKeyterms.spotify
+    }
+    stt.applyDynamicKeyterms(terms)
   }
 
   private func clearActiveNavCueState() {

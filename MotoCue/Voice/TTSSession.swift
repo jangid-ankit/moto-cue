@@ -93,7 +93,9 @@ final class TTSSession: ObservableObject {
       modelMemoryDeltaMB = loaded.memDeltaMB
       currentMemoryMB = loaded.totalMemMB
       downloadProgress = nil
-      player.prepare(sampleRate: 24000, configureAudioSession: false)
+      // Do NOT start AVAudioEngine eagerly at model load: `engine.start()` implicitly activates
+      // the default `.soloAmbient` AVAudioSession and pauses background music (e.g. Spotify).
+      // `openLiveStream` and `speakSingle` call `player.prepare(...)` only when audio is needed.
       status = String(
         format: "Ready: %@ (load %.0f ms, +%.0f MB)",
         kind.shortName, loaded.loadMs, loaded.memDeltaMB

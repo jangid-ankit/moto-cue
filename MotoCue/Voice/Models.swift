@@ -14,6 +14,12 @@ enum STTKeyterms {
     "mute nav", "avoid tolls", "avoid highways",
     "petrol", "fuel station", "hospital", "cafe",
   ]
+
+  /// Appended dynamically via `setKeyterms` ONLY while Spotify is connected.
+  static let spotify: [String] = [
+    "Spotify", "pause", "resume", "next track", "previous track",
+    "skip song", "volume up", "volume down", "what's playing",
+  ]
 }
 
 enum STTModelOption: String, CaseIterable, Identifiable, Sendable {

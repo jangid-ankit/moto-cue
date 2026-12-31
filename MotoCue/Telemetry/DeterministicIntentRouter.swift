@@ -10,6 +10,10 @@ struct NavigationIntentResult: Equatable, Sendable {
   let command: NavigationVoiceCommand?
 }
 
+struct SpotifyIntentResult: Equatable, Sendable {
+  let command: SpotifyVoiceCommand
+}
+
 /// Zero-LLM fast-path for high-frequency riding telemetry questions (<1 ms).
 /// Keeps LFM3-1.7B idle until conversational reasoning, route Q&A, windowed
 /// diagnostics, or comparisons are needed.
@@ -43,6 +47,10 @@ enum DeterministicIntentRouter {
     pattern: "\\b(eta|etf|route|reroute|recalculate|navigation|nav|turn|next turn|left or (?:a )?right|right or (?:a )?left|what to take next|supposed to do next|distance left|time left|how far|how long|kilometers? remaining|km remaining|kilometers? away|km away|arrive|arrival|reach|destination|traffic|jam|flyover|toll|tolls|highway|highways|detour|alternate|make it|petrol|diesel|fuel stations?|gas stations?|pumps?|mechanics?|service centers?|puncture|hospitals?|clinics?|pharmacy|malls?|shopping|cafes?|coffee|restaurants?|food|dhabas?|bathrooms?|washrooms?|restrooms?|toilets?|loos?|garages?|nearest|along (?:my |the )?route|on (?:my |the )?way)\\b"
   )
 
+  private static let spotifyQueryRegex = try! NSRegularExpression(
+    pattern: "\\b(spotify|pause|unpause|resume|skip|previous|prev|louder|quieter|softer|volume|what'?s playing|what is playing|what song|current song|current track|next song|next track|last song|last track|stop music|stop playing|play music|who sings)\\b"
+  )
+
   private static let fillerTokens: Set<String> = [
     "okay", "ok", "alright", "uh", "um", "er", "erm", "ah", "eh", "oh",
     "hmm", "hm", "and", "so", "then", "well", "can", "you", "the", "a", "an", "to",
@@ -55,7 +63,7 @@ enum DeterministicIntentRouter {
     guard !q.isEmpty else { return true }
     let tokens = q.split(separator: " ").map(String.init)
     guard tokens.count <= 5 else { return false }
-    guard !isBikeTelemetryQuery(q), !isNavigationQuery(q) else { return false }
+    guard !isBikeTelemetryQuery(q), !isNavigationQuery(q), !isSpotifyQuery(q) else { return false }
     return tokens.allSatisfy { fillerTokens.contains($0) }
   }
 
@@ -98,6 +106,95 @@ enum DeterministicIntentRouter {
     let q = normalizeQuery(query)
     guard !q.isEmpty else { return false }
     return matches(navigationQueryRegex, in: q)
+  }
+
+  static func isSpotifyQuery(_ query: String) -> Bool {
+    let q = normalizeQuery(query)
+    guard !q.isEmpty else { return false }
+    return matches(spotifyQueryRegex, in: q)
+  }
+
+  /// Zero-LLM Spotify playback control fast-path (<1 ms).
+  /// Call *after* `tryNavigationIntent` so phrases like "skip tolls", "stop nav alerts",
+  /// or "next turn" always belong to Navigation.
+  static func trySpotifyIntent(
+    query: String,
+    isConnected: Bool = true
+  ) -> SpotifyIntentResult? {
+    let q = normalizeQuery(query)
+    guard !q.isEmpty, q.count <= 72 else { return nil }
+    let words = q.split(separator: " ").count
+    guard words <= 8 else { return nil }
+
+    let hasNegation = matches("\\b(don'?t|do not|never)\\b", in: q)
+    guard !hasNegation else { return nil }
+
+    // Explicit collision guards against navigation and ride telemetry phrases.
+    if matches("\\b(nav|navigation|alerts?|cues?|tolls?|highways?|route|reroute|ride|recording|csv|obd|trip|engine|speed|rpm|fuel)\\b", in: q)
+      || matches("\\b(next|left|right|u|upcoming)\\s+turn\\b", in: q)
+    {
+      return nil
+    }
+
+    let isExplicitMedia = matches("\\b(spotify|music|song|track|audio|playback|volume)\\b", in: q)
+    // When disconnected, only match explicit media/Spotify queries so bare words
+    // like "pause" or "next" don't hijack non-music prompts.
+    guard isConnected || isExplicitMedia else { return nil }
+
+    // Volume set to explicit percentage: "set volume to 60", "volume 45 percent", "volume 70".
+    if matches("\\bvolume\\b", in: q) {
+      let ns = q as NSString
+      if let volRegex = try? NSRegularExpression(pattern: "\\b(?:set\\s+)?volume\\s+(?:to\\s+)?(\\d{1,3})(?:\\s*(?:%|percent))?\\b"),
+         let match = volRegex.firstMatch(in: q, range: NSRange(location: 0, length: ns.length)),
+         let pct = Int(ns.substring(with: match.range(at: 1))),
+         (0...100).contains(pct)
+      {
+        return SpotifyIntentResult(command: .setVolume(percent: pct))
+      }
+      if matches("\\b(up|higher|increase|raise|louder)\\b", in: q) {
+        return SpotifyIntentResult(command: .volumeUp(step: 15))
+      }
+      if matches("\\b(down|lower|decrease|reduce|quieter|softer)\\b", in: q) {
+        return SpotifyIntentResult(command: .volumeDown(step: 15))
+      }
+    }
+
+    if words <= 4, matches("^(turn\\s+it\\s+up|louder|volume\\s+up)$", in: q) {
+      return SpotifyIntentResult(command: .volumeUp(step: 15))
+    }
+    if words <= 4, matches("^(turn\\s+it\\s+down|quieter|softer|volume\\s+down)$", in: q) {
+      return SpotifyIntentResult(command: .volumeDown(step: 15))
+    }
+
+    // Now playing / track info.
+    if matches("\\b(what'?s\\s+playing|what\\s+is\\s+playing|what\\s+song\\s+is\\s+(?:this|playing)|what\\s+track\\s+is\\s+(?:this|playing)|current\\s+(?:song|track)|who\\s+sings\\s+this|who\\s+is\\s+this\\s+artist|name\\s+of\\s+this\\s+song)\\b", in: q) {
+      return SpotifyIntentResult(command: .nowPlaying)
+    }
+
+    // Pause / stop music.
+    if matches("^(?:please\\s+)?(?:pause|stop)(?:\\s+(?:the\\s+)?(?:music|song|track|spotify|playing|playback))?$", in: q) {
+      // Bare "stop" without media word is too ambiguous unless connected.
+      if q == "stop" { return nil }
+      return SpotifyIntentResult(command: .pause)
+    }
+
+    // Resume / play music.
+    if matches("^(?:please\\s+)?(?:resume|unpause|continue|play)(?:\\s+(?:the\\s+)?(?:music|song|track|spotify|playback))?$", in: q) {
+      if q == "continue" { return nil }
+      return SpotifyIntentResult(command: .resume)
+    }
+
+    // Next / skip track.
+    if matches("^(?:please\\s+)?(?:next|skip)(?:\\s+(?:this\\s+)?(?:song|track|music))?$", in: q) {
+      return SpotifyIntentResult(command: .next)
+    }
+
+    // Previous track.
+    if matches("^(?:please\\s+)?(?:previous|prev|last\\s+(?:song|track)|go\\s+back|play\\s+previous|previous\\s+(?:song|track)|prev\\s+(?:song|track))$", in: q) {
+      return SpotifyIntentResult(command: .previous)
+    }
+
+    return nil
   }
 
   /// Zero-LLM utility fast-path for queries that need neither OBD2 nor navigation (e.g. current time).

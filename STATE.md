@@ -1,6 +1,6 @@
 # moto-cue — Current State
 
-Updated: 2026-12-31 · Branch: `main` (`HEAD` `5b07b8e`, tag `v0.9.0` at `edef206`)
+Updated: 2026-12-31 · Branch: `feat/spotify-control` (from `main` `5b07b8e`, tag `v0.9.0` at `edef206`)
 
 ## Baseline & Last Verified Build
 
@@ -41,4 +41,4 @@ Updated: 2026-12-31 · Branch: `main` (`HEAD` `5b07b8e`, tag `v0.9.0` at `edef20
 
 ## Last Session Handoff
 
-Implemented Tier 1 + Tier 2 dev workflow optimizations: scoped `CURRENT_PROJECT_VERSION` / `GIT_COMMIT_SHA` to gitignored `Config/BuildVersion.xcconfig` (via `Config/Secrets.xcconfig`), added incremental macOS `./scripts/dev.sh unit` runner with pure-policy extraction + `#if canImport(...)` guards, and updated `DEV.md` / `AGENTS.md` / `STATE.md`. Verified: `unit` **56/56** (`0.25 s` cached / `3.32 s` test edit), `verify` **`39.2 s`** (MotoCue compile + install) / **`11.5 s`** (cached + install) with `FluidAudio` `0.00 s`, `BuildVersion.xcconfig` bump A/B `4.16 s`, `Info.plist` `0.9.0 (34, 5b07b8e-dirty)` confirmed, and `check` passed (`19.3 s`). Uncommitted tree ready for review; next: re-run off-bike stress tests and complete post-rename device setup + live **Release** ride.
+Completed **Phase 1 Spotify Web API control** on branch `feat/spotify-control`: pure-Swift `SpotifyClient` + `SpotifyPKCE` + `SpotifyKeychain` (`MotoCue.Spotify`), `SpotifyStore` (`ASWebAuthenticationSession` via `motocue://spotify-callback`, coalesced token refresh, `401` single retry), `DeterministicIntentRouter.trySpotifyIntent` (silent transport/volume execute + `onAutoCloseTurn` / `spotify_one_shot` in `ENT On-Demand`; `now_playing` speaks track/artist), `STTKeyterms.spotify`, and **Spotify Voice Control** UI with Paste/clear + minimal Prev/Play-Pause/Next/What's Playing test buttons. Live device debugging fixed two issues: (1) removed eager `player.prepare(...)` in `TTSSession.loadSelectedBackend()` because `AVAudioEngine.start()` implicitly activated `.soloAmbient` and paused Spotify during model load; (2) fixed `SpotifyTestControlsRow` play/pause toggle state so resuming doesn't send `.pause` (`403 Restriction violated`). Verified: `./scripts/dev.sh unit` **59/59 passed** (`0.185 s`) and `./scripts/dev.sh check` **succeeded** (54 SF Symbols OK). On-device notes: Spotify OAuth connected, transport test buttons work, iPhone reports remote volume unsupported (`VOLUME_CONTROL_DISALLOW`). Next chat: **Phase 2** (`play <song/artist>` search-and-play, queue/shuffle/repeat, optional ephemeral `NOW PLAYING:` LLM context) + full locked `ENT On-Demand` voice test.

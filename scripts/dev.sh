@@ -202,6 +202,7 @@ cmd_unit() {
     "${REPO_ROOT}/MotoCue/Voice/Models.swift"
     "${REPO_ROOT}/MotoCue/Voice/LLMModels.swift"
     "${REPO_ROOT}/MotoCue/Voice/TTSModels.swift"
+    "${REPO_ROOT}/MotoCue/Media/SpotifyClient.swift"
     "${REPO_ROOT}/MotoCue/UI/AppTheme.swift"
   )
 

@@ -20,6 +20,8 @@
 		AA000000000000000000000B /* DeterministicIntentRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000B /* DeterministicIntentRouter.swift */; };
 		AA000000000000000000000C /* RideStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000C /* RideStorage.swift */; };
 		AA0000000000000000000043 /* RideSessionLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000043 /* RideSessionLogger.swift */; };
+		AA0000000000000000000044 /* SpotifyClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000044 /* SpotifyClient.swift */; };
+		AA0000000000000000000045 /* SpotifyStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000045 /* SpotifyStore.swift */; };
 		AA000000000000000000000D /* HondaBTUStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000D /* HondaBTUStore.swift */; };
 		AA000000000000000000000E /* TelemetryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000E /* TelemetryStore.swift */; };
 		AA000000000000000000000F /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000F /* Models.swift */; };
@@ -107,6 +109,8 @@
 		BB000000000000000000000B /* DeterministicIntentRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeterministicIntentRouter.swift; sourceTree = "<group>"; };
 		BB000000000000000000000C /* RideStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideStorage.swift; sourceTree = "<group>"; };
 		BB0000000000000000000043 /* RideSessionLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideSessionLogger.swift; sourceTree = "<group>"; };
+		BB0000000000000000000044 /* SpotifyClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpotifyClient.swift; sourceTree = "<group>"; };
+		BB0000000000000000000045 /* SpotifyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpotifyStore.swift; sourceTree = "<group>"; };
 		BB000000000000000000000D /* HondaBTUStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HondaBTUStore.swift; sourceTree = "<group>"; };
 		BB000000000000000000000E /* TelemetryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelemetryStore.swift; sourceTree = "<group>"; };
 		BB000000000000000000000F /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
@@ -198,6 +202,7 @@
 				DD0000000000000000000011 /* BLE */,
 				DD0000000000000000000014 /* Telemetry */,
 				DD0000000000000000000018 /* Navigation */,
+				DD000000000000000000001B /* Media */,
 				DD0000000000000000000015 /* Voice */,
 				DD0000000000000000000016 /* UI */,
 				DD0000000000000000000017 /* Resources */,
@@ -320,6 +325,15 @@
 				BB0000000000000000000038 /* NavigationStore.swift */,
 			);
 			path = Navigation;
+			sourceTree = "<group>";
+		};
+		DD000000000000000000001B /* Media */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000000000000000000044 /* SpotifyClient.swift */,
+				BB0000000000000000000045 /* SpotifyStore.swift */,
+			);
+			path = Media;
 			sourceTree = "<group>";
 		};
 		DD0000000000000000000019 /* Fixtures */ = {
@@ -526,6 +540,8 @@
 				AA0000000000000000000036 /* RouteGeometry.swift in Sources */,
 				AA0000000000000000000037 /* NavigationEngine.swift in Sources */,
 				AA0000000000000000000038 /* NavigationStore.swift in Sources */,
+				AA0000000000000000000044 /* SpotifyClient.swift in Sources */,
+				AA0000000000000000000045 /* SpotifyStore.swift in Sources */,
 				AA0000000000000000000039 /* NavigationLabView.swift in Sources */,
 				AA000000000000000000003F /* LiveConsoleView.swift in Sources */,
 			);

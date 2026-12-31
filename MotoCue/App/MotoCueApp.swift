@@ -8,6 +8,7 @@ final class AppContainer: ObservableObject {
   let honda: HondaBTUStore
   let telemetry: TelemetryStore
   let navigation: NavigationStore
+  let spotify: SpotifyStore
   let rideVoice: RideVoiceCoordinator
   let rideLogger: RideSessionLogger
 
@@ -23,13 +24,15 @@ final class AppContainer: ObservableObject {
     let honda = HondaBTUStore()
     let telemetry = TelemetryStore()
     let navigation = NavigationStore(telemetry: telemetry)
+    let spotify = SpotifyStore()
     let rideVoice = RideVoiceCoordinator(
       stt: stt,
       llm: llm,
       tts: tts,
       honda: honda,
       telemetry: telemetry,
-      navigation: navigation)
+      navigation: navigation,
+      spotify: spotify)
     let rideLogger = RideSessionLogger()
 
     self.stt = stt
@@ -38,6 +41,7 @@ final class AppContainer: ObservableObject {
     self.honda = honda
     self.telemetry = telemetry
     self.navigation = navigation
+    self.spotify = spotify
     self.rideVoice = rideVoice
     self.rideLogger = rideLogger
 

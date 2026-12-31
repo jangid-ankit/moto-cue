@@ -1152,4 +1152,166 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     _ = filter.finish()
     XCTAssertEqual(filter.visibleText, "Fuel economy is 32 km/L, oil 91 C")
   }
+
+  func testSpotifyIntentRoutingAndCollisionGuards() {
+    // Silent execute & auto-close contracts.
+    XCTAssertTrue(SpotifyVoiceCommand.pause.isSilentExecute)
+    XCTAssertTrue(SpotifyVoiceCommand.pause.shouldAutoCloseTurn)
+    XCTAssertTrue(SpotifyVoiceCommand.next.isSilentExecute)
+    XCTAssertTrue(SpotifyVoiceCommand.next.shouldAutoCloseTurn)
+    XCTAssertFalse(SpotifyVoiceCommand.nowPlaying.isSilentExecute)
+    XCTAssertFalse(SpotifyVoiceCommand.nowPlaying.shouldAutoCloseTurn)
+
+    // Transport & volume matches when connected.
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "pause")?.command, .pause)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "Pause the music")?.command, .pause)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "stop spotify")?.command, .pause)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "resume")?.command, .resume)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "play music")?.command, .resume)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "skip")?.command, .next)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "next track")?.command, .next)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "previous song")?.command, .previous)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "go back")?.command, .previous)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "what's playing?")?.command, .nowPlaying)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "what song is this")?.command, .nowPlaying)
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "volume up")?.command, .volumeUp(step: 15))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "turn it down")?.command, .volumeDown(step: 15))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "set volume to 65")?.command, .setVolume(percent: 65))
+    XCTAssertEqual(DeterministicIntentRouter.trySpotifyIntent(query: "volume 40 percent")?.command, .setVolume(percent: 40))
+
+    // Disconnected: ignore bare ambiguous words, still catch explicit Spotify/music queries.
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "pause", isConnected: false))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "next", isConnected: false))
+    XCTAssertEqual(
+      DeterministicIntentRouter.trySpotifyIntent(query: "pause music", isConnected: false)?.command,
+      .pause
+    )
+
+    // Collision guards against navigation, telemetry, and negations.
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "next turn"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "skip tolls"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "stop nav alerts"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "resume navigation"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "stop"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "don't skip"))
+    XCTAssertNil(DeterministicIntentRouter.trySpotifyIntent(query: "last ride"))
+
+    // Filler guard must never drop short Spotify commands.
+    XCTAssertFalse(DeterministicIntentRouter.isFillerOnlyUtterance("pause"))
+    XCTAssertFalse(DeterministicIntentRouter.isFillerOnlyUtterance("skip"))
+    XCTAssertFalse(DeterministicIntentRouter.isFillerOnlyUtterance("resume"))
+  }
+
+  func testSpotifyPKCEAndCallbackExtraction() {
+    let verifier = SpotifyPKCE.generateCodeVerifier()
+    XCTAssertGreaterThanOrEqual(verifier.count, 43)
+    XCTAssertFalse(verifier.contains("="))
+    XCTAssertFalse(verifier.contains("+"))
+    XCTAssertFalse(verifier.contains("/"))
+
+    let challenge = SpotifyPKCE.codeChallenge(for: verifier)
+    XCTAssertEqual(challenge, SpotifyPKCE.codeChallenge(for: verifier))
+    XCTAssertNotEqual(challenge, verifier)
+
+    let authURL = SpotifyPKCE.authorizeURL(
+      clientID: "test-client-id",
+      codeChallenge: challenge,
+      state: "abc123"
+    )
+    XCTAssertNotNil(authURL)
+    let comps = URLComponents(url: authURL!, resolvingAgainstBaseURL: false)
+    XCTAssertEqual(comps?.queryItems?.first(where: { $0.name == "code_challenge_method" })?.value, "S256")
+    XCTAssertEqual(comps?.queryItems?.first(where: { $0.name == "client_id" })?.value, "test-client-id")
+    XCTAssertEqual(comps?.queryItems?.first(where: { $0.name == "redirect_uri" })?.value, SpotifyPKCE.redirectURI)
+
+    let goodCallback = URL(string: "motocue://spotify-callback?code=AUTH_CODE&state=abc123")!
+    XCTAssertEqual(SpotifyPKCE.extractAuthorizationCode(from: goodCallback, expectedState: "abc123"), .success("AUTH_CODE"))
+
+    let badState = URL(string: "motocue://spotify-callback?code=AUTH_CODE&state=wrong")!
+    XCTAssertEqual(SpotifyPKCE.extractAuthorizationCode(from: badState, expectedState: "abc123"), .failure(.authStateMismatch))
+
+    let denied = URL(string: "motocue://spotify-callback?error=access_denied&state=abc123")!
+    XCTAssertEqual(SpotifyPKCE.extractAuthorizationCode(from: denied, expectedState: "abc123"), .failure(.authCancelled))
+  }
+
+  func testSpotifyClientRefreshPlaybackAndErrorMapping() async throws {
+    let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+
+    @Sendable func makeResponse(_ url: URL, status: Int, body: String = "") -> (Data, URLResponse) {
+      let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+      return (Data(body.utf8), http)
+    }
+
+    // Token refresh keeps existing refresh_token when Spotify omits a new one.
+    let refreshClient = SpotifyClient(
+      dataLoader: { req in
+        XCTAssertEqual(req.httpMethod, "POST")
+        return makeResponse(req.url!, status: 200, body: #"{"access_token":"new-tok","expires_in":3600}"#)
+      },
+      now: { fixedNow }
+    )
+    let refreshed = try await refreshClient.refreshTokens(clientID: "cid", refreshToken: "old-ref")
+    XCTAssertEqual(refreshed.accessToken, "new-tok")
+    XCTAssertEqual(refreshed.refreshToken, "old-ref")
+    XCTAssertEqual(refreshed.expiresAt, fixedNow.addingTimeInterval(3600))
+    XCTAssertTrue(refreshed.isExpiringSoon(now: fixedNow.addingTimeInterval(3550)))
+
+    // Playback state 200 & 204 decoding.
+    let playbackJSON = """
+      {"is_playing":true,"progress_ms":42000,"device":{"name":"iPhone","volume_percent":60,"supports_volume":true},"item":{"name":"Nightcall","duration_ms":258000,"artists":[{"name":"Kavinsky"}],"album":{"name":"OutRun"}}}
+      """
+    let playbackClient = SpotifyClient(dataLoader: { req in
+      makeResponse(req.url!, status: 200, body: playbackJSON)
+    })
+    let state = try await playbackClient.fetchPlaybackState(accessToken: "tok")
+    XCTAssertEqual(state?.spokenSummary(), "Playing Nightcall by Kavinsky.")
+    XCTAssertEqual(state?.volumePercent, 60)
+
+    let emptyClient = SpotifyClient(dataLoader: { req in
+      makeResponse(req.url!, status: 204)
+    })
+    let emptyState = try await emptyClient.fetchPlaybackState(accessToken: "tok")
+    XCTAssertNil(emptyState)
+
+    // Volume clamping to 0..100.
+    final class Capture: @unchecked Sendable { var lastURL: String = "" }
+    let capture = Capture()
+    let volClient = SpotifyClient(dataLoader: { req in
+      capture.lastURL = req.url?.absoluteString ?? ""
+      return makeResponse(req.url!, status: 204)
+    })
+    try await volClient.setVolume(percent: 135, accessToken: "tok")
+    XCTAssertTrue(capture.lastURL.contains("volume_percent=100"))
+
+    // Error mapping: 404 NO_ACTIVE_DEVICE, 403 PREMIUM_REQUIRED, 401, invalid_grant.
+    let noDeviceClient = SpotifyClient(dataLoader: { req in
+      makeResponse(req.url!, status: 404, body: #"{"error":{"status":404,"message":"No active device","reason":"NO_ACTIVE_DEVICE"}}"#)
+    })
+    do {
+      try await noDeviceClient.pause(accessToken: "tok")
+      XCTFail("Expected noActiveDevice")
+    } catch let err as SpotifyError {
+      XCTAssertEqual(err, .noActiveDevice)
+    }
+
+    let premiumClient = SpotifyClient(dataLoader: { req in
+      makeResponse(req.url!, status: 403, body: #"{"error":{"status":403,"message":"Premium required","reason":"PREMIUM_REQUIRED"}}"#)
+    })
+    do {
+      try await premiumClient.next(accessToken: "tok")
+      XCTFail("Expected premiumRequired")
+    } catch let err as SpotifyError {
+      XCTAssertEqual(err, .premiumRequired)
+    }
+
+    let invalidGrantClient = SpotifyClient(dataLoader: { req in
+      makeResponse(req.url!, status: 400, body: #"{"error":"invalid_grant","error_description":"Refresh token revoked"}"#)
+    })
+    do {
+      _ = try await invalidGrantClient.refreshTokens(clientID: "cid", refreshToken: "revoked")
+      XCTFail("Expected needsReconnect")
+    } catch let err as SpotifyError {
+      XCTAssertEqual(err, .needsReconnect)
+    }
+  }
 }

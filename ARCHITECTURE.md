@@ -5,7 +5,7 @@ Component boundaries, ownership, data flow, and concurrency. State machines: [`d
 ## 1. Lifecycle & Ownership
 
 - **`AppDelegate`:** CoreBluetooth restoration (`launchOptions[.bluetoothCentrals]` → `HondaBTUManager.shared.restoreIfEnabled`, `OBD2Manager.shared.restoreIfEnabled`) + `OrientationLock` (portrait tabs vs landscape `LiveConsoleView`).
-- **`AppContainer` (`@MainActor`):** Single composition root owning `STTSession`, `LLMSession`, `TTSSession`, `HondaBTUStore`, `TelemetryStore`, `NavigationStore` (holds `telemetry` ref for ECU speed & auto-record), `RideVoiceCoordinator`, and `RideSessionLogger`.
+- **`AppContainer` (`@MainActor`):** Single composition root owning `STTSession`, `LLMSession`, `TTSSession`, `HondaBTUStore`, `TelemetryStore`, `NavigationStore` (holds `telemetry` ref for ECU speed & auto-record), `SpotifyStore` (Web API REST + PKCE, Keychain `MotoCue.Spotify`), `RideVoiceCoordinator`, and `RideSessionLogger`.
 - **Selective load & launch guard:** `StackLoadPlan` skips reloading matched STT/LLM/TTS components (`model`, `singleThreadORT`, `nGpuLayers`, `cpuThreads`, `phononMimiMode`). Auto-load is gated on `scenePhase == .active` so CB wakes never load AI models.
 
 ## 2. Voice Pipeline
@@ -50,7 +50,7 @@ Intent routing order, ephemeral `turnContext`, and follow-up memory live in [`do
 | `Documents/motocue/rides/*.jsonl` | Unified event logs (`session_start`/`end`, `csv_bound`, `device_health`, `telemetry_rollup`, `voice_turn` w/ `history_turns`, `nav_event`, `nav_cue`, `compute_switch`, `honda_event`, redacted `error`) | Write-through; omits raw `lat`/`lon` but text reveals location—never commit |
 | `Documents/motocue/{rides_index,app_state}.json` | Summaries, tank state, last adapter | `RideStorage` actor |
 | `Documents/Models/*.gguf` | Downloaded LFM3 weights | `LiquidAI/LFM3-1.7B-GGUF` |
-| Keychain `MotoCue.HondaBTU` / `MotoCue.Navigation` | Honda pairing / Google API key | Separate services; never rename `HondaBTU` |
+| Keychain `MotoCue.HondaBTU` / `MotoCue.Navigation` / `MotoCue.Spotify` | Honda pairing / Google API key / Spotify Client ID + OAuth tokens | Separate services; never rename `HondaBTU` |
 | `UserDefaults` | `motocue.*` (auto-record, fuel model), `lab.*` (STT/LLM/TTS/auto-load), `ntq.voice.*` (ride-voice prefs), `honda.*`/`obd2.*`, `ui.*` | Non-sensitive; `ntq.voice.*`/`lab.*` retained for upgrade continuity |
 
 **Dependencies:** SwiftPM `MoonshineVoice` (`0.1.6`), `FluidAudio` (`0.18.8`); gitignored `Frameworks/llama.xcframework` (`b13721` via `./scripts/setup-llama.sh`); runtime models `small-streaming-en`, `LFM3-1.7B-GGUF`, `Phonon 31m`; Google Routes v2 + Places (New) REST.

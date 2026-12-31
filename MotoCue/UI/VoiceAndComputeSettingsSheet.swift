@@ -57,6 +57,7 @@ struct VoiceAndComputeSettingsSheet: View {
       Form {
         stackSection
         audioModeSection
+        spotifySection
         displayAndDeveloperSection
         statusSection
       }
@@ -193,6 +194,10 @@ struct VoiceAndComputeSettingsSheet: View {
         MicGateControlStrip(session: stt)
       }
     }
+  }
+
+  private var spotifySection: some View {
+    SpotifySettingsSection(spotify: app.spotify, theme: theme)
   }
 
   private var displayAndDeveloperSection: some View {
@@ -335,6 +340,189 @@ struct VoiceAndComputeSettingsSheet: View {
     pendingSwitchToMetal = false
     guard !stt.isRecording && !rideVoice.isRideVoiceArmed else { return }
     Task { await app.loadAllModels(forceReload: false) }
+  }
+}
+
+private struct SpotifySettingsSection: View {
+  @ObservedObject var spotify: SpotifyStore
+  let theme: AppTheme
+  @FocusState private var isClientIDFocused: Bool
+
+  var body: some View {
+    Section("Spotify Voice Control") {
+      HStack {
+        Text("Status")
+        Spacer()
+        Text(spotify.isConnected ? "Connected" : spotify.statusMessage)
+          .font(.caption)
+          .foregroundStyle(spotify.isConnected ? theme.success : .secondary)
+          .multilineTextAlignment(.trailing)
+      }
+
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Client ID")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+
+        HStack(spacing: 8) {
+          TextField("Paste Spotify Client ID", text: $spotify.clientID)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.done)
+            .font(.system(.callout, design: .monospaced))
+            .focused($isClientIDFocused)
+            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+              if !spotify.isConnected && !spotify.isAuthenticating {
+                isClientIDFocused = true
+              }
+            }
+            .disabled(spotify.isConnected || spotify.isAuthenticating)
+
+          if !spotify.isConnected && !spotify.isAuthenticating {
+            if !spotify.clientID.isEmpty {
+              Button {
+                spotify.clientID = ""
+              } label: {
+                Image(systemName: "xmark.circle.fill")
+                  .foregroundStyle(.secondary)
+              }
+              .buttonStyle(.borderless)
+              .accessibilityLabel("Clear Spotify Client ID")
+            }
+
+            Button("Paste") {
+              if let clip = UIPasteboard.general.string {
+                spotify.clientID = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+              }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderless)
+          }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(theme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+      }
+
+      HStack(spacing: 8) {
+        if spotify.isConnected {
+          Button("Disconnect", role: .destructive) {
+            spotify.disconnect()
+          }
+        } else {
+          Button {
+            isClientIDFocused = false
+            Task { await spotify.connect() }
+          } label: {
+            if spotify.isAuthenticating {
+              HStack(spacing: 6) {
+                ProgressView()
+                Text("Connecting…")
+              }
+            } else {
+              Text("Connect Spotify")
+            }
+          }
+          .disabled(
+            spotify.isAuthenticating
+              || spotify.clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          )
+        }
+      }
+
+      if spotify.isConnected {
+        SpotifyTestControlsRow(spotify: spotify, theme: theme)
+      }
+
+      Text("Redirect URI: motocue://spotify-callback. Transport commands (pause, resume, skip, previous) run silently and close the turn immediately so music resumes. iPhone doesn't support remote Spotify volume.")
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+}
+
+private struct SpotifyTestControlsRow: View {
+  @ObservedObject var spotify: SpotifyStore
+  let theme: AppTheme
+  @State private var isBusy = false
+  @State private var feedback: String?
+  @State private var isPlayingOverride: Bool?
+
+  private var isPlaying: Bool {
+    isPlayingOverride ?? (spotify.lastPlaybackState?.isPlaying == true)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        Button {
+          run(.previous, label: "Previous")
+        } label: {
+          Image(systemName: "backward.fill")
+            .frame(maxWidth: .infinity, minHeight: 32)
+        }
+        .accessibilityLabel("Previous track")
+
+        Button {
+          let cmd: SpotifyVoiceCommand = isPlaying ? .pause : .resume
+          run(cmd, label: cmd == .pause ? "Paused" : "Playing")
+        } label: {
+          Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+            .frame(maxWidth: .infinity, minHeight: 32)
+        }
+        .accessibilityLabel(isPlaying ? "Pause" : "Play")
+
+        Button {
+          run(.next, label: "Next")
+        } label: {
+          Image(systemName: "forward.fill")
+            .frame(maxWidth: .infinity, minHeight: 32)
+        }
+        .accessibilityLabel("Next track")
+
+        Button {
+          run(.nowPlaying, label: nil)
+        } label: {
+          Image(systemName: "music.note")
+            .frame(maxWidth: .infinity, minHeight: 32)
+        }
+        .accessibilityLabel("What's playing")
+      }
+      .buttonStyle(.bordered)
+      .disabled(isBusy)
+
+      if let text = feedback ?? spotify.lastPlaybackState?.spokenSummary() {
+        Text(text)
+          .font(.caption2)
+          .foregroundStyle(theme.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+  }
+
+  private func run(_ command: SpotifyVoiceCommand, label: String?) {
+    isBusy = true
+    Task {
+      defer { isBusy = false }
+      let result = await spotify.execute(command)
+      switch result {
+      case .success(let state):
+        if let state {
+          isPlayingOverride = state.isPlaying
+          feedback = state.spokenSummary()
+        } else {
+          if command == .pause { isPlayingOverride = false }
+          if command == .resume { isPlayingOverride = true }
+          feedback = label ?? "OK"
+        }
+      case .failure(let error):
+        feedback = error.localizedDescription
+      }
+    }
   }
 }
 
