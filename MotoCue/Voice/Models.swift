@@ -6,18 +6,19 @@ import MoonshineVoice
 
 enum STTKeyterms {
   static let bikePreset =
-    "RPM, speed, throttle, throttle position, oil temperature, engine, running, distance, current ride, summarize, fuel economy, range, last ride, toll, BP, HP, petrol, mechanic"
+    "RPM, speed, throttle, throttle position, oil temp, oil temperature, engine temp, engine, running, distance, current ride, ride stats, bike status, summarize, fuel economy, remaining range, range, last ride, toll, BP, HP, petrol, bike service, mechanic"
 
   /// Appended dynamically via `setKeyterms` ONLY while navigation is active.
   static let navigation: [String] = [
-    "ETA", "flyover", "reroute", "traffic", "destination",
+    "ETA", "time left", "distance left", "remaining distance", "next turn",
+    "flyover", "reroute", "traffic", "destination",
     "mute nav", "avoid tolls", "avoid highways",
-    "petrol", "fuel station", "hospital", "cafe",
+    "petrol", "fuel station", "service center", "hospital", "cafe",
   ]
 
   /// Appended dynamically via `setKeyterms` ONLY while Spotify is connected.
   static let spotify: [String] = [
-    "Spotify", "pause", "resume", "next track", "previous track",
+    "Spotify", "play", "play playlist", "pause", "resume", "next track", "previous track",
     "skip song", "playlist", "shuffle", "repeat", "what's playing",
   ]
 }

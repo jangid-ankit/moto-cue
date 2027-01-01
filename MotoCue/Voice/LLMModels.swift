@@ -433,8 +433,14 @@ enum CallKitPolicy {
     return ns.domain == requestTransactionErrorDomain && ns.code == maximumCallGroupsReachedCode
   }
 
+  static func isTransientHelperXPCError(_ error: Error) -> Bool {
+    let ns = error as NSError
+    return ns.domain == NSCocoaErrorDomain
+      && (ns.code == NSXPCConnectionInterrupted || ns.code == NSXPCConnectionInvalid)
+  }
+
   static func shouldRetryStartAfterError(_ error: Error, alreadyRetried: Bool) -> Bool {
-    !alreadyRetried && isMaximumCallGroupsError(error)
+    !alreadyRetried && (isMaximumCallGroupsError(error) || isTransientHelperXPCError(error))
   }
 
   static func canRenewMaxCallTimer(state: State) -> Bool {

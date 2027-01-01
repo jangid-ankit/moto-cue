@@ -1128,6 +1128,61 @@ final class NavigationTests: XCTestCase {
       homeDestination: home
     ))
   }
+
+  func testTruncateCleanlyStripsDanglingContinueToAndPostArrivalSkipsOffRoute() {
+    let longStep = "Turn right onto Senapati Bapat Marg/Swami Vivekanand Rd Continue to follow Senapati Bapat Marg"
+    let truncated = NavigationInstruction.truncateCleanly(longStep, maxChars: 72)
+    XCTAssertFalse(truncated.hasSuffix("Continue to"))
+    XCTAssertFalse(truncated.hasSuffix("Continue"))
+    XCTAssertTrue(truncated.hasSuffix("Swami Vivekanand Rd"))
+
+    let p0 = CLLocationCoordinate2D(latitude: 19.0000, longitude: 72.8000)
+    let p1 = CLLocationCoordinate2D(latitude: 19.0010, longitude: 72.8000)
+    let route = RouteResult(
+      distanceMeters: 111,
+      duration: "20s",
+      staticDuration: "20s",
+      description: "Test",
+      routeLabels: ["DEFAULT_ROUTE"],
+      polyline: EncodedPolyline(encodedPolyline: PolylineDecoder.encode([p0, p1])),
+      polylineDetails: nil,
+      travelAdvisory: nil,
+      legs: nil
+    )
+    var engine = NavigationEngine()
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    _ = engine.loadRoute(route, now: t0)
+
+    // Arrive at destination (coordinate at end of polyline).
+    let arrivalRes = engine.processFix(NavigationLocationInput(
+      coordinate: p1,
+      speedMps: 4.0,
+      horizontalAccuracyM: 5,
+      timestamp: t0.addingTimeInterval(1),
+      isSimulated: true
+    ))
+    XCTAssertTrue(arrivalRes?.actions.contains {
+      if case .speak(let cue) = $0 { return cue.kind == .arrived }
+      return false
+    } == true)
+
+    // Move >65m away for >8s after arrival: must NOT trigger offRoute or requestReroute.
+    let farPastPin = CLLocationCoordinate2D(latitude: 19.0010, longitude: 72.8015)
+    for offset in [5.0, 16.0] {
+      let postRes = engine.processFix(NavigationLocationInput(
+        coordinate: farPastPin,
+        speedMps: 5.0,
+        horizontalAccuracyM: 5,
+        timestamp: t0.addingTimeInterval(offset),
+        isSimulated: true
+      ))
+      XCTAssertEqual(postRes?.isOffRoute, false)
+      XCTAssertFalse(postRes?.actions.contains {
+        if case .requestReroute = $0 { return true }
+        return false
+      } == true)
+    }
+  }
 }
 
 private final class LockBox<Value>: @unchecked Sendable {

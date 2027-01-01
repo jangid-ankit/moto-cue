@@ -2089,4 +2089,89 @@ final class TelemetryAndVoicePolicyTests: XCTestCase {
     let reloaded = await storage.loadAppState()
     XCTAssertEqual(reloaded.homeDestination, updated.homeDestination)
   }
+
+  func testCallKitPolicyRetriesTransientHelperXPCErrorsOnce() {
+    let xpcInvalid = NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionInvalid)
+    let xpcInterrupted = NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionInterrupted)
+    let unrelated = NSError(domain: "com.apple.CallKit.error.requesttransaction", code: 1)
+
+    XCTAssertTrue(CallKitPolicy.shouldRetryStartAfterError(xpcInvalid, alreadyRetried: false))
+    XCTAssertTrue(CallKitPolicy.shouldRetryStartAfterError(xpcInterrupted, alreadyRetried: false))
+    XCTAssertFalse(CallKitPolicy.shouldRetryStartAfterError(xpcInvalid, alreadyRetried: true))
+    XCTAssertFalse(CallKitPolicy.shouldRetryStartAfterError(unrelated, alreadyRetried: false))
+  }
+
+  func testRideLogFastPathAndSTTMishearingPhrases() {
+    let sample = TelemetrySample(
+      timestampMs: 1_700_000_000_000,
+      rpm: 2400,
+      speedKmh: 45,
+      mapKpa: 60,
+      throttlePct: 22,
+      stftB1Pct: 1.5,
+      iatC: 32,
+      oilTempC: 87,
+      fuelRateLh: 1.2,
+      kmpl: 37.5,
+      ridingState: .constant
+    )
+    let snap = LiveContextSnapshot(
+      connected: true,
+      riding: true,
+      fuelModel: .ols,
+      latest: sample,
+      remainingFuelL: 14.0,
+      tankCapacityL: 15.0,
+      estRangeKm: 196,
+      rideDistanceKm: 5.04,
+      rideFuelUsedL: 0.14,
+      rideDurationSec: 900,
+      rideAvgKmpl: 36.0,
+      rideAvgRpm: 2100,
+      milOn: false,
+      dtcCount: 0,
+      milDistanceKm: 0,
+      sweepHz: 4.5
+    )
+
+    for phrase in ["Ride stats", "Bike status please", "Now I am asking for the state statistics of my bike.", "Please get me the right statistics current"] {
+      let ans = DeterministicIntentRouter.tryDeterministicAnswer(query: phrase, snap: snap)
+      XCTAssertEqual(ans?.intent, "ride_summary", "Expected ride_summary for: \(phrase)")
+    }
+
+    for oilPhrase in ["Oil temp", "what's what's my engine old temperature", "Okay what is why engineering temperature"] {
+      let ans = DeterministicIntentRouter.tryDeterministicAnswer(query: oilPhrase, snap: snap)
+      XCTAssertEqual(ans?.intent, "oil_temp", "Expected oil_temp for: \(oilPhrase)")
+    }
+
+    let navSnap = NavigationSnapshot(
+      active: true,
+      dest: "Pahadi High School",
+      etaMin: 8,
+      remKm: 5.1,
+      nextStep: "Turn right",
+      nextDistM: 400,
+      jamAheadKm: 0,
+      onFlyover: false,
+      altSaveMin: 0
+    )
+    let destAns = DeterministicIntentRouter.tryNavigationIntent(
+      query: "Okay what is my destination",
+      navSnapshot: navSnap
+    )
+    XCTAssertEqual(destAns?.answer.intent, "nav_destination")
+    XCTAssertTrue(destAns?.answer.text.contains("Pahadi High School") == true)
+
+    XCTAssertEqual(DeterministicIntentRouter.parsePOISearchIntent("next bike service")?.category, .mechanic)
+    XCTAssertEqual(DeterministicIntentRouter.parsePOISearchIntent("closest service")?.category, .mechanic)
+    XCTAssertNil(DeterministicIntentRouter.parsePOISearchIntent("Turn left onto service road"))
+
+    let playlists = [SpotifyPlaylist(id: "1", uri: "spotify:playlist:1", name: "Stardust", trackCount: 20)]
+    let spotifyRes = DeterministicIntentRouter.trySpotifyIntent(
+      query: "Play Stardust, please.",
+      isConnected: true,
+      playlists: playlists
+    )
+    XCTAssertEqual(spotifyRes?.command, SpotifyVoiceCommand.playPlaylist(query: "stardust"))
+  }
 }

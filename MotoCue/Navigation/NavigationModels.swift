@@ -395,6 +395,12 @@ struct NavigationInstruction: Codable, Equatable, Sendable {
     let prefixSlice = candidate.prefix(maxChars)
     if let lastSpace = prefixSlice.lastIndex(where: { $0 == " " || $0 == "/" }) {
       let wordBound = String(prefixSlice[..<lastSpace]).trimmingCharacters(in: CharacterSet(charactersIn: " ,;/"))
+      let cleaned = wordBound.replacingOccurrences(
+        of: "\\s+(?:continue(?:\\s+to)?|toward|onto|to)$",
+        with: "",
+        options: [.regularExpression, .caseInsensitive]
+      ).trimmingCharacters(in: CharacterSet(charactersIn: " ,;/"))
+      if !cleaned.isEmpty { return cleaned }
       if !wordBound.isEmpty { return wordBound }
     }
     return String(prefixSlice).trimmingCharacters(in: .whitespacesAndNewlines)

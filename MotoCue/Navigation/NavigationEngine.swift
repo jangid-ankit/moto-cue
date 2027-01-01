@@ -370,6 +370,10 @@ struct NavigationEngine: Sendable {
     now: Date,
     actions: inout [NavigationAction]
   ) -> Bool {
+    guard !didAnnounceArrival else {
+      offRouteSince = nil
+      return false
+    }
     guard horizontalAccuracyM <= config.maxOffRouteAccuracyM else {
       offRouteSince = nil
       return false

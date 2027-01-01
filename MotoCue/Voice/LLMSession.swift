@@ -901,7 +901,7 @@ final class LLMSession: ObservableObject {
       rideDistanceKm: 0, rideFuelUsedL: 0, rideDurationSec: 0,
       rideAvgKmpl: nil, rideAvgRpm: nil, milOn: nil, dtcCount: nil, milDistanceKm: nil, sweepHz: 0
     )
-    let turnContext = BikePromptFormatter.buildEphemeralTurnContext(
+    let computedContext = BikePromptFormatter.buildEphemeralTurnContext(
       query: trimmed,
       snap: telemetry?.liveSnapshot ?? fallbackSnap,
       ringBuffer: telemetry?.ringBuffer ?? TelemetryRingBuffer(),
@@ -910,6 +910,14 @@ final class LLMSession: ObservableObject {
       poiContext: dynamicPOIContext ?? navigation?.currentPOIPromptBlock(),
       spotifyNowPlaying: spotify?.isConnected == true ? spotify?.lastPlaybackState : nil,
       priorQueries: conversationHistory.map(\.user))
+    let turnContext: String?
+    if let computedContext {
+      turnContext = computedContext
+    } else if telemetry != nil || navigation != nil {
+      turnContext = "CONTEXT: No matching bike telemetry, navigation, or media data for this utterance. If unclear or off-topic, ask the rider to repeat briefly; NEVER invent numbers, speeds, distances, or stats."
+    } else {
+      turnContext = nil
+    }
 
     let chunkerBox = PhraseChunkerBox()
     let activeTTS = liveTTS

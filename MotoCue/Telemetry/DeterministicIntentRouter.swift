@@ -92,12 +92,16 @@ enum DeterministicIntentRouter {
     let collapsed = stripped
       .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    // Repair common STT misspellings of RPM and ETA (e.g. "R. P. N", "E. T. A", "etf").
+    // Repair common STT misspellings of RPM, ETA, and engine/oil temp over helmet wind/exhaust.
     return collapsed
       .replacingOccurrences(of: "\\br\\s+p\\s+[mn]\\b", with: "rpm", options: .regularExpression)
       .replacingOccurrences(of: "\\brpms\\b", with: "rpm", options: .regularExpression)
       .replacingOccurrences(of: "\\be\\s+t\\s+[af]\\b", with: "eta", options: .regularExpression)
       .replacingOccurrences(of: "\\betf\\b", with: "eta", options: .regularExpression)
+      .replacingOccurrences(of: "\\bwhat\\s+is\\s+why\\b", with: "what is my", options: .regularExpression)
+      .replacingOccurrences(of: "\\bengine\\s+old\\s+(temp|temperature)\\b", with: "engine oil $1", options: .regularExpression)
+      .replacingOccurrences(of: "\\bold\\s+(temp|temperature)\\b", with: "oil $1", options: .regularExpression)
+      .replacingOccurrences(of: "\\bengineering\\s+(temp|temperature)\\b", with: "engine $1", options: .regularExpression)
   }
 
   static func isBikeTelemetryQuery(_ query: String) -> Bool {
@@ -266,7 +270,7 @@ enum DeterministicIntentRouter {
             match.numberOfRanges >= 2
       else { continue }
       let cleaned = ns.substring(with: match.range(at: 1))
-        .replacingOccurrences(of: "\\s+on\\s+spotify$", with: "", options: .regularExpression)
+        .replacingOccurrences(of: "\\s+(?:on\\s+spotify|please|thanks|thank\\s+you)$", with: "", options: .regularExpression)
         .trimmingCharacters(in: .whitespacesAndNewlines)
       if cleaned.count >= 2 && !reserved.contains(cleaned) {
         return cleaned
@@ -285,7 +289,7 @@ enum DeterministicIntentRouter {
             match.numberOfRanges >= 2
       else { continue }
       let cleaned = ns.substring(with: match.range(at: 1))
-        .replacingOccurrences(of: "\\s+on\\s+spotify$", with: "", options: .regularExpression)
+        .replacingOccurrences(of: "\\s+(?:on\\s+spotify|please|thanks|thank\\s+you)$", with: "", options: .regularExpression)
         .trimmingCharacters(in: .whitespacesAndNewlines)
       guard cleaned.count >= 2, !reserved.contains(cleaned) else { continue }
       if SpotifyPlaylistMatcher.bestMatch(query: cleaned, in: playlists) != nil {
@@ -480,6 +484,20 @@ enum DeterministicIntentRouter {
       )
     }
 
+    if words <= 10,
+       !matches("\\b(set|save|as home|change|new|cancel|stop|end)\\b", in: q),
+       matches("\\b(?:what(?:'s| is)\\s+(?:my\\s+)?destination|(?:my\\s+)?destination|where\\s+am\\s+i\\s+going)\\b", in: q)
+    {
+      let dest = navSnapshot.dest.isEmpty ? "your destination" : navSnapshot.dest
+      return NavigationIntentResult(
+        answer: DeterministicAnswer(
+          intent: "nav_destination",
+          text: String(format: "Heading to %@, %.1f kilometers remaining.", dest, navSnapshot.remKm)
+        ),
+        command: nil
+      )
+    }
+
     return nil
   }
 
@@ -647,9 +665,9 @@ enum DeterministicIntentRouter {
       return nil
     }
 
-    if matches("\\b(summari[sz]e|summary|stats|status)\\b", in: q),
-       matches("\\b(ride|trip)\\b", in: q),
-       words <= 10
+    if matches("\\b(summari[sz]e|summary|stats|statistics|status)\\b", in: q),
+       matches("\\b(ride|trip|bike|state|right)\\b", in: q),
+       words <= 12
     {
       if !snap.connected && !snap.riding {
         return DeterministicAnswer(
@@ -868,7 +886,9 @@ enum DeterministicIntentRouter {
       || (matches("\\bpumps?\\b", in: q) && !matches("\\b(oil|fuel|water|coolant)\\s+pump\\b", in: q))
     {
       category = .fuel
-    } else if matches("\\b(mechanics?|puncture|repair shops?|service centers?|garages?)\\b", in: q) {
+    } else if matches("\\b(mechanics?|puncture|repair shops?|service centers?|service stations?|bike service|closest service|nearest service|garages?)\\b", in: q),
+              !matches("\\bservice road\\b", in: q)
+    {
       category = .mechanic
     } else if matches("\\b(hospitals?|clinics?|medical|pharmacy|emergency)\\b", in: q) {
       category = .hospital
