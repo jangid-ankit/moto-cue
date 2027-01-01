@@ -16,14 +16,16 @@ Prioritized open backlog only (completed work lives in Git history).
 7. **Swift 6 locking warnings:** Migrate `lock()`/`unlock()` to `withLock` in `MoonshineTTSBackend.swift` and `PhononTTSBackend.swift`.
 8. **Shared Google REST helper:** Deduplicate request building, `X-Ios-Bundle-Identifier`, error mapping, and key redaction across `GoogleRoutesClient` and `GooglePlacesClient`.
 9. **Honda BTU Up/Down/Back long-press test (parked):** Verify whether holding `Up (01)`, `Down (02)`, or `Back (03)` sends repeat packets without triggering dash mode changes (unlike `ENT (04)`), before mapping secondary hold actions (e.g., volume up/down or mute nav). Use the parked Button Probe trace in `BikeDiagnosticsSheet`.
-10. **Long-ride power efficiency (beyond ~8.8%/hr baseline):** Tighten `LFM3` `maxTokens` (~40–50) to shorten CPU/TTS bursts, step down CoreLocation `distanceFilter`/accuracy when stationary or post-arrival, add BLE reconnect backoff for Honda/OBD2 when ignition stays off >30–60 s, and evaluate a 2–3 Hz OBD2 polling option for all-day rides.
+10. **Customizable bike button mapping:** Allow riders to remap `ENT`, `Up`, `Down`, and `Back` (short tap, plus long-press for non-`ENT` buttons after #9) to actions (Voice trigger / alt-route accept, Media play/pause/next/prev, Nav repeat/mute/next-turn, Telemetry readout, or Disabled). Persist in `UserDefaults` (`motocue.hondaButtonMapping`) with current defaults (`ENT`→Voice, `Up`→Next, `Down`→Prev, `Back`→Play/Pause) and expose pickers in `BluetoothTelemetryView`.
+11. **Major UI upgrade (setup, daily usage & color palette consistency):** Streamline first-time setup and daily pre-ride flows, and unify `AppTheme` color tokens, surfaces, and accents across all screens (`LeanRideView`, `NavigationLabView`, `BluetoothTelemetryView`, `LiveConsoleView`, `SetupFlowView`, and sheets).
+12. **Long-ride power efficiency (beyond ~8.8%/hr baseline):** Tighten `LFM3` `maxTokens` (~40–50) to shorten CPU/TTS bursts, step down CoreLocation `distanceFilter`/accuracy when stationary or post-arrival, add BLE reconnect backoff for Honda/OBD2 when ignition stays off >30–60 s, and evaluate a 2–3 Hz OBD2 polling option for all-day rides.
 
 ## P2 / Optional Cleanup
 
-11. **Fixed-size ring buffer** for `MicAudioPump` 400 ms pre-roll.
-12. **Audio tap buffer reuse** (`AVAudioConverter` buffers; low priority after `104→3 ms` drop).
-13. **Light integration harness** for `StreamingAudioPlayer`, lock/background transitions, and `LLMSession` coalescing.
-14. **Optional `.md` transcript export:** Export formatted ride summary alongside existing `ride_*.jsonl` / `.csv` if needed beyond `.jsonl`.
+13. **Fixed-size ring buffer** for `MicAudioPump` 400 ms pre-roll.
+14. **Audio tap buffer reuse** (`AVAudioConverter` buffers; low priority after `104→3 ms` drop).
+15. **Light integration harness** for `StreamingAudioPlayer`, lock/background transitions, and `LLMSession` coalescing.
+16. **Optional `.md` transcript export:** Export formatted ride summary alongside existing `ride_*.jsonl` / `.csv` if needed beyond `.jsonl`.
 
 ## Deferred / Research
 

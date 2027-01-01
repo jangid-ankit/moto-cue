@@ -57,11 +57,6 @@ struct BluetoothTelemetryView: View {
         }
       }
 
-      Toggle("Allow Short ENT Voice Trigger", isOn: Binding(
-        get: { honda.snapshot.allowTap },
-        set: { honda.setAllowTap($0) }
-      ))
-
       Toggle("Auto-Request Phone Mode", isOn: Binding(
         get: { honda.snapshot.autoRequestPhoneMode },
         set: { honda.setAutoRequestPhoneMode($0) }

@@ -228,7 +228,7 @@ struct VoiceAndComputeSettingsSheet: View {
       Toggle(isOn: $developerLabEnabled) {
         VStack(alignment: .leading, spacing: 2) {
           Text("Developer Lab")
-          Text("Reveals Lab and STT Bench tabs for sweeps & component tests.")
+          Text("Reveals Lab tab for sweeps & component tests.")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }

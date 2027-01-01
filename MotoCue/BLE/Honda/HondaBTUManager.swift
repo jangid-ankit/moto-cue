@@ -105,7 +105,7 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
   private var assignTimeout: DispatchWorkItem?
   private var nextProbeRequestID: UInt16 = 5
   private var registeredButtons: Set<HondaButton> = []
-  private var allowTap: Bool { defaults.object(forKey: "honda.allowTap") as? Bool ?? true }
+  private var allowTap: Bool { true }
   private var autoRequestPhoneMode: Bool {
     defaults.object(forKey: "honda.autoRequestPhoneMode") as? Bool ?? false
   }
@@ -274,8 +274,13 @@ final class HondaBTUManager: NSObject, CBCentralManagerDelegate, CBPeripheralDel
       isReconnectingSession = false
       reset()
       bike = nil
-      update(
-        central.state == .unauthorized ? "Bluetooth permission denied" : "Bluetooth unavailable")
+      let message: String
+      switch central.state {
+      case .unauthorized: message = "Bluetooth permission denied"
+      case .poweredOff: message = "Bluetooth is turned off"
+      default: message = "Bluetooth is unavailable"
+      }
+      update(message)
       return
     }
     if bike == nil, let savedID {

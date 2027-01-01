@@ -1,6 +1,6 @@
 # moto-cue — Current State
 
-Updated: 2027-01-01 · Branch: `main` (tag `v0.10.0`, prior `v0.9.0` at `edef206`)
+Updated: 2027-01-01 · Branch: `main` (merged `feat/connectivity-bar-pairing-ui`, base `v0.10.0`)
 
 ## Baseline & Last Verified Build
 
@@ -41,9 +41,13 @@ Updated: 2027-01-01 · Branch: `main` (tag `v0.10.0`, prior `v0.9.0` at `edef206
 
 ## Last Session Handoff
 
-Landed P1–P3 fixes from two real-ride logs (`ride_1798779441852`, `ride_1798729465267`):
-- **CallKit transient XPC retry (`LLMModels.swift`):** `CallKitPolicy.shouldRetryStartAfterError` now retries once on `NSCocoaErrorDomain` `4097` / `4099` (`NSXPCConnectionInterrupted` / `NSXPCConnectionInvalid` — `"Couldn’t communicate with a helper application."`).
-- **2–3 word STT Fast-Path & anti-hallucination (`Models.swift`, `DeterministicIntentRouter.swift`, `LLMSession.swift`):** Added `STTKeyterms` (`play`, `ride stats`, `bike status`, `oil temp`, `engine temp`, `remaining range`, `bike service`, `time left`, `distance left`, `remaining distance`, `next turn`, `service center`); added `nav_destination`, `"statistics"` + `bike`/`ride`/`trip` on `ride_summary`, `bike service` / `closest service` on `poi_mechanic` (guarding `"service road"`), trailing `"please"`/`"thanks"` stripping in `extractPlaylistQuery`, and STT repairs (`"engine old temp"`, `"engineering temp"`, `"what is why"`). Added ungrounded-turn `CONTEXT:` guard in `LLMSession` when `buildEphemeralTurnContext` returns `nil` and live stores are present.
-- **Navigation polish (`NavigationEngine.swift`, `NavigationModels.swift`):** `evaluateOffRoute` now skips off-route rerouting once `didAnnounceArrival` is `true`; `NavigationInstruction.truncateCleanly` strips dangling `"Continue to"` / `"Continue"` / `"toward"` / `"onto"` / `"to"` connectors.
-- **Verified:** `./scripts/dev.sh unit` **74/74 passed** (`0.230 s`); `./scripts/dev.sh check` **`TEST BUILD SUCCEEDED`** (`Debug`, `generic/platform=iOS`).
-- **Unverified / on-device:** Install signed `Release` (`./scripts/dev.sh release`) on iPhone and verify the new 2–3 word fast-path commands, CallKit XPC retry, and post-arrival parking behavior on a live ride.
+Implemented the two-layer Bluetooth connectivity bar UI, BLE error parity, and UI cleanup (merged to `main`):
+- **Layer 1 (`CompactHondaPill` / `CompactOBD2Pill`):** Renamed pill labels to `Bike` and `ECU`. Mapped verbose `HondaBTUManager` and `OBD2Manager` states/errors to short tokens (`BT Off`, `No Perm`, `Scan…`, `Conn…`, `Setup…`, `Auth…`, `Pairing…`, `Mode…`, `Reconn…`, `Error`) with `fixedSize` labels and `theme.danger` dot/text for error/permission states.
+- **Layer 2 (`CompactBikeStatusBanner`):** Added an isolated leaf sub-row below `CompactBikeHeaderView` (no 5 Hz `displayClock` observation) that stays hidden when idle/connected/errored and slides open only during pairing, `Mode?`, scanning, or reconnecting with full untruncated text and contextual quick-action pills (`Mode`, `Cancel`, `Stop`).
+- **BLE error parity (`HondaBTUManager.swift`, `OBD2Manager.swift`, `TelemetryStore.swift`):** Unified `.poweredOff` / `.unauthorized` / `.unsupported` messages (`"Bluetooth is turned off"`, `"Bluetooth permission denied"`, `"Bluetooth is unavailable"`), cleared stale BT errors when `.poweredOn` returns in `OBD2Manager`, and added `TelemetryStore.clearError()`.
+- **Bottom nav bar ([`ContentView.swift`](MotoCue/UI/ContentView.swift), [`VoiceAndComputeSettingsSheet.swift`](MotoCue/UI/VoiceAndComputeSettingsSheet.swift)):** Removed the `STT Bench` tab from the bottom `TabView` (still accessible via `Open Developer Lab` sheet) and updated the `Developer Lab` toggle subtitle.
+- **Bike button controls ([`BluetoothTelemetryView.swift`](MotoCue/UI/BluetoothTelemetryView.swift), [`HondaBTUManager.swift`](MotoCue/BLE/Honda/HondaBTUManager.swift), [`ROADMAP.md`](ROADMAP.md)):** Removed `Allow Short ENT Voice Trigger` toggle (short taps always enabled) and added customizable bike button mapping plan to `ROADMAP.md` (P1 #10).
+- **Prompt screen ([`SharedVoiceComponents.swift`](MotoCue/UI/SharedVoiceComponents.swift)):** Removed the `Bike + Route` preset button from `SystemPromptSheet`.
+- **Roadmap ([`ROADMAP.md`](ROADMAP.md)):** Added major UI upgrade & color palette consistency item (P1 #11).
+- **Verified:** `./scripts/dev.sh unit` and `./scripts/dev.sh check` (`Debug`, `generic/platform=iOS`).
+- **Unverified / on-device:** Visual layout and live pairing/error states on physical iPhone (`Release` install pending).

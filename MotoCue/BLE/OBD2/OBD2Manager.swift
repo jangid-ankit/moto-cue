@@ -460,6 +460,17 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
   }
 
+  func clearError() {
+    queue.async { [weak self] in
+      guard let self else { return }
+      self.errorMessage = nil
+      if self.connectedDeviceId == nil && self.connectingDeviceId == nil && self.phase != .scanning && !self.reconnecting {
+        self.statusMessage = "Ready to scan"
+      }
+      self.emitStateNow()
+    }
+  }
+
   func disconnect() {
     queue.async { [weak self] in
       guard let self else { return }
@@ -889,6 +900,12 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     bleState = Self.stateString(central.state)
     switch central.state {
     case .poweredOn:
+      if errorMessage == "Bluetooth is turned off"
+        || errorMessage == "Bluetooth permission denied"
+        || errorMessage == "Bluetooth is unavailable"
+      {
+        errorMessage = nil
+      }
       if shouldStartScanWhenPoweredOn {
         beginScanning(central)
       } else if let uuid = pendingConnectID, phase == .connecting {
@@ -896,14 +913,18 @@ final class OBD2Manager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
       } else if autoReconnectEnabled && reconnecting && activePeripheral == nil {
         attemptReconnect()
       } else {
+        if connectedDeviceId == nil && connectingDeviceId == nil && phase != .scanning && !reconnecting {
+          statusMessage = "Ready to scan"
+        }
         emitStateNow()
       }
     case .poweredOff, .unauthorized, .unsupported:
-      finishScanning(reason: bleStateErrorMessage(central.state))
+      let message = bleStateErrorMessage(central.state)
+      finishScanning(reason: message)
       if connectedDeviceId != nil || connectingDeviceId != nil || activePeripheral != nil {
         pendingConnectID = nil
-        errorMessage = bleStateErrorMessage(central.state)
-        beginDisconnect(reason: "Bluetooth turned off", clearError: false, allowReconnect: false)
+        errorMessage = message
+        beginDisconnect(reason: message, clearError: false, allowReconnect: false)
       } else {
         emitStateNow()
       }

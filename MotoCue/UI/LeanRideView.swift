@@ -179,16 +179,20 @@ private struct CompactBikeHeaderView: View {
 
   var body: some View {
     let theme = AppTheme.make(for: colorScheme)
-    HStack(spacing: 6) {
-      CompactHondaPill(honda: honda)
-      CompactOBD2Pill(telemetry: telemetry, displayClock: telemetry.displayClock)
-      Spacer(minLength: 4)
-      CompactVoicePhasePill(rideVoice: rideVoice)
+    VStack(spacing: 6) {
+      HStack(spacing: 6) {
+        CompactHondaPill(honda: honda)
+        CompactOBD2Pill(telemetry: telemetry, displayClock: telemetry.displayClock)
+        Spacer(minLength: 4)
+        CompactVoicePhasePill(rideVoice: rideVoice)
+      }
+      .padding(.horizontal, 8)
+      .padding(.vertical, 6)
+      .background(theme.surfaceSubtle, in: Capsule())
+      .overlay(Capsule().stroke(theme.border, lineWidth: 0.75))
+
+      CompactBikeStatusBanner(honda: honda, telemetry: telemetry)
     }
-    .padding(.horizontal, 8)
-    .padding(.vertical, 6)
-    .background(theme.surfaceSubtle, in: Capsule())
-    .overlay(Capsule().stroke(theme.border, lineWidth: 0.75))
   }
 }
 
@@ -196,9 +200,18 @@ private struct CompactHondaPill: View {
   @ObservedObject var honda: HondaBTUStore
   @Environment(\.colorScheme) private var colorScheme
 
+  private var isErrorState: Bool {
+    let s = honda.snapshot.state
+    if s == "Bluetooth permission denied" || s == "Bluetooth is turned off" || s == "Bluetooth unavailable" {
+      return true
+    }
+    return s.contains(" · ") && !s.localizedCaseInsensitiveContains("reconnect")
+  }
+
   private func dotColor(theme: AppTheme) -> Color {
     if honda.snapshot.isReady { return theme.success }
     if honda.snapshot.isConnected { return theme.accentBlue }
+    if isErrorState { return theme.danger }
     if honda.snapshot.enabled { return theme.warning }
     return theme.textTertiary
   }
@@ -206,9 +219,23 @@ private struct CompactHondaPill: View {
   private var shortStatus: String {
     if honda.snapshot.isReady { return "Ready" }
     if honda.snapshot.canRequestMode { return "Mode?" }
-    if honda.snapshot.state == "Off" { return "Off" }
-    if honda.snapshot.state.contains("Reconnect") { return "Reconn…" }
-    return honda.snapshot.state
+    let s = honda.snapshot.state
+    switch s {
+    case "Off": return "Off"
+    case "Bluetooth permission denied": return "No Perm"
+    case "Bluetooth is turned off", "Bluetooth unavailable": return "BT Off"
+    case "Scanning": return "Scan…"
+    case "Connecting": return "Conn…"
+    case "Discovering services": return "Setup…"
+    case "Authenticating": return "Auth…"
+    case "Setting up buttons": return "Pairing…"
+    case "Requesting phone mode": return "Mode…"
+    default:
+      if s.hasPrefix("Registering") { return "Pairing…" }
+      if s.localizedCaseInsensitiveContains("reconnect") { return "Reconn…" }
+      if s.contains(" · ") { return "Error" }
+      return s
+    }
   }
 
   var body: some View {
@@ -224,15 +251,16 @@ private struct CompactHondaPill: View {
         Circle()
           .fill(dotColor(theme: theme))
           .frame(width: 8, height: 8)
-        Text("CB350RS")
+        Text("Bike")
           .font(.caption2.bold())
           .foregroundStyle(theme.textPrimary)
           .lineLimit(1)
-          .minimumScaleFactor(0.8)
+          .fixedSize(horizontal: true, vertical: false)
         Text(shortStatus)
           .font(.caption2)
-          .foregroundStyle(theme.textSecondary)
+          .foregroundStyle(isErrorState ? theme.danger : theme.textSecondary)
           .lineLimit(1)
+          .fixedSize(horizontal: true, vertical: false)
       }
       .padding(.horizontal, 8)
       .padding(.vertical, 5)
@@ -244,14 +272,165 @@ private struct CompactHondaPill: View {
   }
 }
 
+private struct CompactBikeStatusBanner: View {
+  @ObservedObject var honda: HondaBTUStore
+  @ObservedObject var telemetry: TelemetryStore
+  @Environment(\.colorScheme) private var colorScheme
+
+  private enum BannerTone {
+    case progress
+    case warning
+  }
+
+  private struct BannerContent: Equatable {
+    let text: String
+    let tone: BannerTone
+    let actionTitle: String
+    let actionKind: ActionKind
+
+    enum ActionKind: Equatable {
+      case requestHondaMode
+      case cancelHonda
+      case cancelOBD2Connect
+      case stopOBD2Scan
+      case cancelOBD2Reconnect
+    }
+  }
+
+  private var bannerContent: BannerContent? {
+    let hs = honda.snapshot
+    if !hs.isReady {
+      if hs.canRequestMode {
+        return BannerContent(
+          text: "Bike · Ready for Phone Mode",
+          tone: .warning,
+          actionTitle: "Mode",
+          actionKind: .requestHondaMode
+        )
+      }
+      let isError = hs.state == "Bluetooth permission denied"
+        || hs.state == "Bluetooth is turned off"
+        || hs.state == "Bluetooth unavailable"
+        || (hs.state.contains(" · ") && !hs.state.localizedCaseInsensitiveContains("reconnect"))
+      if hs.enabled && hs.state != "Off" && !isError {
+        return BannerContent(
+          text: "Bike · \(hs.state)…",
+          tone: .progress,
+          actionTitle: "Cancel",
+          actionKind: .cancelHonda
+        )
+      }
+    }
+
+    if telemetry.connectedDeviceId == nil {
+      if telemetry.connectingDeviceId != nil {
+        return BannerContent(
+          text: "ECU · \(telemetry.statusMessage)",
+          tone: .progress,
+          actionTitle: "Cancel",
+          actionKind: .cancelOBD2Connect
+        )
+      }
+      if telemetry.reconnecting {
+        return BannerContent(
+          text: "ECU · \(telemetry.statusMessage)",
+          tone: .progress,
+          actionTitle: "Cancel",
+          actionKind: .cancelOBD2Reconnect
+        )
+      }
+      if telemetry.isScanning {
+        return BannerContent(
+          text: "ECU · Scanning for adapter…",
+          tone: .progress,
+          actionTitle: "Stop",
+          actionKind: .stopOBD2Scan
+        )
+      }
+    }
+
+    return nil
+  }
+
+  private func runAction(_ kind: BannerContent.ActionKind) {
+    switch kind {
+    case .requestHondaMode:
+      honda.requestPhoneMode()
+    case .cancelHonda:
+      honda.setEnabled(false)
+    case .cancelOBD2Connect:
+      telemetry.cancelConnect()
+    case .stopOBD2Scan:
+      telemetry.stopScan()
+    case .cancelOBD2Reconnect:
+      telemetry.disconnect()
+    }
+  }
+
+  var body: some View {
+    let theme = AppTheme.make(for: colorScheme)
+    Group {
+      if let content = bannerContent {
+        let accent: Color = content.tone == .warning ? theme.warning : theme.accentBlue
+        HStack(spacing: 8) {
+          switch content.tone {
+          case .progress:
+            ProgressView()
+              .controlSize(.mini)
+              .tint(accent)
+          case .warning:
+            Image(systemName: "hand.tap.fill")
+              .font(.caption2)
+              .foregroundStyle(accent)
+          }
+
+          Text(content.text)
+            .font(.caption2)
+            .foregroundStyle(theme.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+          Button(content.actionTitle) {
+            runAction(content.actionKind)
+          }
+          .font(.caption2.bold())
+          .foregroundStyle(accent)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 3)
+          .background(accent.opacity(0.14), in: Capsule())
+          .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .stroke(accent.opacity(0.28), lineWidth: 0.75)
+        )
+        .transition(.opacity.combined(with: .move(edge: .top)))
+      }
+    }
+    .animation(.easeInOut(duration: 0.2), value: bannerContent)
+  }
+}
+
 private struct CompactOBD2Pill: View {
   @ObservedObject var telemetry: TelemetryStore
   @ObservedObject var displayClock: TelemetryDisplayClock
   @Environment(\.colorScheme) private var colorScheme
 
+  private var isErrorState: Bool {
+    guard telemetry.connectedDeviceId == nil,
+          let err = telemetry.errorMessage, !err.isEmpty else { return false }
+    return telemetry.connectingDeviceId == nil && !telemetry.reconnecting && !telemetry.isScanning
+  }
+
   private func dotColor(theme: AppTheme) -> Color {
     if telemetry.connectedDeviceId != nil { return theme.success }
-    if telemetry.connectingDeviceId != nil || telemetry.reconnecting { return theme.warning }
+    if isErrorState { return theme.danger }
+    if telemetry.connectingDeviceId != nil || telemetry.reconnecting || telemetry.isScanning {
+      return theme.warning
+    }
     return theme.textTertiary
   }
 
@@ -262,6 +441,13 @@ private struct CompactOBD2Pill: View {
     if telemetry.connectingDeviceId != nil { return "Conn…" }
     if telemetry.reconnecting { return "Reconn…" }
     if telemetry.isScanning { return "Scan…" }
+    if let err = telemetry.errorMessage, !err.isEmpty {
+      if err == "Bluetooth permission denied" { return "No Perm" }
+      if err == "Bluetooth is turned off" || err == "Bluetooth unavailable" || err == "Bluetooth is unavailable" {
+        return "BT Off"
+      }
+      return "Error"
+    }
     return telemetry.lastAdapter != nil ? "Tap" : "Off"
   }
 
@@ -285,15 +471,16 @@ private struct CompactOBD2Pill: View {
         Circle()
           .fill(dotColor(theme: theme))
           .frame(width: 8, height: 8)
-        Text("OBD2")
+        Text("ECU")
           .font(.caption2.bold())
           .foregroundStyle(theme.textPrimary)
           .lineLimit(1)
-          .minimumScaleFactor(0.8)
+          .fixedSize(horizontal: true, vertical: false)
         Text(shortStatus)
           .font(.caption2)
-          .foregroundStyle(theme.textSecondary)
+          .foregroundStyle(isErrorState ? theme.danger : theme.textSecondary)
           .lineLimit(1)
+          .fixedSize(horizontal: true, vertical: false)
       }
       .padding(.horizontal, 8)
       .padding(.vertical, 5)
@@ -301,7 +488,7 @@ private struct CompactOBD2Pill: View {
       .overlay(Capsule().stroke(theme.border.opacity(0.8), lineWidth: 0.5))
     }
     .buttonStyle(.plain)
-    .accessibilityHint("Connects, disconnects, or stops scanning for the OBD2 adapter")
+    .accessibilityHint("Connects, disconnects, or stops scanning for the ECU OBD2 adapter")
   }
 }
 

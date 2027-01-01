@@ -254,6 +254,11 @@ final class TelemetryStore: ObservableObject {
     manager.disconnect()
   }
 
+  func clearError() {
+    errorMessage = nil
+    manager.clearError()
+  }
+
   func disconnect() {
     activeSessionDeviceId = nil
     rideAccumulator.reset()

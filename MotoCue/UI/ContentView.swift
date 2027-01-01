@@ -67,12 +67,6 @@ struct ContentView: View {
           Label("Lab", systemImage: "slider.horizontal.3")
         }
         .tag(3)
-
-        STTBenchmarkView(session: app.stt)
-          .tabItem {
-            Label("STT Bench", systemImage: "gauge.with.dots.needle.67percent")
-          }
-          .tag(4)
       }
     }
     .onAppear {

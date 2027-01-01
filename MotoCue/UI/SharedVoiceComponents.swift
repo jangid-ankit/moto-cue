@@ -133,14 +133,6 @@ struct SystemPromptSheet: View {
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 6) {
           BalancedActionButton(
-            title: "Bike + Route",
-            isPrimary: activePreset == .bikeRoute,
-            minHeight: 34
-          ) {
-            draftPrompt = LLMConfig.bikeNavigationSystemPrompt
-          }
-
-          BalancedActionButton(
             title: "Telemetry",
             isPrimary: activePreset == .telemetry,
             minHeight: 34
