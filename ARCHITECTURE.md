@@ -19,7 +19,7 @@ Component boundaries, ownership, data flow, and concurrency. State machines: [`d
 | `LLMGenerating` | `LlamaLFM3Backend` (`llama.cpp` `b13721`, Metal `99` / CPU `0`, `Q4_0`/`Q4_K_M`, `ThinkStreamFilter`, `GGML_METAL_NO_RESIDENCY=1`) + optional `FoundationModelsBackend` | Static `systemPrompt` ([ADR-002](docs/decisions/002-ephemeral-context.md)); ENT-scoped follow-up history (`maxTurns=4`) |
 | `TTSSession` | `PhononTTSBackend` (`FluidAudio` `Phonon 31m`, `ANE fp16Fused`, default) + optional `MoonshineTTSBackend` | Streams `TTSLiveStream` into `StreamingAudioPlayer` |
 | `StreamingAudioPlayer` | Single duplex `AVAudioEngine` (mic tap + playback) | `com.ankit.motocue.audiohub` + `NSRecursiveLock`; recovery scoped to `configureAudioSession == true` ([ADR-004](docs/decisions/004-audio-ownership.md)) |
-| `VoiceSessionCoordinator` + `CallKitSessionController` | `entOnDemand` `AVAudioSession` owner (`Automatic`, `CallKit HFP`, `Direct` + A2DP TTS); single pipeline per turn; `2.0 s` end watchdog, `90.0 s` max call backstop, error-7/`'!int'` retry | Zero idle mic drain ([ADR-004](docs/decisions/004-audio-ownership.md)) |
+| `VoiceSessionCoordinator` + `CallKitSessionController` | `entOnDemand` `AVAudioSession` owner (`Automatic`, `CallKit HFP`, `Direct` + A2DP TTS); single pipeline per turn; `2.0 s` end watchdog, `90.0 s` max call backstop, error-7/`'!int'`/`XPC 4097/4099` retry | Zero idle mic drain ([ADR-004](docs/decisions/004-audio-ownership.md)) |
 
 Intent routing order, ephemeral `turnContext`, and follow-up memory live in [`docs/FLOWS.md`](docs/FLOWS.md) §B.
 
@@ -33,7 +33,7 @@ Intent routing order, ephemeral `turnContext`, and follow-up memory live in [`do
 ## 4. Navigation & POIs
 
 - **`NavigationStore` (`@MainActor`):** `CLLocationManager`, `routeGeneration` guard, `10-min` POI cache, optional `12-min` moving traffic refresh (default `false`; uses non-`@Published` `latestEffectiveSpeedKmh`), `DeferredNavigationCueSlot` (`20 s` TTL), `SimulatedGPSDriver`.
-- **`NavigationEngine` (non-`@MainActor`):** dead reckoning (ECU speed), off-route debounce (`65 m` / `8 s`, `30 s` cooldown, `15 s` on-route reset), `10 s` alternate window, cue scheduling over `RouteGeometry` / `IndexedRoute` / `PolylineDecoder`.
+- **`NavigationEngine` (non-`@MainActor`):** dead reckoning (ECU speed), off-route debounce (`65 m` / `8 s`, `30 s` cooldown, `15 s` on-route reset, suppressed post-arrival), `10 s` alternate window, cue scheduling over `RouteGeometry` / `IndexedRoute` / `PolylineDecoder`.
 - **REST clients (direct `URLSession`, injectable `dataLoader` for tests):** `GoogleRoutesClient` (Routes v2 `TWO_WHEELER`) + `GooglePlacesClient` (Places New, `en-IN`, `includedRegionCodes: ["IN"]`, `travelMode: "DRIVE"`). Shared key in Keychain `MotoCue.Navigation` (fallback `Config/Local.xcconfig`).
 - **`RoutePOIClassifier`:** classifies `aheadOpen`/`aheadClosed`/`passed`, detours, spoken answers, and prompt blocks. Cue arbitration: [`docs/FLOWS.md`](docs/FLOWS.md) §C & [ADR-008](docs/decisions/008-navigation-cue-interruption.md).
 
